@@ -1,0 +1,55 @@
+package settings
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/b-team-hq/vks-terminal-vcenter/server/internal/testpki"
+)
+
+func valid() map[string]any {
+	return map[string]any{
+		"namespace":    "svc-vks-terminal-vcenter-abcde",
+		"vcenter":      map[string]any{"host": "vc.example.com", "caBundle": string(testpki.CA()) + string(testpki.CA())},
+		"supervisor":   map[string]any{"endpoint": "192.0.2.10"},
+		"toolboxImage": "ghcr.io/b-team-hq/vks-terminal/vks-terminal:1.36-0.8.1",
+	}
+}
+
+func parse(t *testing.T, m map[string]any) (*Settings, error) {
+	t.Helper()
+	b, _ := json.Marshal(m)
+	return Parse(b)
+}
+
+func TestParse(t *testing.T) {
+	s, err := parse(t, valid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.RequiredPrivilege != "Namespaces.Manage" {
+		t.Errorf("default privilege %q", s.RequiredPrivilege)
+	}
+	if s.Roots() == nil {
+		t.Error("no roots")
+	}
+}
+
+func TestParseMissing(t *testing.T) {
+	m := valid()
+	delete(m, "toolboxImage")
+	m["supervisor"] = map[string]any{}
+	_, err := parse(t, m)
+	if err == nil || err.Error() != "missing supervisor.endpoint, toolboxImage" {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestParseBadCA(t *testing.T) {
+	m := valid()
+	m["vcenter"] = map[string]any{"host": "vc.example.com", "caBundle": "not a certificate"}
+	if _, err := parse(t, m); err == nil || !strings.Contains(err.Error(), "no PEM certificate") {
+		t.Fatalf("got %v", err)
+	}
+}

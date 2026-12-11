@@ -1,0 +1,133 @@
+# Architecture
+
+VKS Terminal for vCenter has three parts:
+
+- **The server** (`server/`): one Go program in a Supervisor Service, in the service's own vSphere
+  Namespace (`svc-vks-terminal-vcenter-…`). It serves the page and its API on port 8443, behind a
+  LoadBalancer Service on port 443.
+- **The page** (`web/`): a vSphere Client remote plugin view, built with xterm.js and embedded in
+  the server. The vSphere Client shows it in an iframe and proxies its requests through vCenter.
+- **The toolbox pods**: one per user, from a [VKS Terminal](https://github.com/b-team-hq/vks-terminal)
+  toolbox image, in the service's vSphere Namespace. The user's shell runs there.
+
+`install/vks-terminal-vcenter.sh` installs the service and registers the plugin with vCenter's
+ExtensionManager.
+
+```text
+browser ──▶ vCenter (vSphere Client, plugin proxy) ──▶ server :443 ──▶ vCenter APIs (who is this?)
+                                                          │      └──▶ Supervisor /wcp/login (tokens)
+                                                          └──▶ Supervisor Kubernetes API ──▶ toolbox pod (exec)
+toolbox pod ──▶ Supervisor and VKS cluster APIs, with the user's own tokens
+```
+
+## Who the user is
+
+Every API call from the page carries the vSphere Client's session token, which the page gets from
+the vSphere Client SDK (`getSessionInfo`), in the `X-VC-Session` header. For each call, the server:
+
+1. asks vCenter for a clone ticket of that session (`POST /api/ui/vcenter/session/clone-ticket`);
+2. opens a session of its own with the ticket (`SessionManager.CloneSession`, VI/JSON), which
+   tells it the user's name;
+3. checks the user holds the required privilege on the root folder (`HasPrivilegeOnEntity`;
+   **Namespaces.Manage** unless set otherwise);
+4. logs that session out.
+
+So the server acts only for a user vCenter vouches for right now, and only for a user with the
+privilege. A page that reloads gets a new token; one that vCenter no longer accepts is refused.
+
+## Signing in to the Supervisor
+
+vCenter cannot hand the server a Supervisor token for the user, so the user signs in once:
+
+1. The page sends the password to the server (`POST /api/signin`) over the vCenter proxy's TLS
+   connection, base64-encoded in JSON so the server can clear it after use.
+2. The server sends it to the Supervisor's `/wcp/login` (the API `kubectl vsphere login` uses),
+   with the user's name from vCenter, then clears its copy. It never logs or stores the password.
+3. The Supervisor returns a JWT for the user, valid ten hours. The server checks its subject is the
+   vCenter user, and keeps it **in memory only**, keyed by user.
+4. For each VKS cluster, the server exchanges that token at `/wcp/login` for a token of the
+   cluster (the Supervisor accepts its own token as a bearer there), again in memory.
+
+Five failed sign-ins in five minutes lock a user's sign-in for the rest of the five minutes.
+**Sign out** drops the user's tokens. A server restart drops everyone's: users sign in again.
+
+## The toolbox pod
+
+The server's service account creates each user's pod (`toolbox-<user>-<hash>`) in the service's
+vSphere Namespace. The pod:
+
+- runs as UID 1000 with a read-only root filesystem, no capabilities, no service account token and
+  no service links;
+- has limits of 2 CPUs, 2 GiB of memory and 4 GiB of ephemeral storage, and requests nothing;
+- keeps its tokens in `/var/lib/vks-terminal`, a memory-backed `emptyDir` (16 MiB): the tokens
+  never reach a disk.
+
+Before a shell starts, and whenever the user's tokens changed, the server execs a setup script in
+the pod and sends the files over the exec's stdin: the Supervisor token and CA, each cluster's
+token and CA, and a kubeconfig whose users point at those files (`tokenFile`), so the kubeconfig
+itself holds no token. The files are mode 600. The script removes tokens of clusters that are gone
+and keeps the user's current context.
+
+The pod reaches the Supervisor at `$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT`, with the
+Supervisor's own CA, and each cluster at the address `/wcp/login` gave for it.
+
+What the user does in the shell, the user does as themselves: the Supervisor and the clusters
+authorize every request with the user's own token. The service account's rights (below) are never
+in the pod.
+
+## The terminal connection
+
+1. The page asks for a one-time ticket (`POST /api/ticket`, valid one minute), then opens a
+   websocket at `/api/terminal?ticket=…&rows=…&cols=…` through the vCenter proxy.
+2. The server redeems the ticket, makes sure the user's pod exists and is ready (reporting
+   progress), runs the setup when needed, and execs the shell: `dtach` keeps the shell alive
+   between connections, and `stty` sets its size.
+3. Binary frames carry the terminal's bytes both ways; text frames carry JSON messages from the
+   server (`progress`, `open`, `exit`, `ping`). Both sides send a keepalive every 30 seconds.
+
+A vSphere Pod cannot resize a connected exec, so the page reconnects at the new size when its frame
+changes size, back to the same shell.
+
+## What the service may do
+
+The service's Role, in its own vSphere Namespace only:
+
+| Resource | Verbs | Why |
+| --- | --- | --- |
+| pods | get, list, watch, create, delete | the toolbox pods |
+| pods/log | get | the pod's ready line |
+| pods/exec | create, get | the setup and the shell |
+| secrets | create; get on `vks-terminal-vcenter-tls` | its TLS key, generated once |
+| configmaps | create; get, update on `vks-terminal-vcenter-certificate` | its certificate, for the install script |
+
+The server reads vCenter's and the Supervisor's APIs only as the user (their session, their
+tokens), never with credentials of its own.
+
+## Certificates
+
+The server generates a self-signed RSA-3072 certificate on first start, keeps it in the Secret
+`vks-terminal-vcenter-tls`, and publishes the certificate (not the key) in the ConfigMap
+`vks-terminal-vcenter-certificate`. The install script reads that ConfigMap through the
+Supervisor's API, connects to the server pinning that certificate's key, and registers the plugin
+with the certificate, which vCenter then pins for every proxied request.
+
+The server verifies vCenter and the Supervisor's API endpoint with vCenter's trusted root
+certificates, which the install script reads from vCenter and puts in the settings.
+
+## Settings
+
+The install script writes the service's settings; the Supervisor passes them to the package.
+
+| Setting | Default | What |
+| --- | --- | --- |
+| `vcenter.host` | `--vcenter` | vCenter's name, as its certificate gives it |
+| `vcenter.address` | none | where to reach vCenter, if the Supervisor cannot resolve its name (`--vcenter-address`) |
+| `vcenter.caBundle` | vCenter's trusted roots | verifies vCenter and the Supervisor's API endpoint |
+| `supervisor.endpoint` | the Supervisor's API endpoint | where to sign users in |
+| `requiredPrivilege` | `Namespaces.Manage` | the privilege a user needs on the root folder (`--privilege`) |
+| `toolboxImage` | VKS Terminal's toolbox for Kubernetes 1.36 | the toolbox pods' image (`--toolbox-image`) |
+
+## Logs
+
+The server logs requests (method, path, status, duration), sign-ins and terminal connections by
+user name. It never logs passwords, tokens, session tokens, tickets or what the terminal carries.

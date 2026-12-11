@@ -1,0 +1,492 @@
+// Package toolbox runs each user's toolbox pod: a VKS Terminal toolbox image, in the service's own
+// vSphere Namespace. The server creates it with its service account and gives it the user's
+// tokens, on a memory-backed volume, and a kubeconfig that names them.
+package toolbox
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"golang.org/x/net/websocket"
+
+	"github.com/b-team-hq/vks-terminal-vcenter/server/internal/kube"
+)
+
+const (
+	// Container is the toolbox pod's one container.
+	Container = "toolbox"
+	// State is the memory-backed volume that holds the user's tokens.
+	State = "/var/lib/vks-terminal"
+	// UserAnnotation names the user a toolbox pod belongs to.
+	UserAnnotation = "vks-terminal-vcenter.b-team-hq.github.io/user"
+	// ReadyLine is what a VKS Terminal toolbox prints once it has started.
+	ReadyLine  = "vks-terminal: ready"
+	failedLine = "vks-terminal: install failed"
+)
+
+var unsafeChars = regexp.MustCompile(`[^a-z0-9]+`)
+
+// PodName is the user's toolbox pod: a readable part of the name and a hash of it, so that names
+// that read the same stay apart. At most 63 characters.
+func PodName(user string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(user)))
+	safe := strings.Trim(unsafeChars.ReplaceAllString(strings.ToLower(user), "-"), "-")
+	if len(safe) > 45 {
+		safe = strings.TrimRight(safe[:45], "-")
+	}
+	if safe == "" {
+		safe = "user"
+	}
+	return "toolbox-" + safe + "-" + hex.EncodeToString(sum[:])[:8]
+}
+
+// ShellName names the user's shell under dtach in the pod.
+func ShellName(user string) string {
+	s := strings.Trim(regexp.MustCompile(`[^a-z0-9._-]+`).ReplaceAllString(strings.ToLower(user), "-"), ".-")
+	if len(s) > 64 {
+		s = s[:64]
+	}
+	if s == "" {
+		s = "shell"
+	}
+	return s
+}
+
+// Pod is the toolbox pod for user, from image. Like VKS Terminal's, it runs as user 1000 with a
+// read-only root filesystem and asks for no reserved resources (a vSphere Pod's requests are
+// reservations). It gets no service account token: kubectl in it acts only as the user.
+func Pod(name, user, image string) map[string]any {
+	return map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata": map[string]any{
+			"name": name,
+			"labels": map[string]string{
+				"app.kubernetes.io/name":    "vks-terminal-vcenter-toolbox",
+				"app.kubernetes.io/part-of": "vks-terminal-vcenter",
+			},
+			"annotations": map[string]string{UserAnnotation: user},
+		},
+		"spec": map[string]any{
+			"automountServiceAccountToken": false,
+			"enableServiceLinks":           false,
+			"restartPolicy":                "Always",
+			"securityContext": map[string]any{
+				"runAsUser": 1000, "runAsGroup": 1000, "fsGroup": 1000, "runAsNonRoot": true,
+			},
+			"containers": []any{map[string]any{
+				"name":  Container,
+				"image": image,
+				"securityContext": map[string]any{
+					"allowPrivilegeEscalation": false,
+					"readOnlyRootFilesystem":   true,
+					"capabilities":             map[string]any{"drop": []string{"ALL"}},
+				},
+				"resources": map[string]any{
+					"requests": map[string]string{"cpu": "0", "memory": "0"},
+					"limits":   map[string]string{"cpu": "2", "memory": "2Gi", "ephemeral-storage": "4Gi"},
+				},
+				"volumeMounts": []any{
+					map[string]any{"name": "state", "mountPath": State},
+					map[string]any{"name": "home", "mountPath": "/home/toolbox"},
+					map[string]any{"name": "tmp", "mountPath": "/tmp"},
+				},
+			}},
+			"volumes": []any{
+				map[string]any{"name": "state", "emptyDir": map[string]any{"medium": "Memory", "sizeLimit": "16Mi"}},
+				map[string]any{"name": "home", "emptyDir": map[string]any{"sizeLimit": "2Gi"}},
+				map[string]any{"name": "tmp", "emptyDir": map[string]any{"sizeLimit": "1Gi"}},
+			},
+		},
+	}
+}
+
+// ShellCommand is the command for the user's shell, ROWS by COLS characters: VKS Terminal's (see
+// its portal/src/app/pod-commands.ts). The shell runs under dtach, one per user, so it outlives
+// the connection. It sets its size with stty, because a vSphere Pod's exec size messages do not
+// work; returning to a shell, it ends the shell's earlier clients and redraws.
+func ShellCommand(shell string, rows, cols int) []string {
+	const dtach = `dtach -A "$s" -E -z -r winch bash -l`
+	script := `d=/tmp/vks-terminal; s="$d/$1"; mkdir -p "$d"; ` +
+		`if command -v dtach >/dev/null; then ` +
+		`if command -v ps >/dev/null; then ps -eo pid=,ppid=,args= | while read -r pid ppid args; do ` +
+		`if [ "$ppid" = 0 ]; then if [ "$args" = "dtach -A $s -E -z -r winch bash -l" ]; then kill "$pid"; fi; fi; ` +
+		`done; fi; ` +
+		`if [ -S "$s" ]; then if command -v setsid >/dev/null; then ` +
+		`stty rows "$(($2 - 1))" cols "$3"; ` +
+		`setsid -f sh -c 'sleep 0.5; stty rows "$1" cols "$2"' redraw "$2" "$3" >/dev/null 2>/dev/null; ` +
+		`else stty rows "$2" cols "$3"; fi; else stty rows "$2" cols "$3"; fi; ` +
+		`exec env TERM=xterm-256color ` + dtach + `; ` +
+		`fi; ` +
+		`stty rows "$2" cols "$3"; exec env TERM=xterm-256color bash -l`
+	return []string{"sh", "-c", script, "vks-terminal", shell, size(rows, 2), size(cols, 10)}
+}
+
+func size(n, min int) string {
+	if n < min {
+		n = min
+	}
+	if n > 1000 {
+		n = 1000
+	}
+	return strconv.Itoa(n)
+}
+
+// Endpoint is an API server and the user's token for it.
+type Endpoint struct {
+	Server string // https://host:port
+	CA     []byte // PEM
+	Token  string
+}
+
+// Cluster is a VKS cluster the user can reach.
+type Cluster struct {
+	Namespace, Name string
+	Endpoint
+}
+
+// Access is everything the user's kubeconfig names.
+type Access struct {
+	Supervisor Endpoint
+	Namespaces []string
+	Clusters   []Cluster
+}
+
+// File is a file the setup writes in the pod: Name is a file in State, or "kubeconfig".
+type File struct {
+	Name string
+	Data []byte
+}
+
+// Files are the files that give the pod the user's access: the tokens and CAs in State, and a
+// kubeconfig that names them (it holds no token itself).
+//
+// Contexts: "supervisor" (the Supervisor, no namespace), one per vSphere Namespace, named after
+// it, and one per VKS cluster, named <vSphere Namespace>/<cluster>.
+func Files(a Access) ([]File, error) {
+	files := []File{
+		{"supervisor-token", []byte(a.Supervisor.Token)},
+		{"supervisor-ca.crt", a.Supervisor.CA},
+	}
+	type entry = map[string]any
+	clusters := []entry{{"name": "supervisor", "cluster": entry{
+		"server": a.Supervisor.Server, "certificate-authority": State + "/supervisor-ca.crt"}}}
+	users := []entry{{"name": "supervisor", "user": entry{"tokenFile": State + "/supervisor-token"}}}
+	contexts := []entry{{"name": "supervisor", "context": entry{"cluster": "supervisor", "user": "supervisor"}}}
+	namespaces := append([]string(nil), a.Namespaces...)
+	sort.Strings(namespaces)
+	for _, ns := range namespaces {
+		contexts = append(contexts, entry{"name": ns, "context": entry{"cluster": "supervisor", "user": "supervisor", "namespace": ns}})
+	}
+	cl := append([]Cluster(nil), a.Clusters...)
+	sort.Slice(cl, func(i, j int) bool { return cl[i].Namespace+"/"+cl[i].Name < cl[j].Namespace+"/"+cl[j].Name })
+	for i, c := range cl {
+		name := c.Namespace + "/" + c.Name
+		token, ca := fmt.Sprintf("cluster-%d-token", i), fmt.Sprintf("cluster-%d-ca.crt", i)
+		files = append(files, File{token, []byte(c.Token)}, File{ca, c.CA})
+		clusters = append(clusters, entry{"name": name, "cluster": entry{"server": c.Server, "certificate-authority": State + "/" + ca}})
+		users = append(users, entry{"name": name, "user": entry{"tokenFile": State + "/" + token}})
+		contexts = append(contexts, entry{"name": name, "context": entry{"cluster": name, "user": name}})
+	}
+	current := "supervisor"
+	if len(cl) == 1 {
+		current = cl[0].Namespace + "/" + cl[0].Name
+	}
+	kc, err := json.MarshalIndent(entry{
+		"apiVersion": "v1", "kind": "Config", "preferences": entry{},
+		"clusters": clusters, "users": users, "contexts": contexts, "current-context": current,
+	}, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(files, File{"kubeconfig", append(kc, '\n')}), nil
+}
+
+// setupScript writes the files it reads on standard input: a count, then a name line and a base64
+// line for each. It replaces the earlier tokens, and keeps the user's current context if the new
+// kubeconfig still has it. It reads exactly what it needs, as the exec cannot close stdin.
+const setupScript = `set -eu
+s=${VKS_TERMINAL_STATE:-` + State + `}
+umask 077
+read -r n
+case $n in ''|*[!0-9]*) echo "bad file count" >&2; exit 1;; esac
+cur=$(kubectl config current-context 2>/dev/null || true)
+rm -f "$s"/supervisor-* "$s"/cluster-*
+i=0
+while [ "$i" -lt "$n" ]; do
+  read -r name
+  read -r data
+  case $name in
+    kubeconfig) f=$KUBECONFIG; mkdir -p "$(dirname "$f")";;
+    supervisor-token|supervisor-ca.crt|cluster-[0-9]*-token|cluster-[0-9]*-ca.crt) f=$s/$name;;
+    *) echo "unexpected file $name" >&2; exit 1;;
+  esac
+  printf '%s' "$data" | base64 -d > "$f.new"
+  mv -f "$f.new" "$f"
+  i=$((i + 1))
+done
+if [ -n "$cur" ] && kubectl config get-contexts -o name 2>/dev/null | grep -qxF -- "$cur"; then
+  kubectl config use-context "$cur" >/dev/null
+fi
+echo done
+`
+
+// SetupInput is what the setup script reads.
+func SetupInput(files []File) []byte {
+	var b bytes.Buffer
+	fmt.Fprintf(&b, "%d\n", len(files))
+	for _, f := range files {
+		b.WriteString(f.Name)
+		b.WriteByte('\n')
+		b.WriteString(base64.StdEncoding.EncodeToString(f.Data))
+		b.WriteByte('\n')
+	}
+	return b.Bytes()
+}
+
+// Manager creates, sets up and deletes toolbox pods in one vSphere Namespace.
+type Manager struct {
+	Kube      *kube.Client
+	Namespace string
+	Image     string
+	// Ready is how long a new pod may take to start (pulling the image, the first time).
+	Ready time.Duration
+}
+
+// PodInfo is a user's toolbox pod.
+type PodInfo struct {
+	Name string
+	UID  string
+}
+
+type pod struct {
+	Metadata struct {
+		UID               string            `json:"uid"`
+		Annotations       map[string]string `json:"annotations"`
+		DeletionTimestamp *string           `json:"deletionTimestamp"`
+	} `json:"metadata"`
+	Spec struct {
+		Containers []struct {
+			Image string `json:"image"`
+		} `json:"containers"`
+	} `json:"spec"`
+	Status struct {
+		Phase             string `json:"phase"`
+		Reason            string `json:"reason"`
+		Message           string `json:"message"`
+		ContainerStatuses []struct {
+			Ready bool `json:"ready"`
+			State struct {
+				Waiting *struct {
+					Reason  string `json:"reason"`
+					Message string `json:"message"`
+				} `json:"waiting"`
+			} `json:"state"`
+		} `json:"containerStatuses"`
+	} `json:"status"`
+}
+
+// path is the pods collection, or one pod.
+func (m *Manager) path(name string) string {
+	p := "/api/v1/namespaces/" + url.PathEscape(m.Namespace) + "/pods"
+	if name != "" {
+		p += "/" + url.PathEscape(name)
+	}
+	return p
+}
+
+func (m *Manager) get(ctx context.Context, name string) (*pod, error) {
+	var p pod
+	if err := m.Kube.Do(ctx, "GET", m.path(name), nil, &p); err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+// Ensure returns the user's running toolbox pod, creating it if need be. A pod that has stopped,
+// or runs another image, is replaced. progress receives notes for the user.
+func (m *Manager) Ensure(ctx context.Context, user string, progress func(string)) (PodInfo, error) {
+	name := PodName(user)
+	p, err := m.get(ctx, name)
+	switch {
+	case kube.IsNotFound(err):
+		p = nil
+	case err != nil:
+		return PodInfo{}, fmt.Errorf("reading pod %s: %w", name, err)
+	}
+	if p != nil && !strings.EqualFold(p.Metadata.Annotations[UserAnnotation], user) {
+		return PodInfo{}, fmt.Errorf("pod %s exists but is not your toolbox; ask an administrator to delete it", name)
+	}
+	if p != nil && (p.Status.Phase == "Failed" || p.Status.Phase == "Succeeded" ||
+		len(p.Spec.Containers) != 1 || p.Spec.Containers[0].Image != m.Image) {
+		progress(fmt.Sprintf("Replacing your toolbox pod %s (%s).", name, describe(p)))
+		if err := m.deleteAndWait(ctx, name); err != nil {
+			return PodInfo{}, err
+		}
+		p = nil
+	}
+	if p != nil && p.Metadata.DeletionTimestamp != nil {
+		progress("Your toolbox pod is being deleted; waiting for it to go.")
+		if err := m.waitGone(ctx, name); err != nil {
+			return PodInfo{}, err
+		}
+		p = nil
+	}
+	if p == nil {
+		progress(fmt.Sprintf("Creating your toolbox pod %s (image %s).", name, m.Image))
+		err := m.Kube.Do(ctx, "POST", m.path(""), Pod(name, user, m.Image), nil)
+		if err != nil && !kube.IsConflict(err) {
+			return PodInfo{}, fmt.Errorf("creating pod %s: %w", name, err)
+		}
+	}
+	return m.waitReady(ctx, name, progress)
+}
+
+func describe(p *pod) string {
+	if p.Status.Phase == "Failed" || p.Status.Phase == "Succeeded" {
+		return "it has stopped"
+	}
+	return "a new toolbox image"
+}
+
+func (m *Manager) waitReady(ctx context.Context, name string, progress func(string)) (PodInfo, error) {
+	limit := m.Ready
+	if limit == 0 {
+		limit = 15 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	last := ""
+	for {
+		p, err := m.get(ctx, name)
+		if err != nil {
+			if ctx.Err() != nil {
+				return PodInfo{}, fmt.Errorf("toolbox pod %s is not ready after %s", name, limit)
+			}
+			return PodInfo{}, fmt.Errorf("reading pod %s: %w", name, err)
+		}
+		state := p.Status.Phase
+		for _, c := range p.Status.ContainerStatuses {
+			if w := c.State.Waiting; w != nil && w.Reason != "" {
+				state += ", " + w.Reason
+				if w.Reason == "ErrImagePull" || w.Reason == "ImagePullBackOff" || w.Reason == "InvalidImageName" {
+					return PodInfo{}, fmt.Errorf("toolbox pod %s cannot pull image %s: %s", name, m.Image, w.Message)
+				}
+			}
+		}
+		if state != last {
+			progress("Pod " + name + ": " + state)
+			last = state
+		}
+		if p.Status.Phase == "Running" {
+			log, err := m.Kube.Raw(ctx, "GET", m.path(name)+"/log?container="+Container+"&tailLines=50", nil)
+			if err == nil && bytes.Contains(log, []byte(failedLine)) {
+				return PodInfo{}, fmt.Errorf("toolbox pod %s did not start: %s", name, lastLines(log, 3))
+			}
+			if err == nil && bytes.Contains(log, []byte(ReadyLine)) {
+				return PodInfo{Name: name, UID: p.Metadata.UID}, nil
+			}
+		}
+		if p.Status.Phase == "Failed" {
+			return PodInfo{}, fmt.Errorf("toolbox pod %s failed: %s %s", name, p.Status.Reason, p.Status.Message)
+		}
+		select {
+		case <-ctx.Done():
+			return PodInfo{}, fmt.Errorf("toolbox pod %s is not ready after %s (%s)", name, limit, state)
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+func lastLines(b []byte, n int) string {
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.Join(lines, " / ")
+}
+
+// Delete deletes the user's toolbox pod, if there is one.
+func (m *Manager) Delete(ctx context.Context, user string) error {
+	err := m.Kube.Do(ctx, "DELETE", m.path(PodName(user)), nil, nil)
+	if kube.IsNotFound(err) {
+		return nil
+	}
+	return err
+}
+
+func (m *Manager) deleteAndWait(ctx context.Context, name string) error {
+	if err := m.Kube.Do(ctx, "DELETE", m.path(name), nil, nil); err != nil && !kube.IsNotFound(err) {
+		return fmt.Errorf("deleting pod %s: %w", name, err)
+	}
+	return m.waitGone(ctx, name)
+}
+
+func (m *Manager) waitGone(ctx context.Context, name string) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	for {
+		_, err := m.get(ctx, name)
+		if kube.IsNotFound(err) {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("pod %s is still being deleted after 5 minutes", name)
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+// Setup writes files into the pod.
+func (m *Manager) Setup(ctx context.Context, name string, files []File) error {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	conn, err := m.Kube.Exec(ctx, m.Namespace, name, Container, []string{"sh", "-c", setupScript}, false)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	if err := websocket.Message.Send(conn, append([]byte{kube.Stdin}, SetupInput(files)...)); err != nil {
+		return fmt.Errorf("setting up pod %s: %w", name, err)
+	}
+	var stderr bytes.Buffer
+	for {
+		var msg []byte
+		if err := websocket.Message.Receive(conn, &msg); err != nil {
+			return fmt.Errorf("setting up pod %s: the connection ended before the setup did (%s)", name, strings.TrimSpace(stderr.String()))
+		}
+		if len(msg) == 0 {
+			continue
+		}
+		switch msg[0] {
+		case kube.Stderr:
+			if stderr.Len() < 4096 {
+				stderr.Write(msg[1:])
+			}
+		case kube.Status:
+			if err := kube.ExecStatus(msg[1:]); err != nil {
+				return fmt.Errorf("setting up pod %s: %s %s", name, err, strings.TrimSpace(stderr.String()))
+			}
+			return nil
+		}
+	}
+}
+
+// Shell opens the user's shell in the pod, ROWS by COLS characters.
+func (m *Manager) Shell(ctx context.Context, user, name string, rows, cols int) (*websocket.Conn, error) {
+	return m.Kube.Exec(ctx, m.Namespace, name, Container, ShellCommand(ShellName(user), rows, cols), true)
+}

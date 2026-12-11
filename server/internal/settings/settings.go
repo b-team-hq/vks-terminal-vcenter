@@ -1,0 +1,120 @@
+// Package settings reads the server's settings: settings.json, which the Supervisor Service writes
+// into a ConfigMap from the values the administrator gave when installing it.
+package settings
+
+import (
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+)
+
+// Settings are what the server needs to know about the VCF it runs in. None of it is secret.
+type Settings struct {
+	// Namespace is the service's own vSphere Namespace, where the toolbox pods run. The
+	// POD_NAMESPACE environment variable, when set, wins.
+	Namespace string `json:"namespace"`
+	VCenter   struct {
+		// Host is vCenter's name as its certificate gives it, such as vcenter.example.com.
+		Host string `json:"host"`
+		// Address, if set, is dialled instead of resolving Host.
+		Address string `json:"address"`
+		// CABundle is vCenter's trusted root certificates (PEM). They must verify vCenter and the
+		// Supervisor's API endpoint.
+		CABundle string `json:"caBundle"`
+	} `json:"vcenter"`
+	Supervisor struct {
+		// Endpoint is the Supervisor's API address (host or host:port), as kubectl vsphere login
+		// uses it: its /wcp/login signs users in.
+		Endpoint string `json:"endpoint"`
+	} `json:"supervisor"`
+	// RequiredPrivilege is the vCenter privilege a user needs on the root folder to use the
+	// terminal, such as Namespaces.Manage.
+	RequiredPrivilege string `json:"requiredPrivilege"`
+	// ToolboxImage is the image of the users' toolbox pods: a VKS Terminal toolbox image.
+	ToolboxImage string `json:"toolboxImage"`
+
+	roots *x509.CertPool
+}
+
+// Load reads and checks the settings file at path.
+func Load(path string) (*Settings, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("reading the settings: %w", err)
+	}
+	s, err := Parse(b)
+	if err != nil {
+		return nil, fmt.Errorf("settings %s: %w", path, err)
+	}
+	if ns := os.Getenv("POD_NAMESPACE"); ns != "" {
+		s.Namespace = ns
+	}
+	if s.Namespace == "" {
+		return nil, errors.New("no namespace: set POD_NAMESPACE or namespace in the settings")
+	}
+	return s, nil
+}
+
+// Parse reads settings from JSON and checks them.
+func Parse(b []byte) (*Settings, error) {
+	var s Settings
+	if err := json.Unmarshal(b, &s); err != nil {
+		return nil, err
+	}
+	var missing []string
+	for name, v := range map[string]string{
+		"vcenter.host":        s.VCenter.Host,
+		"vcenter.caBundle":    s.VCenter.CABundle,
+		"supervisor.endpoint": s.Supervisor.Endpoint,
+		"toolboxImage":        s.ToolboxImage,
+	} {
+		if strings.TrimSpace(v) == "" {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("missing %s", strings.Join(sorted(missing), ", "))
+	}
+	if s.RequiredPrivilege == "" {
+		s.RequiredPrivilege = "Namespaces.Manage"
+	}
+	roots, n := x509.NewCertPool(), 0
+	rest := []byte(s.VCenter.CABundle)
+	for {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		c, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("vcenter.caBundle: %w", err)
+		}
+		roots.AddCert(c)
+		n++
+	}
+	if n == 0 {
+		return nil, errors.New("vcenter.caBundle holds no PEM certificate")
+	}
+	s.roots = roots
+	return &s, nil
+}
+
+// Roots are the certificates that verify vCenter and the Supervisor's endpoint.
+func (s *Settings) Roots() *x509.CertPool { return s.roots }
+
+func sorted(a []string) []string {
+	for i := 1; i < len(a); i++ {
+		for j := i; j > 0 && a[j] < a[j-1]; j-- {
+			a[j], a[j-1] = a[j-1], a[j]
+		}
+	}
+	return a
+}

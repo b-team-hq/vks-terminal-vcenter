@@ -1,0 +1,393 @@
+// The page of VKS Terminal for vCenter, shown in the vSphere Client. vCenter says who the user is
+// (the session token from the vSphere Client SDK goes with every call); the user types their
+// password once, which the server passes to the Supervisor and drops; then a terminal opens in the
+// user's toolbox pod.
+import { Terminal } from '@xterm/xterm';
+import { FitAddon } from '@xterm/addon-fit';
+import { Unicode11Addon } from '@xterm/addon-unicode11';
+import { WebglAddon } from '@xterm/addon-webgl';
+import '@xterm/xterm/css/xterm.css';
+import './style.css';
+
+interface Sdk {
+  initialize(ready: () => void): void;
+  app: {
+    getSessionInfo(callback: (info: { sessionToken?: string }) => void): void;
+    getTheme?(): { name?: string } | undefined;
+  };
+}
+
+declare global {
+  interface Window {
+    htmlClientSdk?: Sdk;
+  }
+}
+
+interface Info {
+  user: string;
+  fullName?: string;
+  signedIn: boolean;
+  expires?: string;
+  pod: string;
+  version: string;
+}
+
+/** What the server says over the terminal connection, in text frames. */
+interface Message {
+  type: 'progress' | 'open' | 'exit' | 'ping';
+  text?: string;
+  code?: string;
+}
+
+class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code: string,
+  ) {
+    super(message);
+  }
+}
+
+const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+const encoder = new TextEncoder();
+
+function sessionToken(): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const sdk = window.htmlClientSdk;
+    if (!sdk) {
+      reject(new Error('Open VKS Terminal from the vSphere Client.'));
+      return;
+    }
+    sdk.app.getSessionInfo((info) =>
+      info?.sessionToken ? resolve(info.sessionToken) : reject(new Error('The vSphere Client gave no session: reload the page.')),
+    );
+  });
+}
+
+/** Calls the server's API with the user's vSphere Client session. */
+async function api<T>(path: string, body?: unknown): Promise<T> {
+  const token = await sessionToken();
+  const resp = await fetch(new URL(path, location.href), {
+    method: 'POST',
+    headers: { 'X-VC-Session': token, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const out = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new ApiError(out.error || `The server answered ${resp.status}.`, resp.status, out.code || '');
+  }
+  return out as T;
+}
+
+/** The password as base64 of its UTF-8 bytes: the server decodes it into bytes it can clear. */
+function base64(text: string): string {
+  let s = '';
+  for (const b of encoder.encode(text)) {
+    s += String.fromCharCode(b);
+  }
+  return btoa(s);
+}
+
+const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** The terminal, and its connection to the user's toolbox pod. */
+class Console {
+  readonly term = new Terminal({
+    allowProposedApi: true,
+    cursorBlink: true,
+    fontFamily: '"Cascadia Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace',
+    fontSize: 13,
+    scrollback: 5000,
+    theme: { background: '#17242b', foreground: '#e9ecef', cursor: '#e9ecef' },
+  });
+  private readonly fit = new FitAddon();
+  private ws?: WebSocket;
+  private size = '';
+  private connected = false;
+  private retries = 0;
+  private openedAt = 0;
+  /** The last progress note, such as the contexts set up: the shell's redraw wipes it from the screen. */
+  private note = '';
+  private keepalive?: ReturnType<typeof setInterval>;
+  private resizeTimer?: ReturnType<typeof setTimeout>;
+
+  constructor(
+    private readonly el: HTMLElement,
+    private readonly events: { state(text: string): void; signin(): void },
+  ) {
+    this.term.loadAddon(this.fit);
+    this.term.loadAddon(new Unicode11Addon());
+    this.term.unicode.activeVersion = '11';
+    this.term.open(el);
+    try {
+      this.term.loadAddon(new WebglAddon());
+    } catch {
+      // The DOM renderer stays.
+    }
+    this.term.onData((d) => this.send(encoder.encode(d)));
+    this.term.onBinary((d) => this.send(Uint8Array.from(d, (c) => c.charCodeAt(0) & 0xff)));
+    new ResizeObserver(() => this.resized()).observe(el);
+  }
+
+  private send(b: Uint8Array): void {
+    if (this.connected && this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(b);
+    }
+  }
+
+  /** Opens a connection to the user's shell, at the terminal's size. */
+  async connect(): Promise<void> {
+    this.close();
+    this.el.hidden = false;
+    this.fit.fit();
+    this.events.state('Connecting…');
+    let ticket: string;
+    try {
+      ticket = (await api<{ ticket: string }>('api/ticket')).ticket;
+    } catch (e) {
+      this.ended(errorText(e), e instanceof ApiError ? e.code : '');
+      return;
+    }
+    const { rows, cols } = this.term;
+    this.size = `${rows}x${cols}`;
+    const url = new URL(`api/terminal?ticket=${encodeURIComponent(ticket)}&rows=${rows}&cols=${cols}`, location.href);
+    url.protocol = url.protocol === 'http:' ? 'ws:' : 'wss:';
+    const ws = new WebSocket(url);
+    ws.binaryType = 'arraybuffer';
+    this.ws = ws;
+    ws.onmessage = (ev: MessageEvent<ArrayBuffer | string>) => {
+      if (ws !== this.ws) {
+        return;
+      }
+      if (typeof ev.data !== 'string') {
+        this.term.write(new Uint8Array(ev.data));
+        return;
+      }
+      const m = JSON.parse(ev.data) as Message;
+      switch (m.type) {
+        case 'progress':
+          this.term.write(`\x1b[2m${m.text}\x1b[0m\r\n`);
+          this.note = m.text ?? '';
+          this.events.state(this.note);
+          break;
+        case 'open':
+          this.connected = true;
+          this.openedAt = Date.now();
+          this.events.state(this.note);
+          this.term.focus();
+          this.resized();
+          break;
+        case 'exit':
+          this.ended(m.text || 'The connection ended.', m.code || '');
+          break;
+      }
+    };
+    ws.onclose = () => {
+      if (ws !== this.ws) {
+        return;
+      }
+      const was = this.connected;
+      this.stop();
+      if (was && (Date.now() - this.openedAt > 60_000 || this.retries < 3)) {
+        // A dropped connection (a sleeping laptop, a proxy) goes back to the same shell.
+        this.retries = Date.now() - this.openedAt > 60_000 ? 1 : this.retries + 1;
+        this.term.write('\r\n\x1b[2mThe connection dropped: reconnecting.\x1b[0m\r\n');
+        setTimeout(() => void this.connect(), 1000 * this.retries);
+      } else if (was || this.ws) {
+        this.ended('The connection closed.', '');
+      }
+    };
+    // Something that types nothing, every 30 seconds, so that no proxy idles the connection out.
+    this.keepalive = setInterval(() => ws.readyState === WebSocket.OPEN && ws.send(new Uint8Array(0)), 30_000);
+  }
+
+  private ended(text: string, code: string): void {
+    this.stop();
+    this.ws = undefined;
+    this.term.write(`\r\n\x1b[31m${text}\x1b[0m\r\n`);
+    this.events.state(text);
+    if (code === 'signin') {
+      this.events.signin();
+    }
+  }
+
+  private stop(): void {
+    this.connected = false;
+    clearInterval(this.keepalive);
+  }
+
+  /** Closes the connection; the shell goes on in the pod. */
+  close(): void {
+    const ws = this.ws;
+    this.ws = undefined;
+    this.stop();
+    ws?.close();
+  }
+
+  /**
+   * A vSphere Pod cannot resize a connected shell, so once the size settles the page connects
+   * again at the new size, back to the same shell, which redraws.
+   */
+  private resized(): void {
+    if (this.el.hidden) {
+      return;
+    }
+    this.fit.fit();
+    clearTimeout(this.resizeTimer);
+    this.resizeTimer = setTimeout(() => {
+      if (this.connected && this.size !== `${this.term.rows}x${this.term.cols}`) {
+        void this.connect();
+      }
+    }, 400);
+  }
+
+  hide(): void {
+    this.close();
+    this.el.hidden = true;
+  }
+}
+
+class Page {
+  private info?: Info;
+  private readonly console: Console;
+  private deleteArmed?: ReturnType<typeof setTimeout>;
+
+  constructor() {
+    this.console = new Console($('terminal'), {
+      state: (text) => this.status(text),
+      signin: () => this.askPassword(),
+    });
+    $<HTMLFormElement>('signin').addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      void this.signIn();
+    });
+    $('reconnect').addEventListener('click', () => void this.console.connect());
+    $('signout').addEventListener('click', () => void this.signOut());
+    $('delete').addEventListener('click', () => void this.deleteToolbox());
+  }
+
+  async start(): Promise<void> {
+    const theme = window.htmlClientSdk?.app.getTheme?.()?.name;
+    document.body.classList.toggle('dark', theme === 'dark');
+    try {
+      this.show(await api<Info>('api/session'));
+    } catch (e) {
+      this.fail(errorText(e));
+      return;
+    }
+    if (this.info?.signedIn) {
+      void this.console.connect();
+    } else {
+      this.askPassword();
+    }
+  }
+
+  private show(info: Info): void {
+    this.info = info;
+    $('user').textContent = info.user;
+    $('user').title = `${info.fullName || info.user} · toolbox pod ${info.pod} · VKS Terminal for vCenter ${info.version}`;
+    const until = info.expires ? new Date(info.expires) : undefined;
+    $('expires').textContent = until ? `signed in until ${until.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : '';
+    for (const id of ['reconnect', 'signout']) {
+      $<HTMLButtonElement>(id).hidden = !info.signedIn;
+    }
+    $<HTMLButtonElement>('delete').hidden = false;
+  }
+
+  private status(text: string): void {
+    $('status').textContent = text;
+  }
+
+  private fail(text: string): void {
+    $('message').textContent = text;
+    $('message').hidden = false;
+    $('signin').hidden = true;
+    this.console.hide();
+  }
+
+  private askPassword(): void {
+    this.console.hide();
+    if (this.info) {
+      this.show({ ...this.info, signedIn: false, expires: undefined });
+      $('signin-user').textContent = this.info.user;
+    }
+    $('signin').hidden = false;
+    $('password').focus();
+  }
+
+  private async signIn(): Promise<void> {
+    const input = $<HTMLInputElement>('password');
+    const button = $<HTMLButtonElement>('signin-button');
+    const password = input.value;
+    input.value = '';
+    if (!password) {
+      return;
+    }
+    button.disabled = true;
+    $('signin-error').textContent = '';
+    try {
+      this.show(await api<Info>('api/signin', { password: base64(password) }));
+      $('signin').hidden = true;
+      void this.console.connect();
+    } catch (e) {
+      if (e instanceof ApiError && (e.code === 'session' || e.code === 'privilege')) {
+        this.fail(e.message);
+      } else {
+        $('signin-error').textContent = errorText(e);
+        input.focus();
+      }
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  private async signOut(): Promise<void> {
+    try {
+      this.console.hide();
+      this.show(await api<Info>('api/signout'));
+      this.status('Signed out. The toolbox pod and its shell stay, without your tokens once they expire.');
+      this.askPassword();
+    } catch (e) {
+      this.status(errorText(e));
+    }
+  }
+
+  /** Deletes the toolbox pod: a second click within five seconds confirms. */
+  private async deleteToolbox(): Promise<void> {
+    const button = $<HTMLButtonElement>('delete');
+    if (!this.deleteArmed) {
+      button.textContent = 'Click again to delete';
+      this.deleteArmed = setTimeout(() => {
+        this.deleteArmed = undefined;
+        button.textContent = 'Delete toolbox';
+      }, 5000);
+      return;
+    }
+    clearTimeout(this.deleteArmed);
+    this.deleteArmed = undefined;
+    button.textContent = 'Delete toolbox';
+    button.disabled = true;
+    try {
+      this.console.hide();
+      this.show(await api<Info>('api/toolbox/delete'));
+      this.status('Your toolbox pod was deleted, with its files and shell. Reconnect creates a new one.');
+      if (!this.info?.signedIn) {
+        this.askPassword();
+      }
+    } catch (e) {
+      this.status(errorText(e));
+    } finally {
+      button.disabled = false;
+    }
+  }
+}
+
+const page = new Page();
+const sdk = window.htmlClientSdk;
+if (sdk) {
+  sdk.initialize(() => void page.start());
+} else {
+  $('message').textContent = 'Open VKS Terminal from the vSphere Client: this page needs its session.';
+  $('message').hidden = false;
+}

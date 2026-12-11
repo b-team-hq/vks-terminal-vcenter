@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# package/test DIR: builds the Supervisor Service file for a made-up image, then renders its
+# Package's inline templates with ytt, given values shaped like the ones the install script and the
+# Supervisor pass, and checks what comes out. Needs ytt, jq and openssl; works in DIR.
+set -euo pipefail
+[ $# -eq 1 ] || { echo "usage: $0 DIR" >&2; exit 2; }
+dir=$(cd "$(dirname "$0")" && pwd)
+work=$1/package-test
+rm -rf "$work"
+mkdir -p "$work/fetched"
+fail() { echo "package/test: $*" >&2; exit 1; }
+
+image=registry.example.com/vks-terminal-vcenter@sha256:$(printf '%064d' 0)
+"$dir/build" "$image" 9.9.9 >"$work/service.yml"
+grep -v '^---$' "$work/service.yml" | jq -s . >"$work/docs.json"
+[ "$(jq -r '[.[].kind] | join(",")' "$work/docs.json")" = PackageMetadata,Package ] || fail "expected a PackageMetadata and a Package"
+jq -e '.[1].metadata.name == "vks-terminal-vcenter.b-team-hq.github.io.9.9.9" and .[1].spec.version == "9.9.9"' "$work/docs.json" >/dev/null ||
+  fail "the Package's name or version is wrong"
+jq -r '.[1].spec.template.spec.fetch[0].inline.paths | keys[]' "$work/docs.json" | while read -r path; do
+  mkdir -p "$work/fetched/$(dirname "$path")"
+  jq -r --arg p "$path" '.[1].spec.template.spec.fetch[0].inline.paths[$p]' "$work/docs.json" >"$work/fetched/$path"
+done
+
+openssl req -x509 -newkey rsa:2048 -nodes -keyout /dev/null -subj /CN=test-root -days 1 2>/dev/null >"$work/root.pem"
+# What the install script sends (JSON is YAML), and the namespace the Supervisor adds.
+jq -n --rawfile ca "$work/root.pem" '{
+  vcenter: {host: "vc.example.com", address: "", caBundle: $ca},
+  supervisor: {endpoint: "192.0.2.10"}}' >"$work/config.yml"
+echo 'namespace: svc-vks-terminal-vcenter-abcde' >"$work/supervisor.yml"
+
+ytt -f "$work/fetched/config" --data-values-file "$work/config.yml" --data-values-file "$work/supervisor.yml" \
+  -o json >"$work/rendered.json"
+# ytt -o json prints one JSON object per document.
+objects=$(jq -cs . "$work/rendered.json")
+[ "$(jq -r '[.[].kind] | sort | join(",")' <<<"$objects")" = ConfigMap,Deployment,Role,RoleBinding,Service,ServiceAccount ] ||
+  fail "unexpected objects: $(jq -c '[.[].kind]' <<<"$objects")"
+settings=$(jq -r '.[] | select(.kind == "ConfigMap") | .data["settings.json"]' <<<"$objects")
+jq -e --rawfile ca "$work/root.pem" '.namespace == "svc-vks-terminal-vcenter-abcde" and .vcenter.host == "vc.example.com"
+  and .vcenter.caBundle == $ca and .supervisor.endpoint == "192.0.2.10" and .requiredPrivilege == "Namespaces.Manage"
+  and (.toolboxImage | startswith("ghcr.io/b-team-hq/vks-terminal/vks-terminal:"))' <<<"$settings" >/dev/null ||
+  fail "the settings are wrong: $settings"
+jq -e --arg image "$image" '.[] | select(.kind == "Deployment") | .spec.template.spec.containers[0].image == $image' <<<"$objects" >/dev/null ||
+  fail "the Deployment does not run $image"
+jq -e '.[] | select(.kind == "RoleBinding") | .subjects[0].namespace == "svc-vks-terminal-vcenter-abcde"' <<<"$objects" >/dev/null ||
+  fail "the RoleBinding's subject is not in the service's vSphere Namespace"
+jq -e '.[] | select(.kind == "Service") | .spec.type == "LoadBalancer"' <<<"$objects" >/dev/null || fail "the Service is not a LoadBalancer"
+echo "package/test: ok ($(jq -r '[.[].kind] | join(", ")' <<<"$objects"))"

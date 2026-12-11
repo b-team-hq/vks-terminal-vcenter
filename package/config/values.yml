@@ -1,0 +1,18 @@
+#@data/values-schema
+---
+#@schema/desc "The service's vSphere Namespace: the Supervisor sets it"
+namespace: ""
+vcenter:
+  #@schema/desc "vCenter's name, as its certificate gives it"
+  host: ""
+  #@schema/desc "An address to reach vCenter at, if the Supervisor cannot resolve its name"
+  address: ""
+  #@schema/desc "vCenter's trusted root certificates (PEM): they must verify vCenter and the Supervisor's API endpoint"
+  caBundle: ""
+supervisor:
+  #@schema/desc "The Supervisor's API endpoint, as kubectl vsphere login uses it"
+  endpoint: ""
+#@schema/desc "The vCenter privilege, on the root folder, that users need to open a terminal"
+requiredPrivilege: Namespaces.Manage
+#@schema/desc "The image of the users' toolbox pods: a VKS Terminal toolbox image"
+toolboxImage: ghcr.io/b-team-hq/vks-terminal/vks-terminal:1.36-0.8.1

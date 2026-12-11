@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# package/build IMAGE VERSION: prints the Supervisor Service definition of VKS Terminal for vCenter,
+# its PackageMetadata and its Package (JSON documents, which are YAML), with the templates in
+# config/ inline and IMAGE (a digest reference) as the server's image. vCenter takes this file when
+# a vSphere administrator adds the service.
+set -euo pipefail
+[ $# -eq 2 ] || { echo "usage: $0 IMAGE VERSION" >&2; exit 2; }
+image=$1 version=$2
+case $image in *@sha256:*) ;; *) echo "$0: IMAGE must be a digest reference (…@sha256:…)" >&2; exit 2;; esac
+dir=$(cd "$(dirname "$0")" && pwd)
+id=vks-terminal-vcenter.b-team-hq.github.io
+server=$(sed "s#__IMAGE__#$image#" "$dir/config/server.yml")
+jq -n --arg id "$id" '{
+  apiVersion: "data.packaging.carvel.dev/v1alpha1", kind: "PackageMetadata", metadata: {name: $id},
+  spec: {
+    displayName: "VKS Terminal for vCenter",
+    shortDescription: "A terminal with kubectl and k9s in the vSphere Client",
+    longDescription: "A vSphere Client page that opens a terminal with kubectl, k9s and helm, acting as the signed-in vSphere administrator on the Supervisor, its vSphere Namespaces and their VKS clusters.",
+    providerName: "VKS Terminal",
+    maintainers: [{name: "VKS Terminal"}],
+    supportDescription: "https://github.com/b-team-hq/vks-terminal-vcenter"
+  }}'
+echo '---'
+jq -n --arg id "$id" --arg version "$version" --rawfile values "$dir/config/values.yml" --arg server "$server" '{
+  apiVersion: "data.packaging.carvel.dev/v1alpha1", kind: "Package", metadata: {name: ($id + "." + $version)},
+  spec: {
+    refName: $id, version: $version, licenses: ["Apache-2.0"],
+    template: {spec: {
+      fetch: [{inline: {paths: {"config/values.yml": $values, "config/server.yml": $server}}}],
+      template: [{ytt: {paths: ["config/"]}}],
+      deploy: [{kapp: {}}]
+    }}
+  }}'
