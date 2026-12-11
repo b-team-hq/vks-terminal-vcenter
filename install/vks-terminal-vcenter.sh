@@ -273,6 +273,10 @@ install_service() {
       note "vCenter is still checking the new version (try $try); waiting 20 s"
       sleep 20
     done
+    if grep -q 'not compatible' "$work/body"; then
+      die "vCenter refused the upgrade to $version: it upgrades only to a newer version than the installed one" \
+        "(a pre-release, such as 1.2.0-rc.1, is older than 1.2.0). Uninstall first to go back to an older version."
+    fi
     die "vCenter refused the upgrade: $(head -c 500 "$work/body")"
   fi
   [ "$(code)" = 404 ] || die "reading the service on the Supervisor: HTTP $(code) $(head -c 300 "$work/body")"
