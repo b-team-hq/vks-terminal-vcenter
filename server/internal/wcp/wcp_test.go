@@ -1,0 +1,103 @@
+package wcp
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/b-team-hq/vks-terminal-vcenter/server/internal/testpki"
+)
+
+// jwt makes an unsigned token with sub and exp.
+func jwt(sub string, exp time.Time) string {
+	part := func(v any) string { b, _ := json.Marshal(v); return base64.RawURLEncoding.EncodeToString(b) }
+	return part(map[string]string{"alg": "RS256"}) + "." + part(map[string]any{"sub": sub, "exp": exp.Unix()}) + ".sig"
+}
+
+var exp = time.Now().Add(10 * time.Hour).Truncate(time.Second)
+
+func supervisor(t *testing.T, ca string) *Client {
+	sv := jwt("Administrator@vsphere.local", exp)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		switch {
+		case r.Method == "POST" && r.URL.Path == "/wcp/login" && strings.HasPrefix(auth, "Basic "):
+			user, pass, _ := r.BasicAuth()
+			if user != "Administrator@vsphere.local" || pass != "pa:ss wörd" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]string{"session_id": sv})
+		case r.Method == "POST" && r.URL.Path == "/wcp/login" && auth == "Bearer "+sv:
+			var in map[string]string
+			b, _ := io.ReadAll(r.Body)
+			json.Unmarshal(b, &in)
+			if in["guest_cluster_name"] != "demo" || in["guest_cluster_namespace"] != "ns1" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]string{
+				"session_id": jwt("Administrator@vsphere.local", exp), "guest_cluster_server": "192.0.2.20", "guest_cluster_ca": ca,
+			})
+		case r.Method == "GET" && r.URL.Path == "/wcp/workloads" && auth == "Bearer "+sv:
+			io.WriteString(w, `[{"namespace":"ns1","master_host":"192.0.2.10"},{"namespace":"svc-x"}]`)
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return New(strings.TrimPrefix(srv.URL, "https://"), srv.Client())
+}
+
+func TestLoginAndCluster(t *testing.T) {
+	ca := string(testpki.CA())
+	for _, form := range []string{ca, base64.StdEncoding.EncodeToString([]byte(ca))} {
+		c := supervisor(t, form)
+		ctx := context.Background()
+		password := []byte("pa:ss wörd")
+		sv, err := c.Login(ctx, "Administrator@vsphere.local", password)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sv.Subject != "Administrator@vsphere.local" || !sv.Expires.Equal(exp) {
+			t.Errorf("token %+v", sv)
+		}
+		cl, err := c.Cluster(ctx, sv, "ns1", "demo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cl.Server != "https://192.0.2.20:6443" || !strings.HasPrefix(string(cl.CA), "-----BEGIN CERTIFICATE") {
+			t.Errorf("cluster %s, CA %.30q", cl.Server, cl.CA)
+		}
+		ns, err := c.Namespaces(ctx, sv)
+		if err != nil || strings.Join(ns, ",") != "ns1,svc-x" {
+			t.Errorf("namespaces %v %v", ns, err)
+		}
+	}
+}
+
+func TestLoginRefused(t *testing.T) {
+	c := supervisor(t, string(testpki.CA()))
+	if _, err := c.Login(context.Background(), "Administrator@vsphere.local", []byte("wrong")); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := c.Cluster(context.Background(), Token{Value: "other"}, "ns1", "demo"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestParse(t *testing.T) {
+	if _, err := Parse("not-a-jwt"); err == nil {
+		t.Error("accepted a non-JWT")
+	}
+	if _, err := Parse(jwt("", exp)); err == nil {
+		t.Error("accepted a JWT without a subject")
+	}
+}

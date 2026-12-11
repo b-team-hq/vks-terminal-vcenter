@@ -1,0 +1,136 @@
+:root {
+  --bg: #fafafa;
+  --fg: #21333b;
+  --muted: #565656;
+  --line: #dddddd;
+  --accent: #0072a3;
+  --error: #c21d00;
+  font-family: 'Clarity City', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  font-size: 14px;
+}
+
+body.dark {
+  --bg: #1b2a32;
+  --fg: #e9ecef;
+  --muted: #adbbc4;
+  --line: #485864;
+  --accent: #49afd9;
+  --error: #f27963;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--fg);
+}
+
+header {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  padding: 0.5rem 1rem;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+
+#user,
+#expires,
+#status {
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#status {
+  flex: 1;
+}
+
+.actions {
+  display: flex;
+  gap: 0.5rem;
+}
+
+button {
+  font: inherit;
+  padding: 0.25rem 0.75rem;
+  border: 1px solid var(--accent);
+  border-radius: 3px;
+  background: transparent;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+button[type='submit'] {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+main {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+#message {
+  margin: 2rem;
+  color: var(--error);
+}
+
+#signin {
+  max-width: 34rem;
+  margin: 2rem;
+}
+
+#signin h1 {
+  font-size: 1.3rem;
+  font-weight: 400;
+}
+
+#signin label {
+  display: block;
+  margin: 1rem 0 0.25rem;
+}
+
+#signin input {
+  font: inherit;
+  width: 20rem;
+  padding: 0.3rem;
+  margin-right: 0.5rem;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--fg);
+}
+
+#signin-error {
+  color: var(--error);
+  min-height: 1.2em;
+}
+
+.note {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+#terminal {
+  flex: 1;
+  min-height: 0;
+  padding: 4px;
+  background: #17242b;
+}
+
+[hidden] {
+  display: none !important;
+}

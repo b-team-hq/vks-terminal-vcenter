@@ -1,0 +1,125 @@
+# CI: checks and builds every part of VKS Terminal for vCenter on GitHub's runners. It publishes
+# nothing: its token can only read the repository, and it logs in to no registry. "CI result" sums
+# up the run in one check.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  server:
+    name: server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check (gofmt, vet, tests), offline with the vendored modules
+        run: make check-server
+
+  web:
+    name: web
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Type-check and build the page
+        run: make check-web web
+      - name: Summary
+        run: |
+          { echo '### Page'; echo '```'; (cd server/internal/webui/dist && ls -l); echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  scripts:
+    name: scripts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Shellcheck
+        run: make check-scripts
+      - name: The install script's usage
+        run: install/vks-terminal-vcenter.sh --help
+
+  package:
+    name: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      YTT_VERSION: v0.56.0
+      YTT_SHA256: b6dd3ed8774c98e17f0e6d5d50486ab796b455d4068cc2dde761e78694303300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install ytt
+        run: |
+          bin=$RUNNER_TEMP/bin
+          mkdir -p "$bin"
+          curl -fsSL --retry 3 -o "$bin/ytt" "https://github.com/carvel-dev/ytt/releases/download/$YTT_VERSION/ytt-linux-amd64"
+          echo "$YTT_SHA256  $bin/ytt" | sha256sum -c -
+          chmod +x "$bin/ytt"
+          echo "$bin" >> "$GITHUB_PATH"
+      - name: Build the Supervisor Service file and render its Package as the Supervisor would
+        run: package/test "$RUNNER_TEMP"
+
+  image:
+    name: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build the server's image
+        run: make image
+      - name: Test the image
+        run: |
+          version=$(tr -d ' \n' < VERSION)
+          [ "$(podman run --rm "vks-terminal-vcenter:$version" version)" = "$version" ]
+          { echo "### vks-terminal-vcenter:$version"; echo '```'
+            podman image ls --format '{{.Repository}}:{{.Tag}} {{.ID}} {{.Size}}' "vks-terminal-vcenter:$version"
+            echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  result:
+    name: CI result
+    needs: [server, web, scripts, package, image]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Jobs: $RESULTS"
+          for r in $RESULTS; do
+            case $r in success) ;; *) exit 1 ;; esac
+          done

@@ -1,3 +1,4 @@
-# Build output.
 /dist/
-/server/dist/
+/web/node_modules/
+/server/internal/webui/dist/*
+!/server/internal/webui/dist/placeholder.txt

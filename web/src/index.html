@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>VKS Terminal</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!-- The vSphere Client SDK, from vCenter: this page is served through vCenter's plugin proxy. -->
+    <script src="/api/ui/htmlClientSdk.js"></script>
+    <link rel="stylesheet" href="app.css" />
+  </head>
+  <body>
+    <header>
+      <strong>VKS Terminal</strong>
+      <span id="user"></span>
+      <span id="expires"></span>
+      <span id="status" role="status"></span>
+      <span class="actions">
+        <button id="reconnect" type="button" hidden>Reconnect</button>
+        <button id="signout" type="button" hidden>Sign out</button>
+        <button id="delete" type="button" hidden title="Delete your toolbox pod, its files and its shell">Delete toolbox</button>
+      </span>
+    </header>
+    <main>
+      <p id="message" hidden></p>
+      <form id="signin" hidden autocomplete="off">
+        <h1>Sign in to the Supervisor</h1>
+        <p>
+          You are signed in to vCenter as <strong id="signin-user"></strong>. Enter your password once to give
+          your terminal your access to the Supervisor, its vSphere Namespaces and their VKS clusters, for about
+          ten hours.
+        </p>
+        <label for="password">Password</label>
+        <input id="password" type="password" autocomplete="off" required />
+        <button id="signin-button" type="submit">Sign in</button>
+        <p id="signin-error" role="alert"></p>
+        <p class="note">
+          The password goes to the Supervisor once, to sign you in, and is not kept. kubectl in your toolbox acts
+          as you, with your own tokens, held in memory only.
+        </p>
+      </form>
+      <div id="terminal" hidden></div>
+    </main>
+    <script src="app.js"></script>
+  </body>
+</html>

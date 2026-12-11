@@ -1,0 +1,139 @@
+#! The server of VKS Terminal for vCenter, in the service's own vSphere Namespace. It creates the
+#! users' toolbox pods there with its service account, which may manage only pods, its TLS Secret and
+#! the ConfigMap that publishes its certificate.
+#@ load("@ytt:data", "data")
+#@ load("@ytt:json", "json")
+#@ load("@ytt:sha256", "sha256")
+#@ load("@ytt:struct", "struct")
+#@ settings = json.encode(struct.decode(data.values))
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vks-terminal-vcenter
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: vks-terminal-vcenter
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch, create, delete]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [pods/exec]
+    verbs: [create, get]
+  - apiGroups: [""]
+    resources: [secrets, configmaps]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [vks-terminal-vcenter-tls]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [vks-terminal-vcenter-certificate]
+    verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vks-terminal-vcenter
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: vks-terminal-vcenter
+subjects:
+  - kind: ServiceAccount
+    name: vks-terminal-vcenter
+    namespace: #@ data.values.namespace
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vks-terminal-vcenter-settings
+data:
+  settings.json: #@ settings
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vks-terminal-vcenter
+  labels:
+    app.kubernetes.io/name: vks-terminal-vcenter
+spec:
+  #! One replica: the signed-in users' tokens are in its memory.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: vks-terminal-vcenter
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: vks-terminal-vcenter
+      annotations:
+        vks-terminal-vcenter.b-team-hq.github.io/settings: #@ sha256.sum(settings)
+    spec:
+      serviceAccountName: vks-terminal-vcenter
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+      containers:
+        - name: server
+          image: __IMAGE__
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          ports:
+            - name: https
+              containerPort: 8443
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8443
+              scheme: HTTPS
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          #! No requests: a vSphere Pod's requests are reservations.
+          resources:
+            requests:
+              cpu: "0"
+              memory: "0"
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: settings
+              mountPath: /etc/vks-terminal-vcenter
+              readOnly: true
+      volumes:
+        - name: settings
+          configMap:
+            name: vks-terminal-vcenter-settings
+---
+#! What vCenter and the browser reach, through vCenter's plugin proxy.
+apiVersion: v1
+kind: Service
+metadata:
+  name: vks-terminal-vcenter
+spec:
+  type: LoadBalancer
+  selector:
+    app.kubernetes.io/name: vks-terminal-vcenter
+  ports:
+    - name: https
+      port: 443
+      targetPort: 8443
+      protocol: TCP
