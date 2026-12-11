@@ -340,7 +340,14 @@ extension() {
 }
 
 register() {
-  local version=$1 method body url now
+  local version method body url now
+  # The vSphere Client deploys only plugins with a numeric version: a pre-release, such as
+  # 1.2.0-rc.1, registers as 1.2.0.
+  version=${1%%[-+]*}
+  case $version in
+    [0-9]*.[0-9]*.[0-9]*) ;;
+    *) die "cannot make a plugin version of $1" ;;
+  esac
   url=https://$address/plugin.json
   if [ "$(extension)" != null ] && [ -n "$(cat "$work/vim")" ]; then method=UpdateExtension; else method=RegisterExtension; fi
   info "Registering the vSphere Client plugin ($method), version $version, at $url"
