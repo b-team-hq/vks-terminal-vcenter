@@ -129,10 +129,12 @@ jobs:
             Install-Module PSScriptAnalyzer -RequiredVersion 1.24.0 -Scope CurrentUser -Force
           }
           # Excluded: it writes to the console on purpose; its Remove- and New- functions are
-          # internal, asked about as a whole; plural nouns read better here; and its one non-ASCII
-          # character is the copyright sign, in a comment (a BOM would break irm | iex).
+          # internal, asked about as a whole; plural nouns read better here; its one non-ASCII
+          # character is the copyright sign, in a comment (a BOM would break irm | iex); and its
+          # functions read the options from the script block, which the unused-parameter rule misses.
           $found = Invoke-ScriptAnalyzer -Path install-vks-terminal.ps1 -Severity Warning, Error -ExcludeRule `
-            PSAvoidUsingWriteHost, PSUseShouldProcessForStateChangingFunctions, PSUseSingularNouns, PSUseBOMForUnicodeEncodedFile
+            PSAvoidUsingWriteHost, PSUseShouldProcessForStateChangingFunctions, PSUseSingularNouns, `
+            PSUseBOMForUnicodeEncodedFile, PSReviewUnusedParameter
           $found | Format-Table -AutoSize -Wrap RuleName, Line, Message
           if ($found) { exit 1 }
 
