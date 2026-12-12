@@ -1,3 +1,7 @@
+// © Broadcom. All Rights Reserved.
+// The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package kube is the little of the Kubernetes API the server uses, against the Supervisor it runs
 // in: REST calls as its service account or as a user, and exec over a websocket.
 package kube

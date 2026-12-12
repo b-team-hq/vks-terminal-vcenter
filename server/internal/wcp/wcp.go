@@ -1,3 +1,7 @@
+// © Broadcom. All Rights Reserved.
+// The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package wcp signs users in to the Supervisor and its VKS clusters, as kubectl vsphere login does:
 // the Supervisor's /wcp/login takes the user's password once and returns the user's Supervisor
 // token; the same endpoint, given that token, returns the user's token for a VKS cluster.

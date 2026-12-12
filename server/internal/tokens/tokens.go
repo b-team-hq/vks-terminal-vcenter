@@ -1,3 +1,7 @@
+// © Broadcom. All Rights Reserved.
+// The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package tokens holds the signed-in users' Supervisor tokens, in memory only: a restart signs
 // everyone out. It also issues the one-time tickets that open a terminal connection, and limits
 // failed sign-ins.

@@ -1,3 +1,7 @@
+// © Broadcom. All Rights Reserved.
+// The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package certs gives the server its TLS certificate. vCenter pins it when the plugin is
 // registered, so it must outlive restarts: the server makes it once and keeps it in a Secret in
 // its own vSphere Namespace. It publishes the certificate (not the key) in a ConfigMap, where the

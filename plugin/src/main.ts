@@ -1,3 +1,7 @@
+// © Broadcom. All Rights Reserved.
+// The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
+// SPDX-License-Identifier: Apache-2.0
+
 // The page of VKS Terminal for vCenter, shown in the vSphere Client. vCenter says who the user is
 // (the session token from the vSphere Client SDK goes with every call); the user types their
 // password once, which the server passes to the Supervisor and drops; then a terminal opens in the

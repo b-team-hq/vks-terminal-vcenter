@@ -1,5 +1,9 @@
+# © Broadcom. All Rights Reserved.
+# The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: Apache-2.0
+
 # Releases VKS Terminal for vCenter when a tag v<version> is pushed, <version> being VERSION on a
-# commit in main. It checks the parts as CI does, publishes the server's image
+# commit in main. It checks every component as CI does, publishes the server's image
 # ghcr.io/<owner>/vks-terminal-vcenter/vks-terminal-vcenter:<version>, builds the Supervisor Service
 # file for that image (by digest), and makes the GitHub release with that file, the install script
 # and their SHA256SUMS. A version with a GitHub release is not released again; a run that failed
@@ -24,8 +28,6 @@ defaults:
 
 env:
   REPOSITORY: ghcr.io/${{ github.repository_owner }}/vks-terminal-vcenter/vks-terminal-vcenter
-  YTT_VERSION: v0.56.0
-  YTT_SHA256: b6dd3ed8774c98e17f0e6d5d50486ab796b455d4068cc2dde761e78694303300
 
 jobs:
   release:
@@ -54,21 +56,16 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: web/package-lock.json
-      - name: Install ytt
+          cache-dependency-path: plugin/package-lock.json
+      - uses: ./.github/actions/ytt
+      - name: Check every component
         run: |
-          bin=$RUNNER_TEMP/bin
-          mkdir -p "$bin"
-          curl -fsSL --retry 3 -o "$bin/ytt" "https://github.com/carvel-dev/ytt/releases/download/$YTT_VERSION/ytt-linux-amd64"
-          echo "$YTT_SHA256  $bin/ytt" | sha256sum -c -
-          chmod +x "$bin/ytt"
-          echo "$bin" >> "$GITHUB_PATH"
-      - name: Check every part
-        run: |
-          make check
-          package/test "$RUNNER_TEMP"
+          make -C server check
+          make -C plugin check
+          make -C supervisor-service test
+          make -C installer check
       - name: Build the server's image and test it
-        run: make image test-image
+        run: make -C server image test-image
       - name: Publish the image
         env:
           VERSION: ${{ steps.check.outputs.version }}
@@ -77,31 +74,35 @@ jobs:
           podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$TOKEN"
           podman push --digestfile "$RUNNER_TEMP/digest" "vks-terminal-vcenter:$VERSION" "docker://$REPOSITORY:$VERSION"
           podman logout ghcr.io
-          echo "IMAGE_REF=$REPOSITORY@$(cat "$RUNNER_TEMP/digest")" >> "$GITHUB_ENV"
+          echo "IMAGE=$REPOSITORY@$(cat "$RUNNER_TEMP/digest")" >> "$GITHUB_ENV"
       - name: Build the Supervisor Service file
         env:
           VERSION: ${{ steps.check.outputs.version }}
         run: |
-          make package IMAGE_REF="$IMAGE_REF"
-          cp install/vks-terminal-vcenter.sh dist/
-          (cd dist && sha256sum "vks-terminal-vcenter-$VERSION.yml" vks-terminal-vcenter.sh > SHA256SUMS)
-          { echo "### VKS Terminal for vCenter $VERSION"; echo '```'; echo "$IMAGE_REF"; cat dist/SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          make -C supervisor-service release IMAGE="$IMAGE"
+          mkdir -p "$RUNNER_TEMP/release"
+          cp supervisor-service/dist/supervisor-service.yaml installer/install-vks-terminal "$RUNNER_TEMP/release/"
+          (cd "$RUNNER_TEMP/release" && sha256sum supervisor-service.yaml install-vks-terminal > SHA256SUMS)
+          { echo "### VKS Terminal for vCenter $VERSION"; echo '```'; echo "$IMAGE"
+            cat "$RUNNER_TEMP/release/SHA256SUMS"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Make the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.check.outputs.version }}
         run: |
           cat > "$RUNNER_TEMP/notes.md" <<EOF
-          Server image: \`$IMAGE_REF\`
+          Server image: \`$IMAGE\`
 
           Install it as a vCenter administrator, from macOS or Linux (bash, curl, jq, openssl):
 
           \`\`\`sh
-          ./vks-terminal-vcenter.sh install --vcenter vcenter.example.com --package vks-terminal-vcenter-$VERSION.yml
+          sha256sum -c SHA256SUMS
+          bash install-vks-terminal install --vcenter vcenter.example.com --package supervisor-service.yaml
           \`\`\`
 
-          See the [README](https://github.com/$GITHUB_REPOSITORY/blob/v$VERSION/README.md) for what it needs and does.
+          See the [installer's README](https://github.com/$GITHUB_REPOSITORY/blob/v$VERSION/installer/README.md) for what it needs and does.
           EOF
+          cd "$RUNNER_TEMP/release"
           gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "VKS Terminal for vCenter $VERSION" --notes-file "$RUNNER_TEMP/notes.md" \
-            "dist/vks-terminal-vcenter-$VERSION.yml" dist/vks-terminal-vcenter.sh dist/SHA256SUMS
+            supervisor-service.yaml install-vks-terminal SHA256SUMS

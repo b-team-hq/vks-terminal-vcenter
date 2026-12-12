@@ -17,46 +17,25 @@ other clients, which a later vCenter release may change
 - vCenter 9 with a Supervisor whose workload network gives out load balancer addresses (tested on
   VCF 9.1.2). vCenter must reach the service's load balancer address on port 443: the vSphere
   Client reaches the page through vCenter.
-- The Supervisor must reach vCenter by the name its certificate gives (or by `--vcenter-address`),
-  and pull from `ghcr.io`, or from a registry the images are mirrored to.
-- A machine to install from: macOS or Linux, with bash, curl, jq and openssl, reaching vCenter and
-  the Supervisor's API endpoint.
-- A vCenter administrator to install it. To open a terminal, a user needs the
-  **Namespaces.Manage** privilege on vCenter's root folder (`--privilege` changes it), and their
-  password, typed once in the page.
+- The Supervisor must reach vCenter by the name its certificate gives, and pull from `ghcr.io`, or
+  from a registry the images are mirrored to.
+- A vCenter administrator to install it, from macOS or Linux. To open a terminal, a user needs the
+  **Namespaces.Manage** privilege on vCenter's root folder, and their password, typed once in the
+  page.
 
 ## Install
 
 From a [GitHub release](https://github.com/b-team-hq/vks-terminal-vcenter/releases), download
-`vks-terminal-vcenter.sh`, `vks-terminal-vcenter-<version>.yml` and `SHA256SUMS`, check them, and
-run the script as a vCenter administrator:
+`install-vks-terminal`, `supervisor-service.yaml` and `SHA256SUMS`, check them, and run the install
+script as a vCenter administrator:
 
 ```bash
 sha256sum -c SHA256SUMS        # shasum -a 256 -c SHA256SUMS on macOS
-chmod +x vks-terminal-vcenter.sh
-./vks-terminal-vcenter.sh install --vcenter vcenter.example.com --package vks-terminal-vcenter-<version>.yml
+bash install-vks-terminal install --vcenter vcenter.example.com --package supervisor-service.yaml
 ```
 
-The script asks for the password of `VCENTER_USER` (default `administrator@vsphere.local`), then:
-
-1. adds the Supervisor Service *VKS Terminal for vCenter* (or the new version) to vCenter;
-2. installs it on the Supervisor, or upgrades it, with vCenter's name, its trusted root
-   certificates and the Supervisor's API endpoint as the service's settings. VKS Terminal for
-   vCenter is not signed by Broadcom, so vCenter installs it as an unverified service;
-3. waits for the server, finds its load balancer address and the certificate it generated, and
-   registers the vSphere Client plugin with that certificate pinned.
-
-Reload the vSphere Client: **VKS Terminal** is in the main menu and under Shortcuts > Plugins.
-
-Options: `--supervisor` when vCenter has several Supervisors, `--cacert` when the system does not
-trust vCenter's certificate, `--vcenter-address` when the Supervisor cannot resolve vCenter's
-name, `--privilege` and `--toolbox-image` (see [settings](docs/architecture.md#settings)).
-`status` shows what is installed; `register` registers the plugin again, for example after the
-service's address changed; `uninstall` removes the plugin, the toolbox pods, the service and the
-server's certificate (`--keep-service` keeps the service's versions in vCenter). The Supervisor
-keeps the service's empty vSphere Namespace.
-
-To upgrade, run `install` with the new version's file.
+Then reload the vSphere Client: **VKS Terminal** is in the main menu. The
+[installer's README](installer/README.md) has its options, and how to upgrade and uninstall.
 
 ## Open a terminal
 
@@ -78,30 +57,26 @@ Leaving the page keeps your shell running in its pod: open the page again to ret
 **Sign out** forgets your tokens on the server; **Delete toolbox** deletes your pod, its files and
 its shell. Resizing the page reconnects to the same shell, which redraws.
 
-## How it works
+## Components
 
-The [architecture](docs/architecture.md) describes the parts, what crosses each connection, and
-what is kept where: in short, your password goes to the Supervisor once and is never stored, and
-your tokens live only in the server's memory and in a memory-backed volume of your own pod.
+Each folder is one component, with a `README.md` and a `Makefile` that checks and builds it.
 
-## Build it
+| Folder | What it is | Built with |
+| --- | --- | --- |
+| [server](server/README.md) | The Go server: the page's API, who the user is, their tokens and toolbox pods, the terminal; and its image | podman (Go in a pinned container) |
+| [plugin](plugin/README.md) | The vSphere Client page: a terminal, with xterm.js | npm, esbuild |
+| [supervisor-service](supervisor-service/README.md) | The Supervisor Service that runs the server: its Kubernetes objects and its definition for vCenter | ytt |
+| [installer](installer/README.md) | The install script a vCenter administrator runs | bash, shellcheck |
+| [docs](docs) | The [architecture](docs/architecture.md) and the [security model](docs/security.md) | |
 
-```bash
-make check          # Go (gofmt, vet, tests: in a container, offline), the page, shellcheck
-make image          # vks-terminal-vcenter:<VERSION>, with podman
-make package IMAGE_REF=<registry>/<repository>@sha256:<digest>   # dist/vks-terminal-vcenter-<VERSION>.yml
-```
-
-Go runs in a container pinned by digest; the page needs Node.js 22.14 or later. `package/test DIR`
-renders the package with ytt as the Supervisor would.
-
-To run a build of your own, push the image to a registry the Supervisor pulls from, then build the
-Supervisor Service file for its digest with `make package` and install that file.
+To build and run your own: `make -C server image` (it builds the page too), push the image to a
+registry the Supervisor pulls from, build the Supervisor Service file for its digest with
+`make -C supervisor-service release IMAGE=<repository>@sha256:<digest>`, and install that file.
 
 ## Versions and releases
 
-[VERSION](VERSION) is the version of every part. A release is one tag, `v<version>`, on a commit in
-`main`: GitHub Actions checks every part, publishes the image to
+[VERSION](VERSION) is the version of every component. A release is one tag, `v<version>`, on a
+commit in `main`: GitHub Actions checks every component, publishes the image to
 `ghcr.io/b-team-hq/vks-terminal-vcenter/vks-terminal-vcenter:<version>`, builds the Supervisor
 Service file for it by digest, and makes the GitHub release with that file, the install script and
 `SHA256SUMS`. A version is released once.

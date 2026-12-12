@@ -1,4 +1,5 @@
-/dist/
-/web/node_modules/
+/plugin/dist/
+/plugin/node_modules/
+/supervisor-service/dist/
 /server/internal/webui/dist/*
 !/server/internal/webui/dist/placeholder.txt

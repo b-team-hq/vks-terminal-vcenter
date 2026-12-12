@@ -1,17 +1,19 @@
 # Architecture
 
-VKS Terminal for vCenter has three parts:
+VKS Terminal for vCenter has three parts at run time:
 
-- **The server** (`server/`): one Go program in a Supervisor Service, in the service's own vSphere
+- **The server** ([`server/`](../server/README.md)): one Go program in a Supervisor Service
+  ([`supervisor-service/`](../supervisor-service/README.md)), in the service's own vSphere
   Namespace (`svc-vks-terminal-vcenter-…`). It serves the page and its API on port 8443, behind a
   LoadBalancer Service on port 443.
-- **The page** (`web/`): a vSphere Client remote plugin view, built with xterm.js and embedded in
-  the server. The vSphere Client shows it in an iframe and proxies its requests through vCenter.
+- **The page** ([`plugin/`](../plugin/README.md)): a vSphere Client remote plugin view, built with
+  xterm.js and embedded in the server. The vSphere Client shows it in an iframe and proxies its
+  requests through vCenter.
 - **The toolbox pods**: one per user, from a [VKS Terminal](https://github.com/b-team-hq/vks-terminal)
   toolbox image, in the service's vSphere Namespace. The user's shell runs there.
 
-`install/vks-terminal-vcenter.sh` installs the service and registers the plugin with vCenter's
-ExtensionManager.
+The [installer](../installer/README.md), `install-vks-terminal`, installs the service and registers
+the plugin with vCenter's ExtensionManager.
 
 ```text
 browser ──▶ vCenter (vSphere Client, plugin proxy) ──▶ server :443 ──▶ vCenter APIs (who is this?)
@@ -151,11 +153,11 @@ the undocumented ones.
 
 ## Third-party software
 
-The image's `/usr/share/doc/vks-terminal-vcenter/third-party/` holds the licences of the
-third-party software in it: Go's standard library and runtime, each vendored Go module, and the
-packages bundled in the page. `server/third-party` collects them at build time, and fails the
-build if a module has no licence file; `make test-image` checks they are there. The page's own
-list is also served as `THIRD-PARTY.txt` next to it.
+The image's `/licenses/` holds this project's LICENSE and NOTICE and the licences of the
+third-party software in it: Go's standard library and runtime (`go/`), each vendored Go module
+(`golang.org/x/net/`), and the packages bundled in the page (`page/THIRD-PARTY.txt`, which the
+server also serves next to the page). The server's `make test-image` fails if a module in
+`vendor/modules.txt` has no licence there.
 
 ## Logs
 

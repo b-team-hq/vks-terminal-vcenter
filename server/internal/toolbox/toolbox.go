@@ -1,3 +1,7 @@
+// © Broadcom. All Rights Reserved.
+// The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package toolbox runs each user's toolbox pod: a VKS Terminal toolbox image, in the service's own
 // vSphere Namespace. The server creates it with its service account and gives it the user's
 // tokens, on a memory-backed volume, and a kubeconfig that names them.

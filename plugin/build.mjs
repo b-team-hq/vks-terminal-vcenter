@@ -1,10 +1,15 @@
-// Builds the page into the server's webui/dist, which the server embeds: index.html, app.js,
-// app.css, icon.png, and THIRD-PARTY.txt with the licences of the bundled packages.
-import { build } from 'esbuild';
-import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+// © Broadcom. All Rights Reserved.
+// The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
+// SPDX-License-Identifier: Apache-2.0
 
-const out = '../server/internal/webui/dist';
-mkdirSync(out, { recursive: true });
+// Builds the page into dist/, which the server's image build embeds in the server: index.html,
+// app.js, app.css, icon.png, and THIRD-PARTY.txt with the licences of the bundled packages.
+import { build } from 'esbuild';
+import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+
+const out = 'dist';
+rmSync(out, { recursive: true, force: true });
+mkdirSync(out);
 
 await build({
   entryPoints: { app: 'src/main.ts' },

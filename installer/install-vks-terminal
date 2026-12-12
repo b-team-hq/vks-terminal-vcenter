@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
-# vks-terminal-vcenter.sh: installs VKS Terminal for vCenter on a Supervisor and registers its
+# © Broadcom. All Rights Reserved.
+# The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: Apache-2.0
+#
+# install-vks-terminal: installs VKS Terminal for vCenter on a Supervisor and registers its
 # vSphere Client plugin, or removes both. Run it as a vCenter administrator, from any machine that
 # reaches vCenter and the Supervisor: macOS or Linux, with bash, curl, jq and openssl.
 #
@@ -15,7 +19,7 @@ NAMESPACE_PREFIX=svc-vks-terminal-vcenter-
 
 usage() {
   cat <<'EOF'
-Usage: vks-terminal-vcenter.sh COMMAND --vcenter HOST [options]
+Usage: install-vks-terminal COMMAND --vcenter HOST [options]
 
 Commands:
   install    Add the Supervisor Service (--package FILE), install or upgrade it on the
@@ -41,7 +45,7 @@ Environment: VCENTER_USER (default administrator@vsphere.local), VCENTER_PASSWOR
 EOF
 }
 
-die() { echo "vks-terminal-vcenter: $*" >&2; exit 1; }
+die() { echo "install-vks-terminal: $*" >&2; exit 1; }
 info() { echo "==> $*" >&2; }
 note() { echo "    $*" >&2; }
 

@@ -1,3 +1,7 @@
+// © Broadcom. All Rights Reserved.
+// The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
+// SPDX-License-Identifier: Apache-2.0
+
 // Command vks-terminal-vcenter serves VKS Terminal for vCenter: a vSphere Client plugin that opens
 // a terminal with kubectl and k9s, acting as the signed-in vSphere administrator. It runs as a
 // Supervisor Service; see the repository's README.

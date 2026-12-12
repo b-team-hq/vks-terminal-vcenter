@@ -1,3 +1,7 @@
+// © Broadcom. All Rights Reserved.
+// The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package identity finds out who is signed in to the vSphere Client. The page passes the user's
 // vSphere Client session token; the server turns it into a vCenter session of its own (a clone
 // ticket, then SessionManager.CloneSession), reads the user and checks a privilege, and logs that

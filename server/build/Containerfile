@@ -1,0 +1,37 @@
+# © Broadcom. All Rights Reserved.
+# The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: Apache-2.0
+
+# The server's image: one static binary with the page built in, and the licences of everything in
+# it. make image builds it from the server's folder, with two more build contexts: page, the built
+# page (../plugin/dist), and repository, the repository's root (for LICENSE and NOTICE).
+ARG GO_IMAGE
+FROM ${GO_IMAGE} AS build
+ARG VERSION=dev
+WORKDIR /src
+COPY cmd cmd
+COPY internal internal
+COPY vendor vendor
+COPY go.mod go.sum ./
+COPY --from=page . internal/webui/dist/
+RUN CGO_ENABLED=0 GOTOOLCHAIN=local GOFLAGS=-mod=vendor go build -trimpath \
+    -ldflags "-s -w -buildid= -X main.version=${VERSION}" -o /out/vks-terminal-vcenter ./cmd/vks-terminal-vcenter
+
+FROM scratch
+ARG VERSION=dev
+LABEL org.opencontainers.image.title="VKS Terminal for vCenter" \
+      org.opencontainers.image.description="VKS Terminal for vCenter: the server of the vSphere Client's terminal page" \
+      org.opencontainers.image.source="https://github.com/b-team-hq/vks-terminal-vcenter" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${VERSION}"
+COPY --from=build /out/vks-terminal-vcenter /vks-terminal-vcenter
+# The licences: this project's; Go's, whose standard library and runtime are in the binary; each
+# vendored Go module's (make test-image checks every module in vendor/modules.txt has one here);
+# and the page's bundled packages.
+COPY --from=repository LICENSE NOTICE /licenses/
+COPY --from=build /usr/local/go/LICENSE /usr/local/go/PATENTS /licenses/go/
+COPY vendor/golang.org/x/net/LICENSE vendor/golang.org/x/net/PATENTS /licenses/golang.org/x/net/
+COPY --from=page THIRD-PARTY.txt /licenses/page/
+USER 1000:1000
+EXPOSE 8443
+ENTRYPOINT ["/vks-terminal-vcenter"]
