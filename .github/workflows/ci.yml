@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # CI: checks and builds every component of VKS Terminal for vCenter on GitHub's runners, with each
-# component's Makefile. It publishes nothing: its token can only read the repository, and it logs
-# in to no registry. "CI result" sums up the run in one check.
+# component's Makefile, and shellchecks the installer. It publishes nothing: its token can only read
+# the repository, and it logs in to no registry. "CI result" sums up the run in one check.
 name: CI
 
 on:
@@ -66,17 +66,11 @@ jobs:
       - uses: ./.github/actions/ytt
       - name: Render the templates as the Supervisor would, and build the Supervisor Service file
         run: make -C supervisor-service test
-
-  installer:
-    name: installer
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Shellcheck, and the script's usage
-        run: make -C installer check
+      - name: Check the installer (shellcheck, and its usage)
+        working-directory: supervisor-service
+        run: |
+          shellcheck install-vks-terminal
+          bash install-vks-terminal --help > /dev/null
 
   image:
     name: image
@@ -104,7 +98,7 @@ jobs:
 
   result:
     name: CI result
-    needs: [server, plugin, supervisor-service, installer, image]
+    needs: [server, plugin, supervisor-service, image]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 2

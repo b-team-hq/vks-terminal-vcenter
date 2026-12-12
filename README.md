@@ -26,8 +26,8 @@ other clients, which a later vCenter release may change
 ## Install
 
 From a [GitHub release](https://github.com/b-team-hq/vks-terminal-vcenter/releases), download
-`install-vks-terminal`, `supervisor-service.yaml` and `SHA256SUMS`, check them, and run the install
-script as a vCenter administrator:
+`install-vks-terminal`, `supervisor-service.yaml` and `SHA256SUMS`, check them, and run the installer
+as a vCenter administrator:
 
 ```bash
 sha256sum -c SHA256SUMS        # shasum -a 256 -c SHA256SUMS on macOS
@@ -35,7 +35,8 @@ bash install-vks-terminal install --vcenter vcenter.example.com --package superv
 ```
 
 Then reload the vSphere Client: **VKS Terminal** is in the main menu. The
-[installer's README](installer/README.md) has its options, and how to upgrade and uninstall.
+[Supervisor Service's README](supervisor-service/README.md) has the installer's options, and how
+to upgrade and uninstall.
 
 ## Open a terminal
 
@@ -59,14 +60,14 @@ its shell. Resizing the page reconnects to the same shell, which redraws.
 
 ## Components
 
-Each folder is one component, with a `README.md` and a `Makefile` that checks and builds it.
+Each folder is one component. Those that build have a `README.md` and a `Makefile` that checks
+and builds them.
 
 | Folder | What it is | Built with |
 | --- | --- | --- |
 | [server](server/README.md) | The Go server: the page's API, who the user is, their tokens and toolbox pods, the terminal; and its image | podman (Go in a pinned container) |
 | [plugin](plugin/README.md) | The vSphere Client page: a terminal, with xterm.js | npm, esbuild |
-| [supervisor-service](supervisor-service/README.md) | The Supervisor Service that runs the server: its Kubernetes objects and its definition for vCenter | ytt |
-| [installer](installer/README.md) | The install script a vCenter administrator runs | bash, shellcheck |
+| [supervisor-service](supervisor-service/README.md) | The Supervisor Service that runs the server: its Kubernetes objects, its definition for vCenter, and `install-vks-terminal`, which installs it and registers the plugin | ytt; bash for the installer |
 | [docs](docs) | The [architecture](docs/architecture.md) and the [security model](docs/security.md) | |
 
 To build and run your own: `make -C server image` (it builds the page too), push the image to a

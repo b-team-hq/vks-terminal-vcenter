@@ -69,7 +69,8 @@ jobs:
           make -C server check
           make -C plugin check
           make -C supervisor-service test
-          make -C installer check
+          shellcheck supervisor-service/install-vks-terminal
+          bash supervisor-service/install-vks-terminal --help > /dev/null
       - name: Build the server's image and test it
         run: make -C server image test-image
       - name: Save the image
@@ -118,7 +119,7 @@ jobs:
         run: |
           make -C supervisor-service release IMAGE="$IMAGE"
           mkdir -p "$RUNNER_TEMP/release"
-          cp supervisor-service/dist/supervisor-service.yaml installer/install-vks-terminal "$RUNNER_TEMP/release/"
+          cp supervisor-service/dist/supervisor-service.yaml supervisor-service/install-vks-terminal "$RUNNER_TEMP/release/"
           (cd "$RUNNER_TEMP/release" && sha256sum supervisor-service.yaml install-vks-terminal > SHA256SUMS)
           { echo "### VKS Terminal for vCenter $VERSION"; echo '```'; echo "$IMAGE"
             cat "$RUNNER_TEMP/release/SHA256SUMS"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
@@ -136,7 +137,7 @@ jobs:
           bash install-vks-terminal install --vcenter vcenter.example.com --package supervisor-service.yaml
           \`\`\`
 
-          See the [installer's README](https://github.com/$GITHUB_REPOSITORY/blob/v$VERSION/installer/README.md) for what it needs and does.
+          See the [Supervisor Service's README](https://github.com/$GITHUB_REPOSITORY/blob/v$VERSION/supervisor-service/README.md) for what the installer needs and does.
           EOF
           cd "$RUNNER_TEMP/release"
           gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag \
