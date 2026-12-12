@@ -66,8 +66,16 @@ jobs:
       - uses: ./.github/actions/ytt
       - name: Render the templates as the Supervisor would, and build the Supervisor Service file
         run: make -C supervisor-service test
-      - name: Check the installer (shellcheck, and its usage)
-        working-directory: supervisor-service
+
+  installer:
+    name: installer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Shellcheck, and the installer's usage
         run: |
           shellcheck install-vks-terminal
           bash install-vks-terminal --help > /dev/null
@@ -98,7 +106,7 @@ jobs:
 
   result:
     name: CI result
-    needs: [server, plugin, supervisor-service, image]
+    needs: [server, plugin, supervisor-service, installer, image]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 2
