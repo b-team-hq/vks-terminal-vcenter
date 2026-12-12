@@ -114,6 +114,8 @@ jobs:
             # Nothing listens there, so it gets no certificate to check.
             expect $ps 1 'could not connect to https://127\.0\.0\.1:9/' -Status -VCenter 127.0.0.1:9 -User u
           }
+          # GitHub ends a pwsh step with exit $LASTEXITCODE: the last run above exits 1 on purpose.
+          exit 0
       - name: Its text runs as irm gives it, in Windows PowerShell 5.1
         shell: powershell
         run: |
