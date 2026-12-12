@@ -1,0 +1,641 @@
+#!/usr/bin/env bash
+# © Broadcom. All Rights Reserved.
+# The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: Apache-2.0
+#
+# install-vks-terminal: install VKS Terminal for vCenter on a Supervisor and register its vSphere
+# Client plugin, as a vCenter administrator; or show it, register the plugin again, or remove it.
+# It asks before it changes anything, and for whatever it is not given.
+#
+# Needs bash 3.2 or later, curl, jq, openssl and unzip. It talks to vCenter, to the Supervisor, to
+# the server it installs, and to GitHub only to download this release's supervisor-service.yaml.
+# The password is read without echo, or from VSPHERE_PASSWORD, and reaches curl through a pipe or a
+# file descriptor: never a command line, never a file. Every TLS connection is verified: vCenter by
+# this machine's CAs, --ca, or vCenter's own root CA once you have checked its fingerprint; the
+# Supervisor by vCenter's trusted roots; the server by the certificate it published.
+#
+# Piped from curl (curl -fsSL .../releases/latest/download/install-vks-terminal | bash), it asks on
+# the terminal, not stdin; and it all runs from main, on the last line, so a cut-short download runs
+# nothing.
+main() {
+set -euo pipefail
+# The release sets this to its version (release.yml); a copy from the repository reads VERSION.
+release_version=
+me=install-vks-terminal
+SERVICE_ID=vks-terminal-vcenter.b-team-hq.github.io
+EXTENSION_KEY=com.github.b-team-hq.vks-terminal-vcenter
+NAMESPACE_PREFIX=svc-vks-terminal-vcenter-
+RELEASES=https://github.com/b-team-hq/vks-terminal-vcenter/releases
+
+usage() {
+  cat <<'EOF'
+usage: install-vks-terminal [options] [--install]
+       install-vks-terminal [options] --register | --status | --remove [--keep-service]
+
+  --install               add the Supervisor Service to vCenter, install or upgrade it on the
+                          Supervisor, and register the vSphere Client plugin (the default)
+  --register              register the plugin again, e.g. after the service's address changed
+  --status                show the service, its address and the plugin's registration
+  --remove                unregister the plugin, delete the toolbox pods, uninstall the service and
+                          delete the server's certificate; then delete the service from vCenter
+  --keep-service          with --remove: keep the service and its versions in vCenter
+
+  --vcenter HOST          vCenter, as its certificate names it, e.g. vcenter.example.com (default:
+                          asked)
+  --user USER             vSphere user (default: VSPHERE_USER, or asked); the password is
+                          VSPHERE_PASSWORD, or asked
+  --supervisor NAME       the Supervisor, if vCenter has more than one (default: asked)
+  --ca FILE               the PEM CA that signs vCenter's certificate (default: this machine's CAs,
+                          or vCenter's own root CA once you have checked its fingerprint)
+  --resolve HOST:443:IP   passed to curl, for a name this machine cannot resolve
+  --files DIR             supervisor-service.yaml from DIR (default: this release's, checked
+                          against its SHA256SUMS)
+  --vcenter-address ADDR  an address for the server to reach vCenter at, if the Supervisor cannot
+                          resolve vCenter's name
+  --privilege PRIVILEGE   the vCenter privilege users need (default Namespaces.Manage)
+  --toolbox-image IMAGE   the users' toolbox image, by digest (default: the service's)
+  --yes                   answer yes to every question, except whether to trust a CA
+EOF
+}
+
+# --- Helpers, as in VKS Terminal's installers -----------------------------------------------------
+die() { echo "$me: $*" >&2; exit 1; }
+info() { echo "==> $*" >&2; }
+note() { echo "    $*" >&2; }
+semver='^[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z.-]+)?$'
+version=$release_version
+if [ -z "$version" ] && [ -f "$0" ]; then version=$(cat "$(dirname "$0")/VERSION" 2>/dev/null) || true; fi
+[ -z "$version" ] || [[ $version =~ $semver ]] || die "unexpected version $version"
+# Questions read the terminal: stdin is this script when it is piped from curl.
+terminal() { { : </dev/tty; } 2>/dev/null; }
+# ask_for PROMPT INSTEAD [-s]: an answer typed on the terminal (-s: hidden). INSTEAD says what a run
+# without a terminal needs instead.
+ask_for() {
+  local a
+  terminal || die "$2, or run this in a terminal"
+  printf '%s: ' "$1" >&2
+  if [ "${3:-}" = -s ]; then IFS= read -rs a </dev/tty; echo >&2; else IFS= read -r a </dev/tty; fi
+  printf '%s' "$a"
+}
+# confirm QUESTION: whether the answer typed on the terminal is yes
+confirm() {
+  local a
+  terminal || die "$1 Answer in a terminal."
+  printf '%s [y/N] ' "$1" >&2
+  IFS= read -r a </dev/tty
+  case $a in [Yy] | [Yy][Ee][Ss]) ;; *) return 1 ;; esac
+}
+# ask QUESTION: confirm, unless --yes
+ask() { [ -n "$yes" ] && return 0; terminal || die "$1 Answer in a terminal, or pass --yes."; confirm "$1"; }
+# fetch FILE: FILE from this version's GitHub release, in $work, checked against its SHA256SUMS
+fetch() {
+  local f want
+  info "Downloading $1 from VKS Terminal for vCenter $version's GitHub release"
+  for f in "$1" SHA256SUMS; do
+    curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-time 300 -o "$work/$f" \
+      "$RELEASES/download/v$version/$f" ||
+      die "could not download $f from VKS Terminal for vCenter $version's GitHub release"
+  done
+  want=$(awk -v f="$1" '$2 == f || $2 == "*" f {print $1}' "$work/SHA256SUMS")
+  if [ -z "$want" ] || [ "$want" != "$(sha256 "$work/$1")" ]; then die "$1 does not match the release's SHA256SUMS"; fi
+}
+sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+# verifies URL [CURL_ARGS]: whether URL's certificate verifies
+verifies() { local u=$1; shift; curl -s -o /dev/null --max-time 30 "${curlopts[@]}" "$@" "$u"; }
+# chain HOST PORT: the certificates HOST:PORT sends, in $work/chain.pem and one by one in
+# $work/chain/; its own in $work/leaf.pem
+chain() {
+  local connect=$1:$2 r sni=()
+  for r in "${resolves[@]+"${resolves[@]}"}"; do
+    case $r in "$1:$2:"*) connect=${r#"$1:$2:"}:$2 ;; esac
+  done
+  [[ $1 =~ ^[0-9.]+$ ]] || sni=(-servername "$1")
+  # s_client fails when it cannot connect: the check below says so, where set -e would not.
+  { openssl s_client -connect "$connect" "${sni[@]+"${sni[@]}"}" -showcerts </dev/null 2>/dev/null || true; } |
+    awk '/-----BEGIN CERTIFICATE-----/ {p = 1} p {print} /-----END CERTIFICATE-----/ {p = 0}' > "$work/chain.pem"
+  openssl x509 -in "$work/chain.pem" -out "$work/leaf.pem" 2>/dev/null || die "could not connect to $1:$2, or read its certificate"
+  split_pem "$work/chain.pem" "$work/chain"
+}
+# split_pem FILE DIR: each certificate in FILE, as DIR/1.pem, DIR/2.pem, ...
+split_pem() {
+  rm -rf "$2"
+  mkdir "$2"
+  awk -v d="$2" '/-----BEGIN CERTIFICATE-----/ {n++; f = d "/" n ".pem"} f {print > f} /-----END CERTIFICATE-----/ {close(f); f = ""}' "$1"
+}
+# signer DIR: the root CA in DIR (a certificate a file) that, alone, signs $work/leaf.pem through
+# $work/chain.pem. -CApath to the empty $work/none keeps OpenSSL's default CA folder out of it.
+signer() {
+  local f
+  for f in "$1"/*.pem; do
+    if openssl verify -CAfile "$f" -CApath "$work/none" -untrusted "$work/chain.pem" "$work/leaf.pem" >/dev/null 2>&1; then
+      echo "$f"
+      return 0
+    fi
+  done
+  return 1
+}
+# trust CERT CA WHAT HOST QUESTION: copy the certificate in CERT to CA, once the answer to QUESTION,
+# asked with its name and SHA-256 fingerprint, is yes. What is shown is what is trusted.
+trust() {
+  local s fp
+  openssl x509 -in "$1" -out "$2"
+  s=$(openssl x509 -in "$2" -noout -subject | sed 's/^subject= *//' | tr -d '[:cntrl:]')
+  fp=$(openssl x509 -in "$2" -noout -fingerprint -sha256 | sed 's/^[^=]*=//')
+  terminal || die "$3's root CA is $s, SHA-256 fingerprint $fp. Once you have checked that, pass the CA with --ca FILE, or answer in a terminal."
+  printf '%s\n' "$3's certificate is signed by this root CA:" "  $s" "  SHA-256 fingerprint $fp" \
+    "Check the fingerprint against the CA your browser shows for $4, or ask whoever runs your CA." >&2
+  confirm "$5" || die "CA not trusted: pass it with --ca FILE"
+}
+# token_ok TOKEN: whether a token from a reply is safe to put in curl's config
+token_ok() { [[ $1 =~ ^[A-Za-z0-9._~+/=-]+$ ]]; }
+# --- Options --------------------------------------------------------------------------------------
+vcenter=; supervisor=; user=${VSPHERE_USER:-}; password=${VSPHERE_PASSWORD:-}; ca=; files=; mode=; yes=
+vc_address=; privilege=; toolbox_image=; keep_service=
+unset VSPHERE_PASSWORD   # nothing this runs needs it
+resolves=(); curlopts=(--proto '=https')
+need() { if [ -z "$2" ] || [ "$2" = - ]; then die "$1 needs a value"; fi; }
+choose() { [ -z "$mode" ] || [ "$mode" = "$1" ] || die "one of --install, --register, --status, --remove"; mode=$1; }
+while [ $# -gt 0 ]; do
+  case $1 in
+    --vcenter) need "$1" "${2:-}"; vcenter=$2; shift ;;
+    --user) need "$1" "${2:-}"; user=$2; shift ;;
+    --supervisor) need "$1" "${2:-}"; supervisor=$2; shift ;;
+    --ca) need "$1" "${2:-}"; ca=$2; shift ;;
+    --resolve) need "$1" "${2:-}"; curlopts+=(--resolve "$2"); resolves+=("$2"); shift ;;
+    --files) need "$1" "${2:-}"; files=${2%/}; shift ;;
+    --vcenter-address) need "$1" "${2:-}"; vc_address=$2; shift ;;
+    --privilege) need "$1" "${2:-}"; privilege=$2; shift ;;
+    --toolbox-image) need "$1" "${2:-}"; toolbox_image=$2; shift ;;
+    --keep-service) keep_service=1 ;;
+    --install | --register | --status | --remove) choose "${1#--}" ;;
+    --yes) yes=1 ;;
+    -h | --help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+  esac
+  shift
+done
+for c in curl jq openssl unzip; do command -v "$c" >/dev/null 2>&1 || die "needs $c"; done
+if [ -z "$mode" ]; then
+  mode=install
+  info "Installing VKS Terminal for vCenter (--status, --register and --remove do the rest; --help lists every option)"
+fi
+[ -z "$keep_service" ] || [ "$mode" = remove ] || die "--keep-service goes with --remove"
+case $toolbox_image in
+  '' | *@sha256:*) ;;
+  *) echo "$me: warning: --toolbox-image $toolbox_image has no digest. Users' tokens go into pods of this" \
+    "image, so whoever can move its tag can change them: pin it as IMAGE@sha256:DIGEST." >&2 ;;
+esac
+[ -n "$vcenter" ] || vcenter=$(ask_for "vCenter's address (e.g. vcenter.example.com)" "pass --vcenter HOST")
+vcenter=$(printf '%s' "$vcenter" | tr -d '[:space:]'); vcenter=${vcenter#https://}; vcenter=${vcenter%/}
+[[ $vcenter =~ ^[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || die "vCenter's address must be a host name, e.g. vcenter.example.com"
+if [ -n "$ca" ] && ! grep -qs 'BEGIN CERTIFICATE' "$ca"; then die "--ca $ca is not a PEM certificate file"; fi
+[ -n "$user" ] || user=$(ask_for "vSphere user (e.g. administrator@vsphere.local)" "pass --user USER")
+[[ $user =~ ^[^:[:space:][:cntrl:]]+$ ]] || die "unexpected characters in the user name"
+
+work=$(mktemp -d)
+mkdir "$work/none"   # an empty CA folder: with it as --capath, curl trusts the --cacert CA only
+vc_ca=(); session=; vim_session=; VIM=
+# Whatever ends the run signs its vCenter sessions out (logout comes with them, below).
+cleanup() { [ -z "$session$vim_session" ] || logout; rm -rf "$work"; }
+trap cleanup EXIT
+
+# --- The file to install: from --files DIR, or this release's -------------------------------------
+package=$work/supervisor-service.yaml
+if [ "$mode" = install ]; then
+  if [ -n "$files" ]; then
+    cp "$files/supervisor-service.yaml" "$package" 2>/dev/null || die "cannot read $files/supervisor-service.yaml"
+  else
+    [ -n "$version" ] || die "which release? Use the install-vks-terminal of a GitHub release, or pass --files DIR"
+    fetch supervisor-service.yaml
+  fi
+fi
+
+# package_version: spec.version of the document whose kind is Package, in the Supervisor Service
+# file (block-style YAML, as a release writes it).
+package_version() {
+  awk '
+    function report() { if (kind == "Package" && version != "") { print version; found = 1; exit } }
+    /^---/ { report(); kind = ""; version = ""; spec = 0; next }
+    /^[^ #]/ { spec = /^spec:/ }
+    /^kind:/ { kind = $2 }
+    spec && /^  version:/ { version = $2 }
+    END { if (!found) report() }
+  ' "$package" | tr -d "\"'"
+}
+if [ "$mode" = install ]; then
+  service_version=$(package_version)
+  [[ $service_version =~ $semver ]] || die "supervisor-service.yaml is not a Supervisor Service file of VKS Terminal for vCenter"
+fi
+
+# --- Trust: --ca, this machine's CAs, or the root CA in vCenter's own CA list ---------------------
+# roots [CURL_ARGS]: vCenter's CA list (certs/download.zip, which needs no login), one certificate a
+# file, in $work/roots
+roots() {
+  rm -rf "$work/zip"
+  curl -fsS --max-time 60 --max-filesize 1000000 "${curlopts[@]}" "$@" -o "$work/certs.zip" "https://$vcenter/certs/download.zip" ||
+    die "could not download vCenter's CA list (https://$vcenter/certs/download.zip)"
+  unzip -q -o -j "$work/certs.zip" 'certs/lin/*.0' -d "$work/zip" 2>/dev/null || die "vCenter's CA list has no CA certificates"
+  cat "$work"/zip/*.0 > "$work/roots.pem"
+  split_pem "$work/roots.pem" "$work/roots"
+}
+vchost=${vcenter%%:*}; vcport=${vcenter#"$vchost"}; vcport=${vcport#:}
+if [ -z "$ca" ] && ! verifies "https://$vcenter/"; then
+  chain "$vchost" "${vcport:-443}"
+  roots -k   # unverified: the question below is the check
+  root=$(signer "$work/roots") ||
+    die "this machine does not trust vCenter's certificate, and no CA in vCenter's CA list signs it: pass the CA with --ca FILE"
+  trust "$root" "$work/ca.pem" vCenter "$vchost" "Trust this CA for vCenter?"
+  ca=$work/ca.pem
+fi
+if [ -n "$ca" ]; then
+  vc_ca=(--cacert "$ca" --capath "$work/none")
+  verifies "https://$vcenter/" "${vc_ca[@]}" || die "vCenter's certificate does not verify with the CA in $ca"
+fi
+
+# --- vCenter --------------------------------------------------------------------------------------
+# curl's config syntax: a quoted value, with \ and " escaped.
+quote() {
+  local s=$1
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  printf '"%s"' "$s"
+}
+basic_auth() { printf 'user = %s\n' "$(quote "$user:$password")"; }
+b64() { base64 | tr -d '\n'; }
+
+# vcurl: curl to vCenter, trusting what the trust step chose.
+vcurl() { curl -sS --max-time 120 "${curlopts[@]}" "${vc_ca[@]+"${vc_ca[@]}"}" "$@"; }
+
+# api METHOD PATH [JSON-FILE]: vCenter's REST API. Prints the body; fails on an answer other than
+# 2xx, leaving the HTTP code in $work/code.
+api() {
+  local method=$1 path=$2 data=${3:-} code
+  local args=(-o "$work/body" -w '%{http_code}' -X "$method" -H 'Content-Type: application/json')
+  [ -z "$data" ] || args+=(--data-binary "@$data")
+  code=$(vcurl "${args[@]}" -K <(printf 'header = "vmware-api-session-id: %s"\n' "$session") "https://$vcenter/api$path") ||
+    die "could not reach vCenter at $vcenter"
+  echo "$code" >"$work/code"
+  cat "$work/body"
+  case $code in 2*) ;; *) return 1 ;; esac
+}
+code() { cat "$work/code"; }
+
+# vim METHOD [JSON]: ExtensionManager, over VI/JSON.
+vim() {
+  local code
+  code=$(vcurl -o "$work/vim" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+    -K <(printf 'header = "vmware-api-session-id: %s"\n' "$vim_session") --data-binary "${2:-{\}}" \
+    "https://$vcenter/sdk/vim25/$VIM/ExtensionManager/ExtensionManager/$1") || die "could not reach vCenter at $vcenter"
+  case $code in 2*) cat "$work/vim" ;; *) die "vCenter $1: HTTP $code $(head -c 300 "$work/vim")" ;; esac
+}
+
+login() {
+  [ -n "$password" ] || password=$(ask_for "Password for $user (hidden)" "set VSPHERE_PASSWORD" -s)
+  [ -n "$password" ] || die "no password"
+  info "Signing in to vCenter $vcenter as $user"
+  # VI/JSON at vCenter's own API release: older releases lack ExtensionServerInfo.serverCertificate.
+  VIM=$(vcurl "https://$vcenter/sdk/vimServiceVersions.xml" | grep -o '<version>[0-9.]*</version>' | head -1 | sed 's/<[^>]*>//g') ||
+    die "could not reach vCenter at $vcenter"
+  [[ $VIM =~ ^[0-9.]+$ ]] || die "vCenter at $vcenter did not give its API release"
+  session=$(vcurl -X POST -K <(basic_auth) "https://$vcenter/api/session" | jq -r 'strings') ||
+    die "could not sign in to vCenter at $vcenter"
+  [ -n "$session" ] || die "vCenter did not accept the user name or password"
+  token_ok "$session" || die "no session in vCenter's reply"
+  # The session ID comes back in a header: read from curl's output, never written to a file.
+  vim_session=$(printf '%s' "$password" | jq -Rs --arg u "$user" '{userName: $u, password: .}' |
+    vcurl -o /dev/null -D - -X POST -H 'Content-Type: application/json' --data-binary @- \
+      "https://$vcenter/sdk/vim25/$VIM/SessionManager/SessionManager/Login" |
+    awk -F': ' 'tolower($1) == "vmware-api-session-id" {print $2}' | tr -d '\r') || die "vCenter VI/JSON sign-in failed"
+  token_ok "$vim_session" || die "vCenter VI/JSON sign-in returned no session"
+}
+
+logout() {
+  [ -z "$vim_session" ] || vcurl -o /dev/null -X POST -K <(printf 'header = "vmware-api-session-id: %s"\n' "$vim_session") \
+    "https://$vcenter/sdk/vim25/$VIM/SessionManager/SessionManager/Logout" || true
+  [ -z "$session" ] || vcurl -o /dev/null -X DELETE -K <(printf 'header = "vmware-api-session-id: %s"\n' "$session") \
+    "https://$vcenter/api/session" || true
+}
+
+# find_supervisor: sets sup (its ID), sup_name and endpoint (its API endpoint).
+find_supervisor() {
+  local all names matches
+  all=$(api GET /vcenter/namespace-management/supervisors/summaries) || die "vCenter lists no Supervisors: $(head -c 300 "$work/body")"
+  all=$(echo "$all" | jq -c '[.items[] | {id: .supervisor, name: .info.name, endpoint: (.info.APIEndpoint // "")}]')
+  names=$(echo "$all" | jq -r 'map(.name) | join(", ")')
+  if [ -z "$supervisor" ] && [ "$(echo "$all" | jq length)" -gt 1 ]; then
+    supervisor=$(ask_for "vCenter has more than one Supervisor. Which one ($names)" "pass --supervisor NAME")
+  fi
+  matches=$(echo "$all" | jq -c --arg s "$supervisor" 'map(select($s == "" or .id == $s or .name == $s))')
+  [ "$(echo "$matches" | jq length)" = 1 ] || die "vCenter has no Supervisor ${supervisor:+$supervisor }(it has: ${names:-none})"
+  sup=$(echo "$matches" | jq -r '.[0].id')
+  sup_name=$(echo "$matches" | jq -r '.[0].name')
+  endpoint=$(echo "$matches" | jq -r '.[0].endpoint')
+  [ -n "$endpoint" ] || die "Supervisor $sup_name has no API endpoint yet"
+  note "Supervisor $sup_name ($sup), API endpoint $endpoint"
+}
+
+# trusted_roots: vCenter's trusted root certificates, in $work/trusted.pem. They verify the
+# Supervisor's API endpoint, here and in the server.
+trusted_roots() {
+  local chain
+  : >"$work/trusted.pem"
+  for chain in $(api GET /vcenter/certificate-management/vcenter/trusted-root-chains | jq -r '.[].chain'); do
+    api GET "/vcenter/certificate-management/vcenter/trusted-root-chains/$chain" | jq -r '.cert_chain.cert_chain[]' >>"$work/trusted.pem"
+  done
+  grep -q 'BEGIN CERTIFICATE' "$work/trusted.pem" || die "vCenter returned no trusted root certificates"
+}
+
+# --- The Supervisor -------------------------------------------------------------------------------
+# svcurl: curl to the Supervisor's API endpoint, trusting vCenter's roots only.
+svcurl() { curl -sS --max-time 60 "${curlopts[@]}" --cacert "$work/trusted.pem" --capath "$work/none" "$@"; }
+
+# supervisor_login: the administrator's Supervisor token, for its Kubernetes API (proxied on the
+# endpoint's port 443, which vCenter's roots verify).
+supervisor_login() {
+  local answer
+  answer=$(svcurl -X POST -K <(basic_auth) "https://$endpoint/wcp/login") ||
+    die "could not reach the Supervisor at $endpoint, or vCenter's roots do not verify it"
+  sv_token=$(echo "$answer" | jq -r '.session_id // empty' 2>/dev/null) || true
+  token_ok "$sv_token" || die "the Supervisor did not accept the sign-in of $user"
+}
+
+# k PATH: GET from the Supervisor's Kubernetes API, as the administrator.
+k() {
+  svcurl -K <(printf 'header = "Authorization: Bearer %s"\n' "$sv_token") -H 'Accept: application/json' "https://$endpoint$1"
+}
+
+# kdelete PATH: DELETE in the Supervisor's Kubernetes API, as the administrator; a 404 is fine.
+kdelete() {
+  local code
+  code=$(svcurl -o "$work/kdel" -w '%{http_code}' -X DELETE \
+    -K <(printf 'header = "Authorization: Bearer %s"\n' "$sv_token") "https://$endpoint$1") || code=000
+  case $code in 2* | 404) ;; *) note "could not delete $1: HTTP $code $(head -c 200 "$work/kdel")" ;; esac
+}
+
+# delete_toolboxes NS: deletes the toolbox pods in NS.
+delete_toolboxes() {
+  local pod
+  for pod in $(k "/api/v1/namespaces/$1/pods?labelSelector=app.kubernetes.io%2Fname%3Dvks-terminal-vcenter-toolbox" | jq -r '.items[]?.metadata.name'); do
+    kdelete "/api/v1/namespaces/$1/pods/$pod"
+  done
+}
+
+# service_namespace: the service's vSphere Namespace. vCenter's record of the installed service names
+# it, and the Supervisor labels it with the service's ID; with the service no longer installed, the
+# one labelled namespace. Prints nothing if there is none; fails if the two disagree, or several are
+# labelled, rather than guess at a namespace that someone else could have named.
+service_namespace() {
+  local named='' labelled
+  if api GET "/vcenter/namespace-management/supervisors/$sup/supervisor-services/$SERVICE_ID" >"$work/record"; then
+    named=$(jq -r '.yaml_service_config // empty' "$work/record" | openssl base64 -d -A |
+      sed -n 's/^namespace: *"\{0,1\}\([a-z0-9-]*\)"\{0,1\} *$/\1/p')
+  fi
+  labelled=$(k "/api/v1/namespaces?labelSelector=appplatform.vmware.com%2FserviceId%3D${SERVICE_ID%%.*}" |
+    jq -r --arg p "$NAMESPACE_PREFIX" '[.items[]?.metadata.name | select(startswith($p))] | join(" ")')
+  if [ -n "$named" ]; then
+    case " $labelled " in
+      *" $named "*) echo "$named" ;;
+      *) die "vCenter says the service runs in $named, but the Supervisor does not label it as the service's" ;;
+    esac
+    return
+  fi
+  case $labelled in
+    *" "*) die "several vSphere Namespaces are labelled as the service's ($labelled), and vCenter names none" ;;
+    *) echo "$labelled" ;;
+  esac
+}
+
+# --- The service ----------------------------------------------------------------------------------
+add_service() {
+  local version=$1 content
+  content=$(b64 <"$package")
+  if api GET "/vcenter/namespace-management/supervisor-services/$SERVICE_ID" >/dev/null; then
+    if api GET "/vcenter/namespace-management/supervisor-services/$SERVICE_ID/versions/$version" >/dev/null; then
+      note "vCenter has version $version of the service"
+      return
+    fi
+    info "Adding version $version of the service to vCenter"
+    jq -n --arg c "$content" '{carvel_spec: {content: $c}}' >"$work/req"
+    api POST "/vcenter/namespace-management/supervisor-services/$SERVICE_ID/versions" "$work/req" >/dev/null ||
+      die "vCenter refused the version: $(head -c 500 "$work/body")"
+  else
+    [ "$(code)" = 404 ] || die "reading the service from vCenter: HTTP $(code) $(head -c 300 "$work/body")"
+    info "Adding the service to vCenter, version $version"
+    jq -n --arg c "$content" '{carvel_spec: {version_spec: {content: $c}}}' >"$work/req"
+    api POST /vcenter/namespace-management/supervisor-services "$work/req" >/dev/null ||
+      die "vCenter refused the service: $(head -c 500 "$work/body")"
+  fi
+}
+
+# service_config: the service's values (JSON is YAML), base64.
+service_config() {
+  local roots
+  roots=$(cat "$work/trusted.pem")
+  jq -n --arg host "$vcenter" --arg address "$vc_address" --arg ca "$roots" --arg endpoint "$endpoint" \
+    --arg privilege "$privilege" --arg image "$toolbox_image" '{
+      vcenter: {host: $host, address: $address, caBundle: $ca},
+      supervisor: {endpoint: $endpoint}
+    }
+    + (if $privilege != "" then {requiredPrivilege: $privilege} else {} end)
+    + (if $image != "" then {toolboxImage: $image} else {} end)' | b64
+}
+
+install_service() {
+  local version=$1 config path try
+  config=$(service_config)
+  path=/vcenter/namespace-management/supervisors/$sup/supervisor-services
+  if api GET "$path/$SERVICE_ID" >/dev/null; then
+    info "Upgrading the service on the Supervisor to $version"
+    jq -n --arg v "$version" --arg c "$config" '{version: $v, yaml_service_config: $c, accept_unverified_service: true}' >"$work/req"
+    # A version just added may not have its signature check recorded yet.
+    for try in 1 2 3 4 5 6 7 8 9; do
+      api PUT "$path/$SERVICE_ID" "$work/req" >/dev/null && return
+      grep -q 'signature verification' "$work/body" || break
+      note "vCenter is still checking the new version (try $try); waiting 20 s"
+      sleep 20
+    done
+    if grep -q 'not compatible' "$work/body"; then
+      die "vCenter refused the upgrade to $version: it upgrades only to a newer version than the installed one" \
+        "(a pre-release, such as 1.2.0-rc.1, is older than 1.2.0). Remove it first to go back to an older version."
+    fi
+    die "vCenter refused the upgrade: $(head -c 500 "$work/body")"
+  fi
+  [ "$(code)" = 404 ] || die "reading the service on the Supervisor: HTTP $(code) $(head -c 300 "$work/body")"
+  info "Installing the service on the Supervisor"
+  jq -n --arg s "$SERVICE_ID" --arg v "$version" --arg c "$config" \
+    '{supervisor_service: $s, version: $v, yaml_service_config: $c, accept_unverified_service: true}' >"$work/req"
+  for try in 1 2 3 4 5 6 7 8 9; do
+    api POST "$path" "$work/req" >/dev/null && return
+    grep -q 'signature verification' "$work/body" || break
+    note "vCenter is still checking the service (try $try); waiting 20 s"
+    sleep 20
+  done
+  die "vCenter refused the install: $(head -c 500 "$work/body")"
+}
+
+wait_configured() {
+  local version=$1 state=''
+  info "Waiting for the Supervisor to configure the service"
+  for _ in $(seq 1 90); do
+    state=$(api GET "/vcenter/namespace-management/supervisors/$sup/supervisor-services/$SERVICE_ID" |
+      jq -r '"\(.config_status) \(.current_version // "")"') || true
+    case $state in
+      "CONFIGURED $version") note "configured"; return ;;
+      ERROR*) die "the Supervisor could not configure the service: $(jq -c '.messages' "$work/body")" ;;
+    esac
+    sleep 10
+  done
+  die "the service is not configured after 15 minutes ($state)"
+}
+
+# plugin_server: sets ns, address (the plugin server's IP) and $work/server.pem (its certificate,
+# as it published it in its vSphere Namespace).
+plugin_server() {
+  info "Finding the plugin server"
+  ns=''; address=''
+  for _ in $(seq 1 60); do
+    ns=$(service_namespace)
+    if [ -n "$ns" ]; then
+      address=$(k "/api/v1/namespaces/$ns/services/vks-terminal-vcenter" | jq -r '.status.loadBalancer.ingress[0].ip // .status.loadBalancer.ingress[0].hostname // empty')
+      k "/api/v1/namespaces/$ns/configmaps/vks-terminal-vcenter-certificate" | jq -r '.data["tls.crt"] // empty' >"$work/server.pem"
+      [ -z "$address" ] || ! grep -q 'BEGIN CERTIFICATE' "$work/server.pem" || break
+    fi
+    sleep 10
+  done
+  [ -n "$ns" ] || die "the service has no vSphere Namespace ($NAMESPACE_PREFIX…) on the Supervisor"
+  [ -n "$address" ] || die "Service vks-terminal-vcenter in $ns has no load balancer address after 10 minutes"
+  grep -q 'BEGIN CERTIFICATE' "$work/server.pem" || die "the server in $ns has not published its certificate (is it running?)"
+  note "vSphere Namespace $ns, address $address, certificate $(openssl x509 -in "$work/server.pem" -noout -fingerprint -sha256 | cut -d= -f2)"
+}
+
+# check_server: the plugin server answers with the certificate it published.
+check_server() {
+  local pin manifest
+  pin=$(openssl x509 -in "$work/server.pem" -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64)
+  manifest=$(curl -sS --max-time 30 -k --pinnedpubkey "sha256//$pin" "https://$address/plugin.json") ||
+    die "https://$address/plugin.json did not answer with the server's certificate"
+  echo "$manifest" | jq -e '.manifestVersion' >/dev/null || die "https://$address/plugin.json is not a plugin manifest"
+}
+
+extension() {
+  vim FindExtension "$(jq -nc --arg k "$EXTENSION_KEY" '{extensionKey: $k}')"
+}
+
+# register_plugin VERSION: registers (or updates) the vSphere Client plugin, at the plugin server.
+register_plugin() {
+  local version method body url now
+  # The vSphere Client deploys only plugins with a numeric version: a pre-release, such as
+  # 1.2.0-rc.1, registers as 1.2.0.
+  version=${1%%[-+]*}
+  case $version in
+    [0-9]*.[0-9]*.[0-9]*) ;;
+    *) die "cannot make a plugin version of $1" ;;
+  esac
+  url=https://$address/plugin.json
+  if [ "$(extension)" != null ] && [ -n "$(cat "$work/vim")" ]; then method=UpdateExtension; else method=RegisterExtension; fi
+  info "Registering the vSphere Client plugin ($method), version $version, at $url"
+  now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  body=$(jq -nc --arg k "$EXTENSION_KEY" --arg v "$version" --arg u "$url" --rawfile c "$work/server.pem" --arg t "$now" '
+    {_typeName: "Description", label: "VKS Terminal", summary: "A terminal with kubectl and k9s, acting as the signed-in vSphere administrator"} as $d |
+    {extension: {
+      _typeName: "Extension", key: $k, version: $v, description: $d, company: "VKS Terminal",
+      lastHeartbeatTime: $t, shownInSolutionManager: false,
+      client: [{_typeName: "ExtensionClientInfo", version: $v, description: $d, company: "VKS Terminal",
+                type: "vsphere-client-remote", url: $u}],
+      server: [{_typeName: "ExtensionServerInfo", url: $u, description: $d, company: "VKS Terminal",
+                type: "HTTPS", adminEmail: ["noreply@github.com"], serverCertificate: $c}]}}')
+  vim "$method" "$body" >/dev/null
+  note "registered: reload the vSphere Client; VKS Terminal is in its main menu"
+}
+
+# installed_version: the version of the service installed on the Supervisor, or nothing.
+installed_version() {
+  api GET "/vcenter/namespace-management/supervisors/$sup/supervisor-services/$SERVICE_ID" 2>/dev/null |
+    jq -r '.current_version // empty' 2>/dev/null || true
+}
+
+# --- What was asked -------------------------------------------------------------------------------
+login
+find_supervisor
+trusted_roots
+case $mode in
+  install)
+    note "VKS Terminal for vCenter is not signed by Broadcom: vCenter installs it as an unverified Supervisor Service."
+    ask "Install VKS Terminal for vCenter $service_version on Supervisor $sup_name, and register its plugin in vCenter $vcenter?" ||
+      die "nothing changed"
+    add_service "$service_version"
+    install_service "$service_version"
+    wait_configured "$service_version"
+    supervisor_login
+    plugin_server
+    check_server
+    register_plugin "$service_version"
+    ;;
+  register)
+    installed=$(installed_version)
+    [ -n "$installed" ] || die "the service is not installed on Supervisor $sup_name"
+    supervisor_login
+    plugin_server
+    check_server
+    ask "Register the vSphere Client plugin of VKS Terminal for vCenter $installed, at https://$address, in vCenter $vcenter?" ||
+      die "nothing changed"
+    register_plugin "$installed"
+    ;;
+  status)
+    if api GET "/vcenter/namespace-management/supervisors/$sup/supervisor-services/$SERVICE_ID" >"$work/svc"; then
+      info "Service: $(jq -r '"\(.config_status), version \(.current_version // "?")"' "$work/svc")"
+      supervisor_login
+      ns=$(service_namespace)
+      [ -z "$ns" ] || note "vSphere Namespace $ns, address $(k "/api/v1/namespaces/$ns/services/vks-terminal-vcenter" | jq -r '.status.loadBalancer.ingress[0].ip // "none"')"
+    else
+      info "Service: not installed on Supervisor $sup_name"
+    fi
+    info "Plugin: $(extension | jq -r 'if . == null then "not registered" else "registered, version \(.version), \(.client[0].url)" end')"
+    ;;
+  remove)
+    supervisor_login
+    ns=$(service_namespace)
+    if [ -n "$keep_service" ]; then also=''; else also=', then delete the service from vCenter'; fi
+    ask "Remove VKS Terminal for vCenter from Supervisor $sup_name: unregister its plugin, delete every user's toolbox pod and uninstall the service$also?" ||
+      die "nothing changed"
+    if [ "$(extension)" != null ]; then
+      info "Unregistering the vSphere Client plugin"
+      vim UnregisterExtension "$(jq -nc --arg k "$EXTENSION_KEY" '{extensionKey: $k}')" >/dev/null
+    fi
+    path=/vcenter/namespace-management/supervisors/$sup/supervisor-services/$SERVICE_ID
+    if api GET "$path" >/dev/null; then
+      if [ -n "$ns" ]; then
+        info "Deleting the toolbox pods in $ns"
+        delete_toolboxes "$ns"
+      fi
+      info "Uninstalling the service from the Supervisor"
+      api DELETE "$path" >/dev/null || die "vCenter refused the uninstall: $(head -c 300 "$work/body")"
+      for _ in $(seq 1 90); do
+        api GET "$path" >/dev/null || break
+        sleep 10
+      done
+      ! api GET "$path" >/dev/null || die "the service is still on the Supervisor after 15 minutes"
+    fi
+    if [ -n "$ns" ]; then
+      # The Supervisor keeps the service's vSphere Namespace; the server's own objects go.
+      info "Deleting the server's certificate and key from $ns"
+      delete_toolboxes "$ns"
+      kdelete "/api/v1/namespaces/$ns/secrets/vks-terminal-vcenter-tls"
+      kdelete "/api/v1/namespaces/$ns/configmaps/vks-terminal-vcenter-certificate"
+    fi
+    if [ -z "$keep_service" ] && api GET "/vcenter/namespace-management/supervisor-services/$SERVICE_ID" >/dev/null; then
+      info "Deleting the service from vCenter"
+      for v in $(api GET "/vcenter/namespace-management/supervisor-services/$SERVICE_ID/versions" | jq -r '.[].version'); do
+        api PATCH "/vcenter/namespace-management/supervisor-services/$SERVICE_ID/versions/$v?action=deactivate" >/dev/null || true
+        api DELETE "/vcenter/namespace-management/supervisor-services/$SERVICE_ID/versions/$v" >/dev/null ||
+          die "vCenter refused to delete version $v: $(head -c 300 "$work/body")"
+      done
+      api PATCH "/vcenter/namespace-management/supervisor-services/$SERVICE_ID?action=deactivate" >/dev/null || true
+      api DELETE "/vcenter/namespace-management/supervisor-services/$SERVICE_ID" >/dev/null ||
+        die "vCenter refused to delete the service: $(head -c 300 "$work/body")"
+    fi
+    info "Removed"
+    ;;
+esac
+}
+main "$@"

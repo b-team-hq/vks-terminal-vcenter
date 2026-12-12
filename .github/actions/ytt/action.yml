@@ -1,0 +1,22 @@
+# © Broadcom. All Rights Reserved.
+# The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: Apache-2.0
+
+name: ytt
+description: >-
+  Installs ytt for supervisor-service/, the version it is tested with, checked by its SHA-256 before
+  it runs. Used by CI and by the release.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        VERSION: v0.56.0
+        SHA256: b6dd3ed8774c98e17f0e6d5d50486ab796b455d4068cc2dde761e78694303300
+      run: |
+        bin=$RUNNER_TEMP/ytt
+        mkdir -p "$bin"
+        curl -fsSL --retry 3 -o "$bin/ytt" "https://github.com/carvel-dev/ytt/releases/download/$VERSION/ytt-linux-amd64"
+        echo "$SHA256  $bin/ytt" | sha256sum -c -
+        chmod +x "$bin/ytt"
+        echo "$bin" >> "$GITHUB_PATH"

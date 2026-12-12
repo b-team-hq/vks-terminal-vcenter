@@ -1,5 +1,10 @@
-// Package webui holds the page (built from ../../../web into dist/ by make) and the vSphere Client
-// plugin manifest.
+// © Broadcom. All Rights Reserved.
+// The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
+// SPDX-License-Identifier: Apache-2.0
+
+// Package webui holds the page and the vSphere Client plugin manifest. The page is the plugin
+// component's build (../../../plugin/dist), which the image build copies into dist/; a build
+// without it serves only dist/placeholder.txt.
 package webui
 
 import (

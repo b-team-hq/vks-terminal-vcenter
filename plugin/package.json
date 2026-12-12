@@ -1,7 +1,7 @@
 {
-  "name": "vks-terminal-vcenter-web",
+  "name": "vks-terminal-vcenter-plugin",
   "private": true,
-  "description": "The page of VKS Terminal for vCenter: a terminal in the vSphere Client",
+  "description": "The vSphere Client page of VKS Terminal for vCenter: a terminal in the vSphere Client",
   "license": "Apache-2.0",
   "type": "module",
   "engines": {

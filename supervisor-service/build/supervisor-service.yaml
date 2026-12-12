@@ -1,0 +1,48 @@
+#! © Broadcom. All Rights Reserved.
+#! The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
+#! SPDX-License-Identifier: Apache-2.0
+
+#@ load("@ytt:data", "data")
+#@ load("@ytt:yaml", "yaml")
+#! The Supervisor Service, as vCenter's Supervisor Services catalog takes it: a PackageMetadata and a
+#! Package. The Package carries its templates (../config, which the Makefile hands over as data)
+#! inline, so the Supervisor fetches no image to install it, and one more file, config/image.yaml,
+#! with the server's image by digest. The install script adds it to vCenter and installs it; it is
+#! not signed, so vCenter installs it as an unverified service.
+#@ id = "vks-terminal-vcenter.b-team-hq.github.io"
+#@ files = {"config/" + f.split("/")[-1]: data.read(f) for f in data.list() if f.startswith("config/")}
+#@ files["config/image.yaml"] = "#@data/values\n---\n" + yaml.encode({"image": data.values.image})
+---
+apiVersion: data.packaging.carvel.dev/v1alpha1
+kind: PackageMetadata
+metadata:
+  name: #@ id
+spec:
+  displayName: VKS Terminal for vCenter
+  shortDescription: A terminal with kubectl and k9s in the vSphere Client
+  longDescription: >-
+    A vSphere Client page that opens a terminal with kubectl, k9s and helm, acting as the signed-in
+    vSphere administrator on the Supervisor, its vSphere Namespaces and their VKS clusters.
+  providerName: VKS Terminal
+  maintainers:
+    - name: VKS Terminal
+  supportDescription: https://github.com/b-team-hq/vks-terminal-vcenter
+---
+apiVersion: data.packaging.carvel.dev/v1alpha1
+kind: Package
+metadata:
+  name: #@ id + "." + data.values.version
+spec:
+  refName: #@ id
+  version: #@ data.values.version
+  licenses: [Apache-2.0]
+  template:
+    spec:
+      fetch:
+        - inline:
+            paths: #@ files
+      template:
+        - ytt:
+            paths: [config/]
+      deploy:
+        - kapp: {}

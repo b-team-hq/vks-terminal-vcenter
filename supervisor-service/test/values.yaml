@@ -1,0 +1,18 @@
+#! © Broadcom. All Rights Reserved.
+#! The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
+#! SPDX-License-Identifier: Apache-2.0
+
+#! Values shaped like the ones the Supervisor passes to the Package's templates: the install
+#! script's settings, the service's vSphere Namespace, and the image the build sets.
+#@data/values
+---
+namespace: svc-vks-terminal-vcenter-abcde
+image: registry.example.com/vks-terminal-vcenter@sha256:0000000000000000000000000000000000000000000000000000000000000000
+vcenter:
+  host: vcenter.example.com
+  caBundle: |
+    -----BEGIN CERTIFICATE-----
+    not a certificate: the templates only pass it on
+    -----END CERTIFICATE-----
+supervisor:
+  endpoint: 192.0.2.10

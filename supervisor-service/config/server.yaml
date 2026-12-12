@@ -1,3 +1,7 @@
+#! © Broadcom. All Rights Reserved.
+#! The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
+#! SPDX-License-Identifier: Apache-2.0
+
 #! The server of VKS Terminal for vCenter, in the service's own vSphere Namespace. It creates the
 #! users' toolbox pods there with its service account, which may manage only pods, its TLS Secret and
 #! the ConfigMap that publishes its certificate.
@@ -5,7 +9,10 @@
 #@ load("@ytt:json", "json")
 #@ load("@ytt:sha256", "sha256")
 #@ load("@ytt:struct", "struct")
-#@ settings = json.encode(struct.decode(data.values))
+#! The server's settings: every value except its own image.
+#@ values = struct.decode(data.values)
+#@ values.pop("image")
+#@ settings = json.encode(values)
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -86,7 +93,7 @@ spec:
         runAsNonRoot: true
       containers:
         - name: server
-          image: __IMAGE__
+          image: #@ data.values.image
           env:
             - name: POD_NAMESPACE
               valueFrom:

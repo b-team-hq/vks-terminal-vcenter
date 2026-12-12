@@ -1,3 +1,7 @@
+// © Broadcom. All Rights Reserved.
+// The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package identity finds out who is signed in to the vSphere Client. The page passes the user's
 // vSphere Client session token; the server turns it into a vCenter session of its own (a clone
 // ticket, then SessionManager.CloneSession), reads the user and checks a privilege, and logs that
@@ -38,10 +42,15 @@ type User struct {
 	FullName string `json:"fullName,omitempty"`
 }
 
+// MaxChecks is how many checks may talk to vCenter at once: anyone who reaches the server can
+// send a made-up session token, and each check costs vCenter several calls.
+const MaxChecks = 16
+
 // Checker checks vSphere Client sessions against one vCenter.
 type Checker struct {
 	host   string
 	client *http.Client
+	checks chan struct{} // MaxChecks slots
 
 	mu      sync.Mutex
 	content *serviceContent
@@ -62,14 +71,20 @@ type serviceContent struct {
 
 // New returns a Checker for the vCenter named host, reached with client.
 func New(host string, client *http.Client) *Checker {
-	return &Checker{host: host, client: client}
+	return &Checker{host: host, client: client, checks: make(chan struct{}, MaxChecks)}
 }
 
 // Check returns the user whose vSphere Client session token this is, if the user holds privilege
-// on vCenter's root folder.
+// on vCenter's root folder. It waits while MaxChecks others talk to vCenter.
 func (c *Checker) Check(ctx context.Context, sessionToken, privilege string) (User, error) {
 	if sessionToken == "" || len(sessionToken) > 4096 {
 		return User{}, ErrSession
+	}
+	select {
+	case c.checks <- struct{}{}:
+		defer func() { <-c.checks }()
+	case <-ctx.Done():
+		return User{}, ctx.Err()
 	}
 	sc, err := c.serviceContent(ctx)
 	if err != nil {
@@ -84,18 +99,21 @@ func (c *Checker) Check(ctx context.Context, sessionToken, privilege string) (Us
 		return User{}, fmt.Errorf("vCenter CloneSession: %w", err)
 	}
 	session := resp.Header.Get("vmware-api-session-id")
-	var us struct {
-		Key      string `json:"key"`
-		UserName string `json:"userName"`
-		FullName string `json:"fullName"`
-	}
-	if session == "" || json.Unmarshal(body, &us) != nil || us.UserName == "" {
+	if session == "" {
 		return User{}, errors.New("vCenter CloneSession returned no session")
 	}
 	defer func() {
 		// A fresh context: the session must be logged out even when ctx has ended.
 		_, _, _ = c.vim(context.WithoutCancel(ctx), "/SessionManager/SessionManager/Logout", session, nil)
 	}()
+	var us struct {
+		Key      string `json:"key"`
+		UserName string `json:"userName"`
+		FullName string `json:"fullName"`
+	}
+	if json.Unmarshal(body, &us) != nil || us.UserName == "" {
+		return User{}, errors.New("vCenter CloneSession returned no user")
+	}
 	user := User{Name: Principal(us.UserName), FullName: us.FullName}
 	_, body, err = c.vim(ctx, "/AuthorizationManager/AuthorizationManager/HasPrivilegeOnEntity", session, map[string]any{
 		"entity": sc.RootFolder, "sessionId": us.Key, "privId": []string{privilege},

@@ -1,17 +1,19 @@
 # Architecture
 
-VKS Terminal for vCenter has three parts:
+VKS Terminal for vCenter has three parts at run time:
 
-- **The server** (`server/`): one Go program in a Supervisor Service, in the service's own vSphere
+- **The server** ([`server/`](../server/README.md)): one Go program in a Supervisor Service
+  ([`supervisor-service/`](../supervisor-service/README.md)), in the service's own vSphere
   Namespace (`svc-vks-terminal-vcenter-…`). It serves the page and its API on port 8443, behind a
   LoadBalancer Service on port 443.
-- **The page** (`web/`): a vSphere Client remote plugin view, built with xterm.js and embedded in
-  the server. The vSphere Client shows it in an iframe and proxies its requests through vCenter.
+- **The page** ([`plugin/`](../plugin/README.md)): a vSphere Client remote plugin view, built with
+  xterm.js and embedded in the server. The vSphere Client shows it in an iframe and proxies its
+  requests through vCenter.
 - **The toolbox pods**: one per user, from a [VKS Terminal](https://github.com/b-team-hq/vks-terminal)
   toolbox image, in the service's vSphere Namespace. The user's shell runs there.
 
-`install/vks-terminal-vcenter.sh` installs the service and registers the plugin with vCenter's
-ExtensionManager.
+The installer, [`install-vks-terminal`](../README.md#what-the-installer-does), installs the
+service and registers the plugin with vCenter's ExtensionManager.
 
 ```text
 browser ──▶ vCenter (vSphere Client, plugin proxy) ──▶ server :443 ──▶ vCenter APIs (who is this?)
@@ -34,22 +36,29 @@ the vSphere Client SDK (`getSessionInfo`), in the `X-VC-Session` header. For eac
 
 So the server acts only for a user vCenter vouches for right now, and only for a user with the
 privilege. A page that reloads gets a new token; one that vCenter no longer accepts is refused.
+At most 16 checks talk to vCenter at once; the rest wait. The [security notes](security.md) say
+what this does and does not protect.
 
 ## Signing in to the Supervisor
 
 vCenter cannot hand the server a Supervisor token for the user, so the user signs in once:
 
 1. The page sends the password to the server (`POST /api/signin`) over the vCenter proxy's TLS
-   connection, base64-encoded in JSON so the server can clear it after use.
+   connection, base64-encoded in JSON so that it decodes into a buffer the server can clear.
 2. The server sends it to the Supervisor's `/wcp/login` (the API `kubectl vsphere login` uses),
-   with the user's name from vCenter, then clears its copy. It never logs or stores the password.
+   with the user's name from vCenter, then clears the request body and the decoded password. It
+   never logs or stores the password. Clearing is best effort: Go's TLS and HTTP code hold their
+   own copies in buffers the server does not control, until the memory is reused.
 3. The Supervisor returns a JWT for the user, valid ten hours. The server checks its subject is the
    vCenter user, and keeps it **in memory only**, keyed by user.
 4. For each VKS cluster, the server exchanges that token at `/wcp/login` for a token of the
    cluster (the Supervisor accepts its own token as a bearer there), again in memory.
 
-Five failed sign-ins in five minutes lock a user's sign-in for the rest of the five minutes.
-**Sign out** drops the user's tokens. A server restart drops everyone's: users sign in again.
+Five failed sign-ins in five minutes lock a user's sign-in for the rest of the five minutes; sign-ins
+still under way count as failures until they end, so parallel tries cannot get past the limit.
+**Sign out** drops the user's tokens from the server, and removes them from the user's toolbox pod
+(the setup script, with no files). Programs still running in the pod keep what they had read. A
+server restart drops everyone's tokens from the server: users sign in again.
 
 ## The toolbox pod
 
@@ -98,7 +107,7 @@ The service's Role, in its own vSphere Namespace only:
 | pods/log | get | the pod's ready line |
 | pods/exec | create, get | the setup and the shell |
 | secrets | create; get on `vks-terminal-vcenter-tls` | its TLS key, generated once |
-| configmaps | create; get, update on `vks-terminal-vcenter-certificate` | its certificate, for the install script |
+| configmaps | create; get, update on `vks-terminal-vcenter-certificate` | its certificate, for the installer |
 
 The server reads vCenter's and the Supervisor's APIs only as the user (their session, their
 tokens), never with credentials of its own.
@@ -107,16 +116,18 @@ tokens), never with credentials of its own.
 
 The server generates a self-signed RSA-3072 certificate on first start, keeps it in the Secret
 `vks-terminal-vcenter-tls`, and publishes the certificate (not the key) in the ConfigMap
-`vks-terminal-vcenter-certificate`. The install script reads that ConfigMap through the
+`vks-terminal-vcenter-certificate`. The installer reads that ConfigMap through the
 Supervisor's API, connects to the server pinning that certificate's key, and registers the plugin
-with the certificate, which vCenter then pins for every proxied request.
+with the certificate, which vCenter then pins for every proxied request. It finds the service's
+vSphere Namespace in vCenter's record of the installed service, and checks the Supervisor labels
+that namespace with the service's ID (`appplatform.vmware.com/serviceId`).
 
 The server verifies vCenter and the Supervisor's API endpoint with vCenter's trusted root
-certificates, which the install script reads from vCenter and puts in the settings.
+certificates, which the installer reads from vCenter and puts in the settings.
 
 ## Settings
 
-The install script writes the service's settings; the Supervisor passes them to the package.
+The installer writes the service's settings; the Supervisor passes them to the package.
 
 | Setting | Default | What |
 | --- | --- | --- |
@@ -125,14 +136,14 @@ The install script writes the service's settings; the Supervisor passes them to 
 | `vcenter.caBundle` | vCenter's trusted roots | verifies vCenter and the Supervisor's API endpoint |
 | `supervisor.endpoint` | the Supervisor's API endpoint | where to sign users in |
 | `requiredPrivilege` | `Namespaces.Manage` | the privilege a user needs on the root folder (`--privilege`) |
-| `toolboxImage` | VKS Terminal's toolbox for Kubernetes 1.36 | the toolbox pods' image (`--toolbox-image`) |
+| `toolboxImage` | VKS Terminal's toolbox for Kubernetes 1.36, by digest | the toolbox pods' image (`--toolbox-image`) |
 
 ## Interfaces it depends on
 
 Documented for plugins and automation:
 
 - vCenter's ExtensionManager (`RegisterExtension`), with a `vsphere-client-remote` client: how the
-  install script registers the page;
+  installer registers the page;
 - the vSphere Client SDK (`htmlClientSdk.js`, loaded from vCenter, not bundled) and the session
   clone ticket (`/api/ui/vcenter/session/clone-ticket`, then `SessionManager.CloneSession`): how the
   server learns who the user is;
@@ -151,11 +162,11 @@ the undocumented ones.
 
 ## Third-party software
 
-The image's `/usr/share/doc/vks-terminal-vcenter/third-party/` holds the licences of the
-third-party software in it: Go's standard library and runtime, each vendored Go module, and the
-packages bundled in the page. `server/third-party` collects them at build time, and fails the
-build if a module has no licence file; `make test-image` checks they are there. The page's own
-list is also served as `THIRD-PARTY.txt` next to it.
+The image's `/licenses/` holds this project's LICENSE and NOTICE and the licences of the
+third-party software in it: Go's standard library and runtime (`go/`), each vendored Go module
+(`golang.org/x/net/`), and the packages bundled in the page (`page/THIRD-PARTY.txt`, which the
+server also serves next to the page). The server's `make test-image` fails if a module in
+`vendor/modules.txt` has no licence there.
 
 ## Logs
 

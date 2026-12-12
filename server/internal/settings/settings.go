@@ -1,3 +1,7 @@
+// © Broadcom. All Rights Reserved.
+// The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package settings reads the server's settings: settings.json, which the Supervisor Service writes
 // into a ConfigMap from the values the administrator gave when installing it.
 package settings

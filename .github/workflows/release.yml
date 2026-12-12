@@ -1,18 +1,25 @@
+# © Broadcom. All Rights Reserved.
+# The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: Apache-2.0
+
 # Releases VKS Terminal for vCenter when a tag v<version> is pushed, <version> being VERSION on a
-# commit in main. It checks the parts as CI does, publishes the server's image
-# ghcr.io/<owner>/vks-terminal-vcenter/vks-terminal-vcenter:<version>, builds the Supervisor Service
-# file for that image (by digest), and makes the GitHub release with that file, the install script
-# and their SHA256SUMS. A version with a GitHub release is not released again; a run that failed
-# before it can be run again.
+# commit in main. A version with a GitHub release is not released again; a run that failed before
+# it can be run again.
+#
+# Two jobs, so that nothing that builds can write:
+#   build    read-only: checks every component as CI does, and builds and tests the server's image
+#            (npm, esbuild and Go run here).
+#   publish  publishes that image as ghcr.io/<owner>/vks-terminal-vcenter/vks-terminal-vcenter:
+#            <version>, renders the Supervisor Service file for it (by digest) with ytt, and makes
+#            the GitHub release with that file, the installer (its version stamped in, so that it
+#            downloads that file) and their SHA256SUMS. It runs only podman, ytt and gh.
 name: Release
 
 on:
   push:
     tags: ['v*']
 
-permissions:
-  contents: write # the GitHub release
-  packages: write # the image
+permissions: {}
 
 concurrency:
   group: release
@@ -24,14 +31,16 @@ defaults:
 
 env:
   REPOSITORY: ghcr.io/${{ github.repository_owner }}/vks-terminal-vcenter/vks-terminal-vcenter
-  YTT_VERSION: v0.56.0
-  YTT_SHA256: b6dd3ed8774c98e17f0e6d5d50486ab796b455d4068cc2dde761e78694303300
 
 jobs:
-  release:
-    name: Release
+  build:
+    name: Build
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -50,58 +59,89 @@ jobs:
             fail "$GITHUB_REF_NAME is released already: raise VERSION"
           fi
           echo "version=$version" | tee -a "$GITHUB_OUTPUT"
+      # No npm cache: a release installs exactly what package-lock.json pins, from the registry.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - name: Install ytt
+      - uses: ./.github/actions/ytt
+      - name: Check every component
         run: |
-          bin=$RUNNER_TEMP/bin
-          mkdir -p "$bin"
-          curl -fsSL --retry 3 -o "$bin/ytt" "https://github.com/carvel-dev/ytt/releases/download/$YTT_VERSION/ytt-linux-amd64"
-          echo "$YTT_SHA256  $bin/ytt" | sha256sum -c -
-          chmod +x "$bin/ytt"
-          echo "$bin" >> "$GITHUB_PATH"
-      - name: Check every part
-        run: |
-          make check
-          package/test "$RUNNER_TEMP"
+          make -C server check
+          make -C plugin check
+          make -C supervisor-service test
+          shellcheck install-vks-terminal
+          bash install-vks-terminal --help > /dev/null
       - name: Build the server's image and test it
-        run: make image test-image
-      - name: Publish the image
+        run: make -C server image test-image
+      - name: Save the image
         env:
           VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/image"
+          podman save --format oci-archive -o "$RUNNER_TEMP/image/server.tar" "vks-terminal-vcenter:$VERSION"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-image
+          path: ${{ runner.temp }}/image/server.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write # the GitHub release
+      packages: write # the image
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: server-image
+          path: ${{ runner.temp }}/image
+      - uses: ./.github/actions/ytt
+      - name: Publish the image
+        env:
           TOKEN: ${{ github.token }}
         run: |
+          podman load -q -i "$RUNNER_TEMP/image/server.tar"
+          podman image exists "vks-terminal-vcenter:$VERSION"
           podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$TOKEN"
           podman push --digestfile "$RUNNER_TEMP/digest" "vks-terminal-vcenter:$VERSION" "docker://$REPOSITORY:$VERSION"
           podman logout ghcr.io
-          echo "IMAGE_REF=$REPOSITORY@$(cat "$RUNNER_TEMP/digest")" >> "$GITHUB_ENV"
-      - name: Build the Supervisor Service file
-        env:
-          VERSION: ${{ steps.check.outputs.version }}
+          echo "IMAGE=$REPOSITORY@$(cat "$RUNNER_TEMP/digest")" >> "$GITHUB_ENV"
+      - name: Render the Supervisor Service file
         run: |
-          make package IMAGE_REF="$IMAGE_REF"
-          cp install/vks-terminal-vcenter.sh dist/
-          (cd dist && sha256sum "vks-terminal-vcenter-$VERSION.yml" vks-terminal-vcenter.sh > SHA256SUMS)
-          { echo "### VKS Terminal for vCenter $VERSION"; echo '```'; echo "$IMAGE_REF"; cat dist/SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          make -C supervisor-service release IMAGE="$IMAGE"
+          mkdir -p "$RUNNER_TEMP/release"
+          cp supervisor-service/dist/supervisor-service.yaml "$RUNNER_TEMP/release/"
+          # The installer, set to download this release's supervisor-service.yaml when it is given none.
+          sed "s/^release_version=\$/release_version=$VERSION/" install-vks-terminal > "$RUNNER_TEMP/release/install-vks-terminal"
+          grep -qx "release_version=$VERSION" "$RUNNER_TEMP/release/install-vks-terminal"
+          (cd "$RUNNER_TEMP/release" && sha256sum supervisor-service.yaml install-vks-terminal > SHA256SUMS)
+          { echo "### VKS Terminal for vCenter $VERSION"; echo '```'; echo "$IMAGE"
+            cat "$RUNNER_TEMP/release/SHA256SUMS"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Make the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.check.outputs.version }}
         run: |
           cat > "$RUNNER_TEMP/notes.md" <<EOF
-          Server image: \`$IMAGE_REF\`
+          Server image: \`$IMAGE\`
 
-          Install it as a vCenter administrator, from macOS or Linux (bash, curl, jq, openssl):
+          A vCenter administrator installs it from macOS or Linux (bash, curl, jq, openssl, unzip). \`install-vks-terminal\` downloads this release's \`supervisor-service.yaml\`, checks it against \`SHA256SUMS\`, asks for what it needs, and asks before it changes anything:
 
           \`\`\`sh
-          ./vks-terminal-vcenter.sh install --vcenter vcenter.example.com --package vks-terminal-vcenter-$VERSION.yml
+          curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/install-vks-terminal | bash
           \`\`\`
 
-          See the [README](https://github.com/$GITHUB_REPOSITORY/blob/v$VERSION/README.md) for what it needs and does.
+          See the [README](https://github.com/$GITHUB_REPOSITORY/blob/v$VERSION/README.md#quickstart) for what it needs and does.
           EOF
+          cd "$RUNNER_TEMP/release"
           gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "VKS Terminal for vCenter $VERSION" --notes-file "$RUNNER_TEMP/notes.md" \
-            "dist/vks-terminal-vcenter-$VERSION.yml" dist/vks-terminal-vcenter.sh dist/SHA256SUMS
+            supervisor-service.yaml install-vks-terminal SHA256SUMS

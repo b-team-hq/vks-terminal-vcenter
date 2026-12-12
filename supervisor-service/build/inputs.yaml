@@ -1,0 +1,17 @@
+#! © Broadcom. All Rights Reserved.
+#! The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
+#! SPDX-License-Identifier: Apache-2.0
+
+#@ load("@ytt:regexp", "regexp")
+#@data/values-schema
+---
+#! What the Supervisor Service file is built for. The Makefile passes them: the version from
+#! ../VERSION, the image from IMAGE.
+
+#@schema/desc "The version: X.Y.Z, or X.Y.Z-<pre-release> for a test build"
+#@schema/validation ("X.Y.Z or X.Y.Z-<pre-release>", lambda v: regexp.match("^[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z.]+)?$", v))
+version: ""
+
+#@schema/desc "The server's image, as a digest reference: <repository>@sha256:<digest>"
+#@schema/validation ("<repository>@sha256:<digest>", lambda v: regexp.match("^[^@ ]+@sha256:[0-9a-f]{64}$", v))
+image: ""
