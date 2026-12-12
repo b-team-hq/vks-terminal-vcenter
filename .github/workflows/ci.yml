@@ -3,8 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # CI: checks and builds every component of VKS Terminal for vCenter on GitHub's runners, with each
-# component's Makefile, and shellchecks the installer. It publishes nothing: its token can only read
-# the repository, and it logs in to no registry. "CI result" sums up the run in one check.
+# component's Makefile, shellchecks the installer, and runs the PowerShell installer on Windows. It
+# publishes nothing: its token can only read the repository, and it logs in to no registry.
+# "CI result" sums up the run in one check.
 name: CI
 
 on:
@@ -81,6 +82,57 @@ jobs:
           bash install-vks-terminal --help > /dev/null
           # The release can stamp its version in (release.yml).
           grep -qx 'release_version=1.2.3' <(sed 's/^release_version=$/release_version=1.2.3/' install-vks-terminal)
+          pwsh -NoProfile -File install-vks-terminal.ps1 -Help > /dev/null
+          q="'"
+          grep -qxF "\$ReleaseVersion = '1.2.3'" <(sed "s/^\\\$ReleaseVersion = $q$q\$/\\\$ReleaseVersion = ${q}1.2.3$q/" install-vks-terminal.ps1)
+
+  installer-windows:
+    name: installer (Windows)
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Windows PowerShell 5.1 and PowerShell 7 run it, up to its first connection
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # expect PS EXIT PATTERN ARGS...: running the installer with ARGS exits EXIT, and says PATTERN
+          function expect([string]$ps, [int]$exit, [string]$pattern) {
+            $out = & $ps -NoProfile -NonInteractive -File install-vks-terminal.ps1 @args 2>&1 | Out-String
+            if ($LASTEXITCODE -ne $exit -or $out -notmatch $pattern) {
+              throw "${ps} install-vks-terminal.ps1 $args exited $LASTEXITCODE, not $exit, or did not say '$pattern':`n$out"
+            }
+          }
+          foreach ($ps in 'powershell', 'pwsh') {
+            expect $ps 0 '^usage: install-vks-terminal\.ps1' -Help
+            expect $ps 1 "parameter name 'Bogus'" -Bogus
+            expect $ps 1 'one of -Install, -Register' -Status -Remove
+            # Without a console it asks nothing: it says what to pass instead.
+            expect $ps 1 'pass -VCenter HOST, or run this in a console' -Status
+            # Nothing listens there, so it gets no certificate to check.
+            expect $ps 1 'could not connect to https://127\.0\.0\.1:9/' -Status -VCenter 127.0.0.1:9 -User u
+          }
+      - name: Its text runs as irm gives it, in Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = & ([scriptblock]::Create([IO.File]::ReadAllText("$PWD\install-vks-terminal.ps1"))) -Help | Out-String
+          if ($out -notmatch 'usage: install-vks-terminal\.ps1') { throw "no usage: $out" }
+      - name: PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) {
+            Install-Module PSScriptAnalyzer -RequiredVersion 1.24.0 -Scope CurrentUser -Force
+          }
+          # Excluded: it writes to the console on purpose; its Remove- and New- functions are
+          # internal, asked about as a whole; plural nouns read better here; and its one non-ASCII
+          # character is the copyright sign, in a comment (a BOM would break irm | iex).
+          $found = Invoke-ScriptAnalyzer -Path install-vks-terminal.ps1 -Severity Warning, Error -ExcludeRule `
+            PSAvoidUsingWriteHost, PSUseShouldProcessForStateChangingFunctions, PSUseSingularNouns, PSUseBOMForUnicodeEncodedFile
+          $found | Format-Table -AutoSize -Wrap RuleName, Line, Message
+          if ($found) { exit 1 }
 
   image:
     name: image
@@ -108,7 +160,7 @@ jobs:
 
   result:
     name: CI result
-    needs: [server, plugin, supervisor-service, installer, image]
+    needs: [server, plugin, supervisor-service, installer, installer-windows, image]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 2
