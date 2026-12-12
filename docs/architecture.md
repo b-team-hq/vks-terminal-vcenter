@@ -127,6 +127,36 @@ The install script writes the service's settings; the Supervisor passes them to 
 | `requiredPrivilege` | `Namespaces.Manage` | the privilege a user needs on the root folder (`--privilege`) |
 | `toolboxImage` | VKS Terminal's toolbox for Kubernetes 1.36 | the toolbox pods' image (`--toolbox-image`) |
 
+## Interfaces it depends on
+
+Documented for plugins and automation:
+
+- vCenter's ExtensionManager (`RegisterExtension`), with a `vsphere-client-remote` client: how the
+  install script registers the page;
+- the vSphere Client SDK (`htmlClientSdk.js`, loaded from vCenter, not bundled) and the session
+  clone ticket (`/api/ui/vcenter/session/clone-ticket`, then `SessionManager.CloneSession`): how the
+  server learns who the user is;
+- vCenter's Supervisor Services API, including installing a service Broadcom did not sign
+  (`accept_unverified_service`).
+
+Not documented for clients other than VMware's own:
+
+- the Supervisor's `/wcp/login`, which `kubectl vsphere login` uses: the sign-in, and the exchange
+  of the Supervisor token for a VKS cluster's (the Supervisor token as a bearer, with the cluster's
+  name in the body);
+- the Supervisor's `/wcp/workloads`, which lists the user's vSphere Namespaces.
+
+Tested with vCenter 9.1.2 (VCF 9.1.2), VKS 3.8.1 and Kubernetes 1.36. A later release may change
+the undocumented ones.
+
+## Third-party software
+
+The image's `/usr/share/doc/vks-terminal-vcenter/third-party/` holds the licences of the
+third-party software in it: Go's standard library and runtime, each vendored Go module, and the
+packages bundled in the page. `server/third-party` collects them at build time, and fails the
+build if a module has no licence file; `make test-image` checks they are there. The page's own
+list is also served as `THIRD-PARTY.txt` next to it.
+
 ## Logs
 
 The server logs requests (method, path, status, duration), sign-ins and terminal connections by

@@ -67,14 +67,13 @@ jobs:
         run: |
           make check
           package/test "$RUNNER_TEMP"
-      - name: Build the server's image
-        run: make image
+      - name: Build the server's image and test it
+        run: make image test-image
       - name: Publish the image
         env:
           VERSION: ${{ steps.check.outputs.version }}
           TOKEN: ${{ github.token }}
         run: |
-          [ "$(podman run --rm "vks-terminal-vcenter:$VERSION" version)" = "$VERSION" ]
           podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$TOKEN"
           podman push --digestfile "$RUNNER_TEMP/digest" "vks-terminal-vcenter:$VERSION" "docker://$REPOSITORY:$VERSION"
           podman logout ghcr.io

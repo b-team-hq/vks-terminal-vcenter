@@ -101,10 +101,11 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - name: Build the server's image
         run: make image
-      - name: Test the image
+      - name: Test the image (its version, and the third-party licences in it)
+        run: make test-image
+      - name: Summary
         run: |
           version=$(tr -d ' \n' < VERSION)
-          [ "$(podman run --rm "vks-terminal-vcenter:$version" version)" = "$version" ]
           { echo "### vks-terminal-vcenter:$version"; echo '```'
             podman image ls --format '{{.Repository}}:{{.Tag}} {{.ID}} {{.Size}}' "vks-terminal-vcenter:$version"
             echo '```'; } >> "$GITHUB_STEP_SUMMARY"
