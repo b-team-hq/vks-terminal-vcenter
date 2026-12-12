@@ -1,0 +1,114 @@
+# Security
+
+What VKS Terminal for vCenter trusts, what it holds, and what it does not protect against. How the
+parts work together is in [architecture.md](architecture.md).
+
+## The user's identity, and nothing more
+
+- **vCenter says who the user is, on every call.** The server takes no user name from the page: it
+  clones the user's vSphere Client session, reads the name from vCenter, checks the required
+  privilege (Namespaces.Manage unless set otherwise) on the root folder, and logs the clone out.
+- **The user acts as themselves.** In the terminal, the Supervisor and the VKS clusters authorize
+  every request with the user's own token, and their audit logs name the user. The server accepts
+  a Supervisor token only if its subject is the user vCenter named.
+- **No credential of its own** for vCenter or the Supervisor's sign-in. The server's service
+  account has a Role in the service's own vSphere Namespace only (pods, their logs and exec, its
+  own certificate's Secret and ConfigMap), and its token never reaches a toolbox pod.
+
+## What it holds
+
+| What | Where | For how long | What it can do |
+| --- | --- | --- | --- |
+| The user's vSphere password | The server's memory, during one sign-in request | Until the request ends (cleared, best effort) | Sign in as the user anywhere |
+| The vSphere Client session token | Each API request's header | One request; the clone made from it is logged out | Whatever the user can in vCenter, until the vSphere Client session ends |
+| The user's Supervisor token | The server's memory, and the user's toolbox pod | Ten hours from sign-in at most; until sign-out | Whatever the user can on the Supervisor |
+| A token for each VKS cluster | The server's memory, and the user's toolbox pod | As the Supervisor token | Whatever the user can in that cluster |
+| A terminal ticket | The server's memory, and the websocket URL | One minute, used once | Open the user's terminal |
+| The server's TLS key | The Secret `vks-terminal-vcenter-tls` | Until uninstall | Answer as the server to vCenter's plugin proxy |
+
+The pods keep tokens on a memory-backed volume, never on a disk. Signing out removes them from the
+pod as well as from the server; a server restart does not touch the pods, so their tokens last
+until sign-out, the toolbox is deleted, or they expire.
+
+## The service's vSphere Namespace is the boundary
+
+Every user's toolbox pod runs in the service's vSphere Namespace. A pod per user keeps files and
+shell history apart by accident, not by design: the server's service account may exec into every
+pod there, and so may anyone with rights to exec into pods in that vSphere Namespace. They can read
+every signed-in user's tokens. Grant nobody rights in it.
+
+Within it, the server checks the pods it uses: a pod with the user's pod name that is not annotated
+for that user is refused for the terminal, sign-out and deletion, so the server writes no tokens
+into it. The setup script writes only the files it knows, into its own folder and the kubeconfig.
+
+Programs still running in a pod keep what they read before the user signed out, until they exit.
+
+## The page
+
+- **Nothing secret in it.** The page holds no settings and no credentials. It reads the session
+  token from the vSphere Client SDK, which it loads from vCenter, and sends it only in a header to
+  its own server.
+- **Content-Security-Policy:** scripts and connections from the page's own origin only (vCenter's,
+  through its plugin proxy); styles and images from there, plus inline styles and `data:` images;
+  framed only by that origin; no form targets, no base URL. The page is served `no-store`.
+- **The ticket is in the websocket URL**, as browsers allow no headers there. It is valid for one
+  minute and once. The server never logs a URL's query; vCenter's proxy may.
+
+## The server
+
+- Verifies vCenter and the Supervisor with vCenter's trusted roots, and serves TLS 1.2 or later.
+- Limits requests: ten seconds for headers, thirty for a request, 64 KiB of headers, 8 KiB for a
+  sign-in. A terminal clears the time limit once it opens.
+- Limits load on vCenter and the Supervisor: at most 16 identity checks at once, and five failed
+  sign-ins per user in five minutes, counting those under way.
+- Logs requests by method, path and status, and sign-ins and terminals by user name: never
+  passwords, tokens, session tokens, tickets or what the terminal carries.
+- Runs as user 1000, with a read-only root filesystem, no capabilities and no privilege escalation,
+  from an image with nothing but the server and its licences.
+
+## The installer
+
+`install-vks-terminal` signs in as a vCenter administrator. It reads the password without echo, or
+from `VCENTER_PASSWORD`, which it removes from its environment at once, and gives it to curl
+through a pipe or a file descriptor: never on a command line or in a file. Session IDs stay in
+variables, and it signs its vCenter sessions out when it exits, however it exits.
+
+It verifies every TLS connection: vCenter with the machine's CAs or `--cacert`, the Supervisor with
+vCenter's trusted roots, and the server by pinning the key of the certificate the server published
+in its vSphere Namespace. It finds that vSphere Namespace in vCenter's record of the installed
+service and checks the Supervisor labels it as the service's, rather than trusting a name.
+
+The Supervisor Service is not signed by Broadcom, so vCenter installs it only as unverified. What it
+applies on the Supervisor is the release's `supervisor-service.yaml`, which names the server's image
+by digest; check the file against the release's `SHA256SUMS`. The toolbox image is pinned by
+digest too, and the installer warns about a `--toolbox-image` without one.
+
+## Interfaces it depends on
+
+The Supervisor's `/wcp/login` and `/wcp/workloads` are not documented for clients other than
+VMware's own ([architecture.md](architecture.md#interfaces-it-depends-on)). A later release may
+change them.
+
+## Building and releasing
+
+- Go builds offline (`--network none`) from the vendored modules, in a Go image pinned by digest.
+- The page builds from `package-lock.json` with `npm ci --ignore-scripts`, so no package runs code
+  at install; its bundled packages are listed with their licences.
+- GitHub Actions are pinned by commit, and ytt by checksum.
+- A release builds and tests with read-only permissions. Only the job that publishes the image and
+  the release can write, and it runs only podman, ytt and gh, on the image the build job saved.
+- The release's `SHA256SUMS` covers its files. The repository is private, so its builds carry no
+  GitHub attestations.
+
+## Licences and third-party code
+
+- **VKS Terminal for vCenter** is Broadcom's, under the Apache License 2.0
+  ([LICENSE](../LICENSE), [NOTICE](../NOTICE)). The image carries both in `/licenses/`.
+- **The server** uses Go's standard library and `golang.org/x/net` (BSD-3-Clause); the image
+  carries their licences.
+- **The page** bundles xterm.js and its fit, Unicode 11 and WebGL add-ons (MIT), listed with
+  their licences in `THIRD-PARTY.txt`.
+- **No VMware or Broadcom SDK code.** The vSphere Client SDK (`htmlClientSdk.js`) is loaded from
+  vCenter at run time and is not in this repository or its image. The server talks to vCenter's
+  and the Supervisor's HTTP APIs directly, with no vSphere SDK.
+- **The toolbox image** is VKS Terminal's, with its own licences and third-party notices.
