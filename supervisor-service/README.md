@@ -1,8 +1,9 @@
 # Supervisor Service
 
 The Supervisor Service that runs the server of VKS Terminal for vCenter. The
-[installer](../README.md#install) adds its file to vCenter and installs it on a Supervisor; the
-Supervisor then deploys it with kapp-controller into the service's own vSphere Namespace.
+[installer](../README.md#what-the-installer-does) adds its file to vCenter and installs it on a
+Supervisor; the Supervisor then deploys it with kapp-controller into the service's own vSphere
+Namespace.
 
 | File | What it is |
 | --- | --- |

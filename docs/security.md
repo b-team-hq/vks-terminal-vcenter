@@ -24,7 +24,7 @@ parts work together is in [architecture.md](architecture.md).
 | The user's Supervisor token | The server's memory, and the user's toolbox pod | Ten hours from sign-in at most; until sign-out | Whatever the user can on the Supervisor |
 | A token for each VKS cluster | The server's memory, and the user's toolbox pod | As the Supervisor token | Whatever the user can in that cluster |
 | A terminal ticket | The server's memory, and the websocket URL | One minute, used once | Open the user's terminal |
-| The server's TLS key | The Secret `vks-terminal-vcenter-tls` | Until uninstall | Answer as the server to vCenter's plugin proxy |
+| The server's TLS key | The Secret `vks-terminal-vcenter-tls` | Until `--remove` | Answer as the server to vCenter's plugin proxy |
 
 The pods keep tokens on a memory-backed volume, never on a disk. Signing out removes them from the
 pod as well as from the server; a server restart does not touch the pods, so their tokens last
@@ -69,19 +69,34 @@ Programs still running in a pod keep what they read before the user signed out, 
 ## The installer
 
 `install-vks-terminal` signs in as a vCenter administrator. It reads the password without echo, or
-from `VCENTER_PASSWORD`, which it removes from its environment at once, and gives it to curl
+from `VSPHERE_PASSWORD`, which it removes from its environment at once, and gives it to curl
 through a pipe or a file descriptor: never on a command line or in a file. Session IDs stay in
 variables, and it signs its vCenter sessions out when it exits, however it exits.
 
-It verifies every TLS connection: vCenter with the machine's CAs or `--cacert`, the Supervisor with
-vCenter's trusted roots, and the server by pinning the key of the certificate the server published
-in its vSphere Namespace. It finds that vSphere Namespace in vCenter's record of the installed
-service and checks the Supervisor labels it as the service's, rather than trusting a name.
+Piped from curl, it runs as one function called on its last line, so a download cut short runs
+nothing, and it reads its questions from the terminal, not from the pipe. It changes nothing until
+you answer yes to what it is about to do; `--yes` answers that for unattended runs. To read it
+before running it, download `install-vks-terminal` from the release and run that file instead.
+
+It verifies every TLS connection, and downloads only over HTTPS, redirects included:
+
+- vCenter with this machine's CAs, or `--ca`. Otherwise it reads vCenter's CA list
+  (`/certs/download.zip`, which needs no login) without verifying it, finds the root CA that
+  signs vCenter's certificate, and trusts it only once you have checked its name and SHA-256
+  fingerprint. `--yes` does not answer that question.
+- The Supervisor with vCenter's trusted root certificates, read from vCenter's API once vCenter is
+  verified.
+- The server by pinning the key of the certificate the server published in its vSphere Namespace.
+  It finds that vSphere Namespace in vCenter's record of the installed service and checks the
+  Supervisor labels it as the service's, rather than trusting a name.
 
 The Supervisor Service is not signed by Broadcom, so vCenter installs it only as unverified. What it
 applies on the Supervisor is the release's `supervisor-service.yaml`, which names the server's image
-by digest; check the file against the release's `SHA256SUMS`. The toolbox image is pinned by
-digest too, and the installer warns about a `--toolbox-image` without one.
+by digest. The installer downloads it from its own release and checks it against that release's
+`SHA256SUMS`: both come from GitHub, so the check catches a damaged download, not a changed
+release. Trusting a release is trusting GitHub and whoever can publish to this repository. The
+toolbox image is pinned by digest too, and the installer warns about a `--toolbox-image` without
+one.
 
 ## Interfaces it depends on
 

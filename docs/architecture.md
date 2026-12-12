@@ -12,8 +12,8 @@ VKS Terminal for vCenter has three parts at run time:
 - **The toolbox pods**: one per user, from a [VKS Terminal](https://github.com/b-team-hq/vks-terminal)
   toolbox image, in the service's vSphere Namespace. The user's shell runs there.
 
-The installer, [`install-vks-terminal`](../README.md#install), installs the service and
-registers the plugin with vCenter's ExtensionManager.
+The installer, [`install-vks-terminal`](../README.md#what-the-installer-does), installs the
+service and registers the plugin with vCenter's ExtensionManager.
 
 ```text
 browser ──▶ vCenter (vSphere Client, plugin proxy) ──▶ server :443 ──▶ vCenter APIs (who is this?)

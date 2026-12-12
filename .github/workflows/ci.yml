@@ -79,6 +79,8 @@ jobs:
         run: |
           shellcheck install-vks-terminal
           bash install-vks-terminal --help > /dev/null
+          # The release can stamp its version in (release.yml).
+          grep -qx 'release_version=1.2.3' <(sed 's/^release_version=$/release_version=1.2.3/' install-vks-terminal)
 
   image:
     name: image

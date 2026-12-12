@@ -11,8 +11,8 @@
 #            (npm, esbuild and Go run here).
 #   publish  publishes that image as ghcr.io/<owner>/vks-terminal-vcenter/vks-terminal-vcenter:
 #            <version>, renders the Supervisor Service file for it (by digest) with ytt, and makes
-#            the GitHub release with that file, the installer and their SHA256SUMS. It runs only
-#            podman, ytt and gh.
+#            the GitHub release with that file, the installer (its version stamped in, so that it
+#            downloads that file) and their SHA256SUMS. It runs only podman, ytt and gh.
 name: Release
 
 on:
@@ -119,7 +119,10 @@ jobs:
         run: |
           make -C supervisor-service release IMAGE="$IMAGE"
           mkdir -p "$RUNNER_TEMP/release"
-          cp supervisor-service/dist/supervisor-service.yaml install-vks-terminal "$RUNNER_TEMP/release/"
+          cp supervisor-service/dist/supervisor-service.yaml "$RUNNER_TEMP/release/"
+          # The installer, set to download this release's supervisor-service.yaml when it is given none.
+          sed "s/^release_version=\$/release_version=$VERSION/" install-vks-terminal > "$RUNNER_TEMP/release/install-vks-terminal"
+          grep -qx "release_version=$VERSION" "$RUNNER_TEMP/release/install-vks-terminal"
           (cd "$RUNNER_TEMP/release" && sha256sum supervisor-service.yaml install-vks-terminal > SHA256SUMS)
           { echo "### VKS Terminal for vCenter $VERSION"; echo '```'; echo "$IMAGE"
             cat "$RUNNER_TEMP/release/SHA256SUMS"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
@@ -130,14 +133,13 @@ jobs:
           cat > "$RUNNER_TEMP/notes.md" <<EOF
           Server image: \`$IMAGE\`
 
-          Install it as a vCenter administrator, from macOS or Linux (bash, curl, jq, openssl):
+          A vCenter administrator installs it from macOS or Linux (bash, curl, jq, openssl, unzip). \`install-vks-terminal\` downloads this release's \`supervisor-service.yaml\`, checks it against \`SHA256SUMS\`, asks for what it needs, and asks before it changes anything:
 
           \`\`\`sh
-          sha256sum -c SHA256SUMS
-          bash install-vks-terminal install --vcenter vcenter.example.com --package supervisor-service.yaml
+          curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/install-vks-terminal | bash
           \`\`\`
 
-          See the [README](https://github.com/$GITHUB_REPOSITORY/blob/v$VERSION/README.md#install) for what the installer needs and does.
+          See the [README](https://github.com/$GITHUB_REPOSITORY/blob/v$VERSION/README.md#quickstart) for what it needs and does.
           EOF
           cd "$RUNNER_TEMP/release"
           gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag \

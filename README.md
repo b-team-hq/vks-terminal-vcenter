@@ -12,6 +12,21 @@ supported Broadcom product: it signs users in through Supervisor APIs that are n
 other clients, which a later vCenter release may change
 ([details](docs/architecture.md#interfaces-it-depends-on)).
 
+## Quickstart
+
+Needs vCenter 9 with a Supervisor that gives out load balancer addresses and pulls from `ghcr.io`
+(tested on VCF 9.1.2), and [what is listed below](#what-it-needs).
+
+1. A vCenter administrator installs it, from macOS or Linux:
+
+   ```bash
+   curl -fsSL https://github.com/b-team-hq/vks-terminal-vcenter/releases/latest/download/install-vks-terminal | bash
+   ```
+
+2. Users reload the vSphere Client and [open a terminal](#open-a-terminal).
+
+The installer asks for what it needs, and asks before it changes anything.
+
 ## What it needs
 
 - vCenter 9 with a Supervisor whose workload network gives out load balancer addresses (tested on
@@ -19,57 +34,49 @@ other clients, which a later vCenter release may change
   Client reaches the page through vCenter.
 - The Supervisor must reach vCenter by the name its certificate gives, and pull from `ghcr.io`, or
   from a registry the images are mirrored to.
-- A vCenter administrator to install it, from macOS or Linux. To open a terminal, a user needs the
-  **Namespaces.Manage** privilege on vCenter's root folder, and their password, typed once in the
-  page.
+- A vCenter administrator to install it, from macOS or Linux, with bash, curl, jq, openssl and
+  unzip, on a machine that reaches vCenter, the Supervisor's API endpoint and GitHub. To open a
+  terminal, a user needs the **Namespaces.Manage** privilege on vCenter's root folder, and their
+  password, typed once in the page.
 
-## Install
+## What the installer does
 
-[`install-vks-terminal`](install-vks-terminal) installs it. A vCenter administrator runs it from
-macOS or Linux, with bash, curl, jq and openssl, on a machine that reaches vCenter and the
-Supervisor's API endpoint. From a
-[GitHub release](https://github.com/b-team-hq/vks-terminal-vcenter/releases), download
-`install-vks-terminal`, `supervisor-service.yaml` and `SHA256SUMS`, then:
+[`install-vks-terminal`](install-vks-terminal) asks for vCenter's address, a vSphere user and
+their password, and the Supervisor if vCenter has more than one. If this machine does not trust
+vCenter's certificate, it finds the root CA in vCenter's own CA list and shows its fingerprint to
+check before trusting it. Then, once you say yes, it:
 
-```bash
-sha256sum -c SHA256SUMS        # shasum -a 256 -c SHA256SUMS on macOS
-bash install-vks-terminal install --vcenter vcenter.example.com --package supervisor-service.yaml
-```
-
-It asks for the password of `VCENTER_USER` (default `administrator@vsphere.local`), then:
-
-1. adds the Supervisor Service *VKS Terminal for vCenter* (or its new version) to vCenter;
+1. downloads its release's `supervisor-service.yaml`, checked against the release's `SHA256SUMS`,
+   and adds the Supervisor Service *VKS Terminal for vCenter* (or that new version) to vCenter;
 2. installs it on the Supervisor, or upgrades it, with vCenter's name, its trusted root
    certificates and the Supervisor's API endpoint as the service's settings. It is not signed by
    Broadcom, so vCenter installs it as an unverified service;
 3. waits for the server, finds its load balancer address and the certificate it generated, and
    registers the vSphere Client plugin with that certificate pinned.
 
-Reload the vSphere Client: **VKS Terminal** is in the main menu and under Shortcuts > Plugins. To
-upgrade, run `install` with the new version's `supervisor-service.yaml`. vCenter upgrades a service
-only to a newer version: to go back, uninstall first.
+**VKS Terminal** is then in the vSphere Client's main menu and under Shortcuts > Plugins. To
+upgrade, run the new release's installer. vCenter upgrades a service only to a newer version: to go
+back, remove it first.
 
-| Command | What it does |
-| --- | --- |
-| `install` | Adds the service (`--package FILE`), installs or upgrades it, and registers the plugin |
-| `register` | Registers the plugin again, for example after the service's address changed |
-| `status` | Shows the service, its address and the plugin's registration |
-| `uninstall` | Unregisters the plugin, deletes the toolbox pods, uninstalls the service and deletes the server's certificate; then deletes the service from vCenter, unless `--keep-service`. The Supervisor keeps the service's empty vSphere Namespace |
+Piped from curl, options go after `bash -s --`, for example `bash -s -- --status`; `--help` lists
+them.
 
 | Option | When |
 | --- | --- |
-| `--vcenter HOST` | Always: vCenter's name, as its certificate gives it |
-| `--package FILE` | With `install`: the release's `supervisor-service.yaml` |
-| `--supervisor NAME\|ID` | vCenter has more than one Supervisor |
-| `--cacert FILE` | This machine does not trust vCenter's certificate: the CA certificates that do |
+| `--status` | Show the service, its address and the plugin's registration |
+| `--register` | Register the plugin again, for example after the service's address changed |
+| `--remove` | Unregister the plugin, delete the toolbox pods, uninstall the service and delete the server's certificate; then delete the service from vCenter, unless `--keep-service`. The Supervisor keeps the service's empty vSphere Namespace |
+| `--vcenter HOST`, `--user USER`, `--supervisor NAME` | Instead of the questions. The password comes from `VSPHERE_PASSWORD`, if set, and the user from `VSPHERE_USER` |
+| `--ca FILE` | The CA that signs vCenter's certificate, instead of finding and asking |
+| `--resolve HOST:443:IP` | This machine cannot resolve vCenter's name (passed to curl) |
+| `--files DIR` | Install the `supervisor-service.yaml` in DIR instead of downloading it, for example one you built |
 | `--vcenter-address ADDR` | The Supervisor cannot resolve vCenter's name: an address to reach it at |
 | `--privilege PRIVILEGE` | Users need another vCenter privilege than `Namespaces.Manage` |
 | `--toolbox-image IMAGE` | The users' toolbox pods should run another [VKS Terminal](https://github.com/b-team-hq/vks-terminal) toolbox image, pinned by digest |
-| `--keep-service` | With `uninstall`: keep the service and its versions in vCenter |
+| `--yes` | Answer yes to every question, except whether to trust a CA |
 
-The environment gives the user, `VCENTER_USER`, and the password, `VCENTER_PASSWORD`; without it,
-the installer asks for the password on the terminal. What it does with them, and how it verifies
-every connection, is in [the security notes](docs/security.md#the-installer).
+What it does with the password, and how it verifies every connection, is in
+[the security notes](docs/security.md#the-installer).
 
 ## Open a terminal
 
@@ -103,17 +110,18 @@ and builds them.
 | [supervisor-service](supervisor-service/README.md) | The Supervisor Service that runs the server: its Kubernetes objects and its definition for vCenter | ytt |
 | [docs](docs) | The [architecture](docs/architecture.md) and the [security model](docs/security.md) | |
 
-The installer, `install-vks-terminal`, is the one shell script: bash, checked with
-`shellcheck install-vks-terminal`.
+The installer, [`install-vks-terminal`](#what-the-installer-does), is the one shell script: bash,
+checked with `shellcheck install-vks-terminal`.
 
 To build and run your own: `make -C server image` (it builds the page too), push the image to a
 registry the Supervisor pulls from, build the Supervisor Service file for its digest with
-`make -C supervisor-service release IMAGE=<repository>@sha256:<digest>`, and install that file.
+`make -C supervisor-service release IMAGE=<repository>@sha256:<digest>`, and install that file
+with `install-vks-terminal --files supervisor-service/dist`.
 
 ## Versions and releases
 
 [VERSION](VERSION) is the version of every component. A release is one tag, `v<version>`, on a
 commit in `main`: GitHub Actions checks every component, publishes the image to
 `ghcr.io/b-team-hq/vks-terminal-vcenter/vks-terminal-vcenter:<version>`, builds the Supervisor
-Service file for it by digest, and makes the GitHub release with that file, the installer and
-`SHA256SUMS`. A version is released once.
+Service file for it by digest, and makes the GitHub release with that file, the installer (set to
+download that file) and `SHA256SUMS`. A version is released once.
