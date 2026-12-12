@@ -3,7 +3,7 @@
 A terminal for the Supervisor, its vSphere Namespaces and their VKS clusters, inside the vSphere
 Client. A vSphere administrator opens **VKS Terminal** in vCenter, signs in once, and gets a shell
 with kubectl, k9s, helm and the other CLIs of
-[VKS Terminal](https://github.com/b-team-hq/vks-terminal)'s toolbox images, acting as that
+[VKS Terminal](https://github.com/b-team-hq/vks-terminal-vcfa)'s toolbox images, acting as that
 administrator. It is the vCenter counterpart of VKS Terminal, which does the same for tenants in
 the VCF Automation portal.
 
@@ -72,7 +72,7 @@ them.
 | `--files DIR` | Install the `supervisor-service.yaml` in DIR instead of downloading it, for example one you built |
 | `--vcenter-address ADDR` | The Supervisor cannot resolve vCenter's name: an address to reach it at |
 | `--privilege PRIVILEGE` | Users need another vCenter privilege than `Namespaces.Manage` |
-| `--toolbox-image IMAGE` | The users' toolbox pods should run another [VKS Terminal](https://github.com/b-team-hq/vks-terminal) toolbox image, pinned by digest |
+| `--toolbox-image IMAGE` | The users' toolbox pods should run another [VKS Terminal](https://github.com/b-team-hq/vks-terminal-vcfa) toolbox image, pinned by digest |
 | `--yes` | Answer yes to every question, except whether to trust a CA |
 
 What it does with the password, and how it verifies every connection, is in
