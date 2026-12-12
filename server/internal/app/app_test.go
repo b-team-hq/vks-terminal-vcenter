@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -18,8 +19,11 @@ import (
 	"testing/fstest"
 	"time"
 
+	"golang.org/x/net/websocket"
+
 	"github.com/b-team-hq/vks-terminal-vcenter/server/internal/identity"
 	"github.com/b-team-hq/vks-terminal-vcenter/server/internal/tokens"
+	"github.com/b-team-hq/vks-terminal-vcenter/server/internal/toolbox"
 	"github.com/b-team-hq/vks-terminal-vcenter/server/internal/wcp"
 )
 
@@ -55,11 +59,31 @@ func (fakeSupervisor) Cluster(context.Context, wcp.Token, string, string) (wcp.C
 
 func (fakeSupervisor) Namespaces(context.Context, wcp.Token) ([]string, error) { return nil, nil }
 
+// fakeToolbox records whose tokens were wiped; wipeErr fails the wipe.
+type fakeToolbox struct {
+	wiped   []string
+	wipeErr error
+}
+
+func (*fakeToolbox) Ensure(context.Context, string, func(string)) (toolbox.PodInfo, error) {
+	return toolbox.PodInfo{}, errors.New("no pods in this test")
+}
+func (*fakeToolbox) Setup(context.Context, string, []toolbox.File) error { return nil }
+func (*fakeToolbox) Shell(context.Context, string, string, int, int) (*websocket.Conn, error) {
+	return nil, errors.New("no pods in this test")
+}
+func (f *fakeToolbox) Wipe(_ context.Context, user string) error {
+	f.wiped = append(f.wiped, user)
+	return f.wipeErr
+}
+func (*fakeToolbox) Delete(context.Context, string) error { return nil }
+
 func newApp(subject string) *App {
 	return &App{
 		Version: "test", Privilege: "Namespaces.Manage",
 		Identity: fakeIdentity{}, WCP: fakeSupervisor{subject},
-		Store: tokens.New(nil), Manifest: []byte(`{}`),
+		Toolbox: &fakeToolbox{},
+		Store:   tokens.New(nil), Manifest: []byte(`{}`),
 		Web: fstest.MapFS{"index.html": {Data: []byte("<!doctype html>")}},
 	}
 }
@@ -118,6 +142,28 @@ func TestSignInFlow(t *testing.T) {
 	}
 }
 
+func TestSignOutWipesThePod(t *testing.T) {
+	a := newApp("Administrator@vsphere.local")
+	tb := a.Toolbox.(*fakeToolbox)
+	h := a.Handler()
+	call(t, h, "/api/signin", session, signinBody(password))
+	if code, out := call(t, h, "/api/signout", session, ""); code != 200 || out["signedIn"] != false {
+		t.Errorf("sign-out: %d %v", code, out)
+	}
+	if len(tb.wiped) != 1 || tb.wiped[0] != "Administrator@vsphere.local" {
+		t.Errorf("wiped %v", tb.wiped)
+	}
+	// A pod that keeps the tokens is reported, and the server forgets them all the same.
+	call(t, h, "/api/signin", session, signinBody(password))
+	tb.wipeErr = errors.New("exec refused")
+	if code, out := call(t, h, "/api/signout", session, ""); code != 502 || !strings.Contains(out["error"].(string), "still holds your tokens") {
+		t.Errorf("failed wipe: %d %v", code, out)
+	}
+	if code, out := call(t, h, "/api/session", session, ""); code != 200 || out["signedIn"] != false {
+		t.Errorf("still signed in after a failed wipe: %d %v", code, out)
+	}
+}
+
 func TestSignInOtherSubject(t *testing.T) {
 	h := newApp("someone@else").Handler()
 	if code, _ := call(t, h, "/api/signin", session, signinBody(password)); code != 403 {
@@ -147,7 +193,8 @@ func TestPage(t *testing.T) {
 	h := newApp("x").Handler()
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("GET", "/index.html", nil))
-	if rec.Code != 200 || !strings.Contains(rec.Header().Get("Content-Security-Policy"), "frame-ancestors 'self'") {
+	csp := rec.Header().Get("Content-Security-Policy")
+	if rec.Code != 200 || !strings.Contains(csp, "frame-ancestors 'self'") || !strings.Contains(csp, "connect-src 'self';") {
 		t.Errorf("page: %d %v", rec.Code, rec.Header())
 	}
 }

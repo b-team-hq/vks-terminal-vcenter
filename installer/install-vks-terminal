@@ -77,6 +77,11 @@ for c in curl jq openssl; do command -v "$c" >/dev/null || die "needs $c"; done
 if [ "$command" = install ]; then
   [ -f "$package" ] || die "install needs --package FILE, the Supervisor Service file of a release"
 fi
+case $toolbox_image in
+  '' | *@sha256:*) ;;
+  *) echo "install-vks-terminal: warning: --toolbox-image $toolbox_image has no digest. Users' tokens go into pods" \
+    "of this image, so whoever can move its tag can change them: pin it as IMAGE@sha256:DIGEST." >&2 ;;
+esac
 if [ -n "$cacert" ]; then
   [ -f "$cacert" ] || die "no file $cacert"
 fi
@@ -93,6 +98,8 @@ if [ -z "$password" ]; then
   printf '\n' >/dev/tty
 fi
 [ -n "$password" ] || die "no password"
+# Not passed on to the programs this script runs.
+unset VCENTER_PASSWORD
 
 # curl's config syntax: a quoted value, with \ and " escaped.
 quote() {
@@ -142,16 +149,17 @@ login() {
   VIM=$(vcurl "https://$vc/sdk/vimServiceVersions.xml" | grep -o '<version>[0-9.]*</version>' | head -1 | sed 's/<[^>]*>//g') ||
     die "could not reach vCenter at $vc (check the name and its certificate (--cacert))"
   [ -n "$VIM" ] || die "vCenter at $vc did not give its API release"
+  # From here on, whatever ends the script signs its sessions out.
+  trap 'logout; rm -rf "$work"' EXIT
   session=$(vcurl -X POST -K <(basic_auth) "https://$vc/api/session" | jq -r 'strings') ||
     die "could not sign in to vCenter at $vc (check the name, its certificate (--cacert) and the password)"
   [ -n "$session" ] || die "vCenter refused the user name or password"
-  local headers=$work/vim-headers
-  printf '%s' "$password" | jq -Rs --arg u "$user" '{userName: $u, password: .}' |
-    vcurl -o /dev/null -D "$headers" -X POST -H 'Content-Type: application/json' --data-binary @- \
-      "https://$vc/sdk/vim25/$VIM/SessionManager/SessionManager/Login" || die "vCenter VI/JSON sign-in failed"
-  vim_session=$(awk -F': ' 'tolower($1) == "vmware-api-session-id" {print $2}' "$headers" | tr -d '\r')
+  # The session ID comes back in a header: read from curl's output, never written to a file.
+  vim_session=$(printf '%s' "$password" | jq -Rs --arg u "$user" '{userName: $u, password: .}' |
+    vcurl -o /dev/null -D - -X POST -H 'Content-Type: application/json' --data-binary @- \
+      "https://$vc/sdk/vim25/$VIM/SessionManager/SessionManager/Login" |
+    awk -F': ' 'tolower($1) == "vmware-api-session-id" {print $2}' | tr -d '\r') || die "vCenter VI/JSON sign-in failed"
   [ -n "$vim_session" ] || die "vCenter VI/JSON sign-in returned no session"
-  trap 'logout; rm -rf "$work"' EXIT
 }
 
 logout() {
@@ -220,8 +228,29 @@ delete_toolboxes() {
   done
 }
 
+# service_namespace: the service's vSphere Namespace. vCenter's record of the installed service names
+# it, and the Supervisor labels it with the service's ID; with the service no longer installed, the
+# one labelled namespace. Prints nothing if there is none; fails if the two disagree, or several are
+# labelled, rather than guess at a namespace that someone else could have named.
 service_namespace() {
-  k /api/v1/namespaces | jq -r --arg p "$NAMESPACE_PREFIX" '[.items[].metadata.name | select(startswith($p))] | first // empty'
+  local named='' labelled
+  if api GET "/vcenter/namespace-management/supervisors/$sup/supervisor-services/$SERVICE_ID" >"$work/record"; then
+    named=$(jq -r '.yaml_service_config // empty' "$work/record" | openssl base64 -d -A |
+      sed -n 's/^namespace: *"\{0,1\}\([a-z0-9-]*\)"\{0,1\} *$/\1/p')
+  fi
+  labelled=$(k "/api/v1/namespaces?labelSelector=appplatform.vmware.com%2FserviceId%3D${SERVICE_ID%%.*}" |
+    jq -r --arg p "$NAMESPACE_PREFIX" '[.items[]?.metadata.name | select(startswith($p))] | join(" ")')
+  if [ -n "$named" ]; then
+    case " $labelled " in
+      *" $named "*) echo "$named" ;;
+      *) die "vCenter says the service runs in $named, but the Supervisor does not label it as the service's" ;;
+    esac
+    return
+  fi
+  case $labelled in
+    *" "*) die "several vSphere Namespaces are labelled as the service's ($labelled), and vCenter names none" ;;
+    *) echo "$labelled" ;;
+  esac
 }
 
 package_version() {

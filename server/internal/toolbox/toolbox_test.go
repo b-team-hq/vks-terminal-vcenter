@@ -158,4 +158,15 @@ func TestSetupScript(t *testing.T) {
 	if out, err := run([]byte("1\n../escape\nZm9v\n")); err == nil || !strings.Contains(out, "unexpected file") {
 		t.Errorf("accepted a file outside the state folder: %v %s", err, out)
 	}
+	// Sign-out's wipe: the setup with no files removes every token.
+	if out, err := run(SetupInput(nil)); err != nil || strings.TrimSpace(out) != "done" {
+		t.Fatalf("wipe: %v %s", err, out)
+	}
+	left, _ := filepath.Glob(filepath.Join(state, "*-token"))
+	if len(left) != 0 {
+		t.Errorf("tokens left after the wipe: %v", left)
+	}
+	if _, err := os.Stat(filepath.Join(state, "ca-certificates.crt")); err != nil {
+		t.Error("the wipe removed the toolbox's own file")
+	}
 }

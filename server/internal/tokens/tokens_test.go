@@ -59,19 +59,45 @@ func TestFailedSignIns(t *testing.T) {
 	c := &clock{time.Now()}
 	s := New(c.now)
 	for i := 0; i < FailedLimit; i++ {
-		if !s.Allowed("a@x") {
+		done, ok := s.Attempt("a@x")
+		if !ok {
 			t.Fatalf("locked after %d failures", i)
 		}
-		s.Failed("a@x")
+		done(true)
 	}
-	if s.Allowed("a@x") {
+	if _, ok := s.Attempt("a@x"); ok {
 		t.Error("not locked")
 	}
-	if !s.Allowed("b@x") {
+	if _, ok := s.Attempt("b@x"); !ok {
 		t.Error("another user is locked")
 	}
 	c.t = c.t.Add(FailedWindow)
-	if !s.Allowed("a@x") {
-		t.Error("still locked after the window")
+	done, ok := s.Attempt("a@x")
+	if !ok {
+		t.Fatal("still locked after the window")
+	}
+	done(false)
+	done(true) // only the first call counts
+	if _, ok := s.Attempt("a@x"); !ok {
+		t.Error("a sign-in that worked counted as a failure")
+	}
+}
+
+func TestParallelSignIns(t *testing.T) {
+	s := New(nil)
+	var under []func(bool)
+	for i := 0; i < FailedLimit; i++ {
+		done, ok := s.Attempt("a@x")
+		if !ok {
+			t.Fatalf("refused sign-in %d while the others are under way", i)
+		}
+		under = append(under, done)
+	}
+	if _, ok := s.Attempt("a@x"); ok {
+		t.Fatal("more sign-ins under way than the limit")
+	}
+	under[0](false)
+	if _, ok := s.Attempt("a@x"); !ok {
+		t.Error("still refused after a sign-in finished")
 	}
 }

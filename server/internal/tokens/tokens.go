@@ -39,6 +39,7 @@ type Store struct {
 type user struct {
 	token  wcp.Token
 	failed []time.Time
+	trying int // sign-ins under way
 	setup  Setup
 }
 
@@ -101,24 +102,29 @@ func (s *Store) Delete(name string) {
 	}
 }
 
-// Allowed reports whether a user may try to sign in now.
-func (s *Store) Allowed(name string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	u := s.users[key(name)]
-	if u == nil {
-		return true
-	}
-	u.failed = recent(u.failed, s.now())
-	return len(u.failed) < FailedLimit
-}
-
-// Failed records a failed sign-in.
-func (s *Store) Failed(name string) {
+// Attempt starts a sign-in for a user, if they may try now: fewer than FailedLimit failures in
+// FailedWindow, counting the sign-ins still under way as failures, so that parallel tries cannot
+// get past the limit. The caller must call done once, with whether the sign-in failed.
+func (s *Store) Attempt(name string) (done func(failed bool), ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	u := s.entry(name)
-	u.failed = append(recent(u.failed, s.now()), s.now())
+	u.failed = recent(u.failed, s.now())
+	if len(u.failed)+u.trying >= FailedLimit {
+		return nil, false
+	}
+	u.trying++
+	var once sync.Once
+	return func(failed bool) {
+		once.Do(func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			u.trying--
+			if failed {
+				u.failed = append(recent(u.failed, s.now()), s.now())
+			}
+		})
+	}, true
 }
 
 func recent(ts []time.Time, now time.Time) []time.Time {

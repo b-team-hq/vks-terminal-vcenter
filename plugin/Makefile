@@ -16,7 +16,8 @@ build: node_modules
 check: node_modules
 	npm run check
 
-# The packages exactly as package-lock.json pins them.
+# The packages exactly as package-lock.json pins them, without running their install scripts:
+# esbuild finds its binary in its platform package without one.
 node_modules: package-lock.json
-	npm ci --no-fund --no-audit
+	npm ci --ignore-scripts --no-fund --no-audit
 	touch $@

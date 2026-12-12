@@ -49,6 +49,15 @@ type Supervisor interface {
 	Namespaces(ctx context.Context, supervisor wcp.Token) ([]string, error)
 }
 
+// Toolboxes manages the users' toolbox pods (toolbox.Manager).
+type Toolboxes interface {
+	Ensure(ctx context.Context, user string, progress func(string)) (toolbox.PodInfo, error)
+	Setup(ctx context.Context, name string, files []toolbox.File) error
+	Shell(ctx context.Context, user, name string, rows, cols int) (*websocket.Conn, error)
+	Wipe(ctx context.Context, user string) error
+	Delete(ctx context.Context, user string) error
+}
+
 // App serves the plugin.
 type App struct {
 	Version   string
@@ -56,7 +65,7 @@ type App struct {
 	Identity  Identifier
 	WCP       Supervisor
 	Kube      *kube.Client // as the service account; As(token) for a user
-	Toolbox   *toolbox.Manager
+	Toolbox   Toolboxes
 	Store     *tokens.Store
 	Web       fs.FS // the page's files
 	Manifest  []byte
@@ -88,7 +97,7 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; "+
-			"style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' wss:; "+
+			"style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; "+
 			"frame-ancestors 'self'; base-uri 'none'; form-action 'none'")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
@@ -217,14 +226,15 @@ func (a *App) signin(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !a.Store.Allowed(u.Name) {
+	done, allowed := a.Store.Attempt(u.Name)
+	if !allowed {
 		writeJSON(w, http.StatusTooManyRequests, apiError{"Too many failed sign-ins: wait five minutes.", ""})
 		return
 	}
 	t, err := a.WCP.Login(r.Context(), u.Name, in.Password)
+	done(errors.Is(err, wcp.ErrUnauthorized))
 	switch {
 	case errors.Is(err, wcp.ErrUnauthorized):
-		a.Store.Failed(u.Name)
 		log.Printf("sign-in refused for %s", u.Name)
 		writeJSON(w, http.StatusUnauthorized, apiError{"The Supervisor refused the password for " + u.Name + ".", "signin"})
 		return
@@ -242,12 +252,23 @@ func (a *App) signin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, a.info(u))
 }
 
+// signout forgets the user's tokens, here and in their toolbox pod. Programs still running in the
+// pod keep what they read already, until they exit; the shell cannot open a new terminal
+// connection without a new sign-in.
 func (a *App) signout(w http.ResponseWriter, r *http.Request) {
-	if u, ok := a.user(w, r); ok {
-		a.Store.Delete(u.Name)
-		log.Printf("signed out %s", u.Name)
-		writeJSON(w, http.StatusOK, a.info(u))
+	u, ok := a.user(w, r)
+	if !ok {
+		return
 	}
+	a.Store.Delete(u.Name)
+	if err := a.Toolbox.Wipe(r.Context(), u.Name); err != nil {
+		log.Printf("signed out %s, but could not remove the tokens from the toolbox pod: %v", u.Name, err)
+		writeJSON(w, http.StatusBadGateway, apiError{"Signed out, but your toolbox pod still holds your tokens: " +
+			err.Error() + ". Delete your toolbox to remove them.", ""})
+		return
+	}
+	log.Printf("signed out %s", u.Name)
+	writeJSON(w, http.StatusOK, a.info(u))
 }
 
 func (a *App) ticket(w http.ResponseWriter, r *http.Request) {
@@ -293,6 +314,8 @@ func send(ws *websocket.Conn, m message) error {
 // runs and holds the user's current tokens, then relays the shell.
 func (a *App) terminal(ws *websocket.Conn) {
 	defer ws.Close()
+	// The server's read timeout is for requests; a terminal stays open, kept alive by relay.
+	ws.SetDeadline(time.Time{})
 	ws.PayloadType = websocket.BinaryFrame
 	q := ws.Request().URL.Query()
 	name, ok := a.Store.Redeem(q.Get("ticket"))

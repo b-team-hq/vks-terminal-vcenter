@@ -75,7 +75,11 @@ func run() error {
 		Handler:           a.Handler(),
 		TLSConfig:         &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12},
 		ReadHeaderTimeout: 10 * time.Second,
-		ErrorLog:          log.New(os.Stderr, "http: ", log.LstdFlags|log.LUTC),
+		// A request's body comes in this long, or never (a terminal clears it once it opens).
+		ReadTimeout:    30 * time.Second,
+		IdleTimeout:    2 * time.Minute,
+		MaxHeaderBytes: 64 << 10,
+		ErrorLog:       log.New(os.Stderr, "http: ", log.LstdFlags|log.LUTC),
 	}
 	log.Printf("vks-terminal-vcenter %s: vCenter %s, Supervisor %s, vSphere Namespace %s, toolbox %s, listening on %s",
 		version, s.VCenter.Host, s.Supervisor.Endpoint, s.Namespace, s.ToolboxImage, srv.Addr)

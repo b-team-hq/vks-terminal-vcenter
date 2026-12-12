@@ -322,15 +322,9 @@ func (m *Manager) get(ctx context.Context, name string) (*pod, error) {
 // or runs another image, is replaced. progress receives notes for the user.
 func (m *Manager) Ensure(ctx context.Context, user string, progress func(string)) (PodInfo, error) {
 	name := PodName(user)
-	p, err := m.get(ctx, name)
-	switch {
-	case kube.IsNotFound(err):
-		p = nil
-	case err != nil:
-		return PodInfo{}, fmt.Errorf("reading pod %s: %w", name, err)
-	}
-	if p != nil && !strings.EqualFold(p.Metadata.Annotations[UserAnnotation], user) {
-		return PodInfo{}, fmt.Errorf("pod %s exists but is not your toolbox; ask an administrator to delete it", name)
+	p, err := m.mine(ctx, user)
+	if err != nil {
+		return PodInfo{}, err
 	}
 	if p != nil && (p.Status.Phase == "Failed" || p.Status.Phase == "Succeeded" ||
 		len(p.Spec.Containers) != 1 || p.Spec.Containers[0].Image != m.Image) {
@@ -421,13 +415,42 @@ func lastLines(b []byte, n int) string {
 	return strings.Join(lines, " / ")
 }
 
+// mine returns the user's toolbox pod, or nil if there is none. A pod of that name that belongs to
+// someone else is an error.
+func (m *Manager) mine(ctx context.Context, user string) (*pod, error) {
+	name := PodName(user)
+	p, err := m.get(ctx, name)
+	switch {
+	case kube.IsNotFound(err):
+		return nil, nil
+	case err != nil:
+		return nil, fmt.Errorf("reading pod %s: %w", name, err)
+	case !strings.EqualFold(p.Metadata.Annotations[UserAnnotation], user):
+		return nil, fmt.Errorf("pod %s exists but is not your toolbox; ask an administrator to delete it", name)
+	}
+	return p, nil
+}
+
 // Delete deletes the user's toolbox pod, if there is one.
 func (m *Manager) Delete(ctx context.Context, user string) error {
-	err := m.Kube.Do(ctx, "DELETE", m.path(PodName(user)), nil, nil)
+	p, err := m.mine(ctx, user)
+	if p == nil {
+		return err
+	}
+	err = m.Kube.Do(ctx, "DELETE", m.path(PodName(user)), nil, nil)
 	if kube.IsNotFound(err) {
 		return nil
 	}
 	return err
+}
+
+// Wipe removes the user's tokens from their toolbox pod, if it runs: the setup with no files.
+func (m *Manager) Wipe(ctx context.Context, user string) error {
+	p, err := m.mine(ctx, user)
+	if p == nil || p.Status.Phase != "Running" || p.Metadata.DeletionTimestamp != nil {
+		return err
+	}
+	return m.Setup(ctx, PodName(user), nil)
 }
 
 func (m *Manager) deleteAndWait(ctx context.Context, name string) error {
