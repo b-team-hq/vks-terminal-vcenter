@@ -23,6 +23,12 @@ Needs vCenter 9 with a Supervisor that gives out load balancer addresses and pul
    curl -fsSL https://github.com/b-team-hq/vks-terminal-vcenter/releases/latest/download/install-vks-terminal | bash
    ```
 
+   or from Windows, in PowerShell:
+
+   ```powershell
+   irm https://github.com/b-team-hq/vks-terminal-vcenter/releases/latest/download/install-vks-terminal.ps1 | iex
+   ```
+
 2. Users reload the vSphere Client and [open a terminal](#open-a-terminal).
 
 The installer asks for what it needs, and asks before it changes anything.
@@ -34,14 +40,16 @@ The installer asks for what it needs, and asks before it changes anything.
   Client reaches the page through vCenter.
 - The Supervisor must reach vCenter by the name its certificate gives, and pull from `ghcr.io`, or
   from a registry the images are mirrored to.
-- A vCenter administrator to install it, from macOS or Linux, with bash, curl, jq, openssl and
-  unzip, on a machine that reaches vCenter, the Supervisor's API endpoint and GitHub. To open a
+- A vCenter administrator to install it: from macOS or Linux, with bash, curl, jq, openssl and
+  unzip; or from Windows, with PowerShell 5.1 or 7. The machine must reach vCenter, the
+  Supervisor's API endpoint, the service's load balancer address on port 443, and GitHub. To open a
   terminal, a user needs the **Namespaces.Manage** privilege on vCenter's root folder, and their
   password, typed once in the page.
 
 ## What the installer does
 
-[`install-vks-terminal`](install-vks-terminal) asks for vCenter's address, a vSphere user and
+[`install-vks-terminal`](install-vks-terminal), or on Windows
+[`install-vks-terminal.ps1`](install-vks-terminal.ps1), asks for vCenter's address, a vSphere user and
 their password, and the Supervisor if vCenter has more than one. If this machine does not trust
 vCenter's certificate, it finds the root CA in vCenter's own CA list and shows its fingerprint to
 check before trusting it. Then, once you say yes, it:
@@ -59,7 +67,14 @@ upgrade, run the new release's installer. vCenter upgrades a service only to a n
 back, remove it first.
 
 Piped from curl, options go after `bash -s --`, for example `bash -s -- --status`; `--help` lists
-them.
+them. In PowerShell they are the same, spelled `-Status`, `-VCenter HOST` and so on, and passed to
+the downloaded script this way:
+
+```powershell
+& ([scriptblock]::Create((irm https://github.com/b-team-hq/vks-terminal-vcenter/releases/latest/download/install-vks-terminal.ps1))) -Status
+```
+
+PowerShell has no `-Resolve`: if Windows cannot resolve vCenter's name, add it to the hosts file.
 
 | Option | When |
 | --- | --- |
@@ -111,7 +126,8 @@ and builds them.
 | [docs](docs) | The [architecture](docs/architecture.md) and the [security model](docs/security.md) | |
 
 The installer, [`install-vks-terminal`](#what-the-installer-does), is the one shell script: bash,
-checked with `shellcheck install-vks-terminal`.
+checked with `shellcheck install-vks-terminal`. `install-vks-terminal.ps1` is the same installer in
+PowerShell, for Windows.
 
 To build and run your own: `make -C server image` (it builds the page too), push the image to a
 registry the Supervisor pulls from, build the Supervisor Service file for its digest with
@@ -123,5 +139,5 @@ with `install-vks-terminal --files supervisor-service/dist`.
 [VERSION](VERSION) is the version of every component. A release is one tag, `v<version>`, on a
 commit in `main`: GitHub Actions checks every component, publishes the image to
 `ghcr.io/b-team-hq/vks-terminal-vcenter/vks-terminal-vcenter:<version>`, builds the Supervisor
-Service file for it by digest, and makes the GitHub release with that file, the installer (set to
-download that file) and `SHA256SUMS`. A version is released once.
+Service file for it by digest, and makes the GitHub release with that file, the two installers (set
+to download that file) and `SHA256SUMS`. A version is released once.

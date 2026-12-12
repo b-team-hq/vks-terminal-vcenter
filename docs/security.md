@@ -78,6 +78,14 @@ nothing, and it reads its questions from the terminal, not from the pipe. It cha
 you answer yes to what it is about to do; `--yes` answers that for unattended runs. To read it
 before running it, download `install-vks-terminal` from the release and run that file instead.
 
+`install-vks-terminal.ps1`, for Windows, asks the same questions and makes the same checks in
+PowerShell. It reads the password with `Read-Host -AsSecureString`, or from `VSPHERE_PASSWORD`, and
+makes its requests with .NET in its own process, starting no other program, so the password and
+session IDs stay in memory: never on a command line or in a file. Piped to `iex`, it runs in a
+script block of its own: a download cut short does not parse, so nothing runs, and it leaves no
+variables in your session. `VSPHERE_PASSWORD`, if you set it, is in that session, which is yours:
+set it only in a session you close, or let the installer ask.
+
 It verifies every TLS connection, and downloads only over HTTPS, redirects included:
 
 - vCenter with this machine's CAs, or `--ca`. Otherwise it reads vCenter's CA list
@@ -86,7 +94,8 @@ It verifies every TLS connection, and downloads only over HTTPS, redirects inclu
   fingerprint. `--yes` does not answer that question.
 - The Supervisor with vCenter's trusted root certificates, read from vCenter's API once vCenter is
   verified.
-- The server by pinning the key of the certificate the server published in its vSphere Namespace.
+- The server by pinning the key of the certificate the server published in its vSphere Namespace
+  (the PowerShell installer pins the whole certificate).
   It finds that vSphere Namespace in vCenter's record of the installed service and checks the
   Supervisor labels it as the service's, rather than trusting a name.
 
