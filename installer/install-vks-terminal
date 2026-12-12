@@ -253,8 +253,17 @@ service_namespace() {
   esac
 }
 
+# package_version: spec.version of the document whose kind is Package, in the Supervisor Service
+# file (block-style YAML, as a release writes it).
 package_version() {
-  grep -v '^---$' "$package" | jq -rs '.[] | select(.kind == "Package") | .spec.version' | head -1
+  awk '
+    function report() { if (kind == "Package" && version != "") { print version; found = 1; exit } }
+    /^---/ { report(); kind = ""; version = ""; spec = 0; next }
+    /^[^ #]/ { spec = /^spec:/ }
+    /^kind:/ { kind = $2 }
+    spec && /^  version:/ { version = $2 }
+    END { if (!found) report() }
+  ' "$package" | tr -d "\"'"
 }
 
 add_service() {

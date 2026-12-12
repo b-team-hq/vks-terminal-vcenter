@@ -55,11 +55,16 @@ the script asks for the password on the terminal.
 
 ## What it is careful about
 
-- The password goes to curl through a file descriptor: never on a command line, in a file or in
-  the environment of another program.
+- The password goes to curl through a file descriptor or a pipe: never on a command line, in a
+  file or in the environment of another program (it removes `VCENTER_PASSWORD` from its own).
+  Session IDs stay in variables, never in files.
 - Every TLS connection is verified: vCenter with this machine's CAs (or `--cacert`), the
   Supervisor's API endpoint with vCenter's trusted roots, and the plugin's server with the public
   key of the certificate it published.
+- It takes the service's vSphere Namespace from vCenter's record of the installed service, and
+  checks the Supervisor labels it as the service's, before it trusts the certificate published
+  there.
+- It warns about a `--toolbox-image` without a digest: users' tokens go into pods of that image.
 - It logs out of every vCenter session it opened, also when it fails.
 
 ## Check it
