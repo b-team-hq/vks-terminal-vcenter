@@ -152,5 +152,5 @@ jobs:
           EOF
           cd "$RUNNER_TEMP/release"
           gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "VKS Terminal for vCenter $VERSION" --notes-file "$RUNNER_TEMP/notes.md" \
+            --title "VKS Terminal for vCenter v$VERSION" --notes-file "$RUNNER_TEMP/notes.md" \
             supervisor-service.yaml install-vks-terminal install-vks-terminal.ps1 SHA256SUMS
