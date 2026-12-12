@@ -517,13 +517,18 @@ check_server() {
   echo "$manifest" | jq -e '.manifestVersion' >/dev/null || die "https://$address/plugin.json is not a plugin manifest"
 }
 
+# extension: the plugin's registration, as JSON, or null if there is none. For none, vCenter answers
+# FindExtension with an empty body. Call it as ext=$(extension), so that a failure ends the run:
+# set -e does not reach into $( ) elsewhere.
 extension() {
-  vim FindExtension "$(jq -nc --arg k "$EXTENSION_KEY" '{extensionKey: $k}')"
+  local e
+  e=$(vim FindExtension "$(jq -nc --arg k "$EXTENSION_KEY" '{extensionKey: $k}')") || exit 1
+  if [ -n "$e" ]; then printf '%s\n' "$e"; else echo null; fi
 }
 
 # register_plugin VERSION: registers (or updates) the vSphere Client plugin, at the plugin server.
 register_plugin() {
-  local version method body url now
+  local version method body url now ext
   # The vSphere Client deploys only plugins with a numeric version: a pre-release, such as
   # 1.2.0-rc.1, registers as 1.2.0.
   version=${1%%[-+]*}
@@ -532,7 +537,8 @@ register_plugin() {
     *) die "cannot make a plugin version of $1" ;;
   esac
   url=https://$address/plugin.json
-  if [ "$(extension)" != null ] && [ -n "$(cat "$work/vim")" ]; then method=UpdateExtension; else method=RegisterExtension; fi
+  ext=$(extension)
+  if [ "$ext" != null ]; then method=UpdateExtension; else method=RegisterExtension; fi
   info "Registering the vSphere Client plugin ($method), version $version, at $url"
   now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   body=$(jq -nc --arg k "$EXTENSION_KEY" --arg v "$version" --arg u "$url" --rawfile c "$work/server.pem" --arg t "$now" '
@@ -590,7 +596,8 @@ case $mode in
     else
       info "Service: not installed on Supervisor $sup_name"
     fi
-    info "Plugin: $(extension | jq -r 'if . == null then "not registered" else "registered, version \(.version), \(.client[0].url)" end')"
+    ext=$(extension)
+    info "Plugin: $(jq -r 'if . == null then "not registered" else "registered, version \(.version), \(.client[0].url)" end' <<<"$ext")"
     ;;
   remove)
     supervisor_login
@@ -598,7 +605,8 @@ case $mode in
     if [ -n "$keep_service" ]; then also=''; else also=', then delete the service from vCenter'; fi
     ask "Remove VKS Terminal for vCenter from Supervisor $sup_name: unregister its plugin, delete every user's toolbox pod and uninstall the service$also?" ||
       die "nothing changed"
-    if [ "$(extension)" != null ]; then
+    ext=$(extension)
+    if [ "$ext" != null ]; then
       info "Unregistering the vSphere Client plugin"
       vim UnregisterExtension "$(jq -nc --arg k "$EXTENSION_KEY" '{extensionKey: $k}')" >/dev/null
     fi
