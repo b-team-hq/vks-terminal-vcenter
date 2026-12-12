@@ -9,8 +9,9 @@ VKS Terminal for vCenter has three parts at run time:
 - **The page** ([`plugin/`](../plugin/README.md)): a vSphere Client remote plugin view, built with
   xterm.js and embedded in the server. The vSphere Client shows it in an iframe and proxies its
   requests through vCenter.
-- **The toolbox pods**: one per user, from a [VKS Terminal](https://github.com/b-team-hq/vks-terminal)
-  toolbox image, in the service's vSphere Namespace. The user's shell runs there.
+- **The toolbox pods**: one per user, from a
+  [VKS Terminal](https://github.com/b-team-hq/vks-terminal-vcfa) toolbox image, in the service's
+  vSphere Namespace. The user's shell runs there.
 
 The installer, [`install-vks-terminal`](../README.md#what-the-installer-does), installs the
 service and registers the plugin with vCenter's ExtensionManager.
