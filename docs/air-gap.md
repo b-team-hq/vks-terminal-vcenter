@@ -1,0 +1,69 @@
+# Install from a private registry
+
+Every release from the next one on is also an imgpkg bundle,
+`ghcr.io/b-team-hq/vks-terminal-vcenter/release:<version>`. It holds the GitHub release's files
+(`supervisor-service.yaml`, both installers and `SHA256SUMS`). Its ImagesLock lists, by digest, the
+two images the service pulls: the server's, and the users' toolbox image. Both images are pinned by
+digest in `supervisor-service.yaml`, so the copies on your registry are the images the release
+tested.
+
+## What you need
+
+- [imgpkg](https://carvel.dev/imgpkg/) 0.49 or later, on a machine that can reach ghcr.io and on one
+  that can reach your registry (one machine, if it reaches both).
+- A registry the Supervisor can pull from, which it trusts as it does for any image, and where you
+  can push to the repositories below (`docker login REGISTRY` first; imgpkg reads its login).
+- Below, `REGISTRY` is that registry and its path prefix, such as `registry.example.com` or
+  `registry.example.com/mirror`, and `VERSION` is the release.
+
+## 1. Copy the release to a tarball
+
+On a machine that reaches ghcr.io:
+
+```bash
+imgpkg copy -b ghcr.io/b-team-hq/vks-terminal-vcenter/release:VERSION --to-tar vks-terminal-vcenter-VERSION.tar
+```
+
+## 2. Copy it to your registry
+
+On a machine that reaches your registry:
+
+```bash
+imgpkg copy --tar vks-terminal-vcenter-VERSION.tar --to-repo REGISTRY/vks-terminal-vcenter/vks-terminal-vcenter
+imgpkg pull -b REGISTRY/vks-terminal-vcenter/vks-terminal-vcenter:VERSION -o vks-terminal-vcenter-VERSION
+```
+
+imgpkg puts the bundle and both images into that one repository, by digest. The installer looks for
+each image at the path it has on ghcr.io (see step 4), so copy the toolbox image to its own path too:
+
+```bash
+toolbox=$(grep -B2 'vks-terminal/role: toolbox' vks-terminal-vcenter-VERSION/.imgpkg/images.yml | grep -o 'sha256:[0-9a-f]*')
+imgpkg copy -i REGISTRY/vks-terminal-vcenter/vks-terminal-vcenter@$toolbox --to-repo REGISTRY/vks-terminal/vks-terminal
+```
+
+## 3. Install
+
+From the pulled folder:
+
+```bash
+cd vks-terminal-vcenter-VERSION
+./install-vks-terminal --files . --registry REGISTRY
+```
+
+In PowerShell, `install-vks-terminal.ps1 -Files . -Registry REGISTRY`.
+
+`--registry` changes where the images are pulled from, and nothing else. Every
+`ghcr.io/<owner>/<path>` in `supervisor-service.yaml` becomes `REGISTRY/<path>`, and a digest stays
+as it is:
+
+| Image | From ghcr.io | From your registry |
+| --- | --- | --- |
+| The server | `ghcr.io/b-team-hq/vks-terminal-vcenter/vks-terminal-vcenter@sha256:...` | `REGISTRY/vks-terminal-vcenter/vks-terminal-vcenter@sha256:...` |
+| Users' toolbox pods | `ghcr.io/b-team-hq/vks-terminal/vks-terminal:...@sha256:...` | `REGISTRY/vks-terminal/vks-terminal:...@sha256:...` |
+
+`--toolbox-image` still overrides the toolbox image, as given; `--registry` does not rewrite it.
+
+## Upgrade
+
+Repeat the steps for the new release. The installer replaces the Supervisor Service with the new
+version, which pulls the new images from your registry.

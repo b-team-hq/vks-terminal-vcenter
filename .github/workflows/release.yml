@@ -12,8 +12,10 @@
 #   publish  publishes that image as ghcr.io/<owner>/vks-terminal-vcenter/vks-terminal-vcenter:
 #            <version>, renders the Supervisor Service file for it (by digest) with ytt, and makes
 #            the GitHub release with that file, the two installers (bash and PowerShell, their
-#            version stamped in, so that they download that file) and their SHA256SUMS. It runs
-#            only podman, ytt and gh.
+#            version stamped in, so that they download that file) and their SHA256SUMS; and pushes
+#            the same files as an imgpkg bundle, vks-terminal-vcenter/release:<version>, whose
+#            ImagesLock lists the server's and the toolbox's images by digest, for a private
+#            registry (docs/air-gap.md). It runs only podman, ytt, imgpkg and gh.
 name: Release
 
 on:
@@ -107,6 +109,17 @@ jobs:
           name: server-image
           path: ${{ runner.temp }}/image
       - uses: ./.github/actions/ytt
+      - name: Install imgpkg
+        env:
+          VERSION: v0.49.2
+          SHA256: 1fbc3429cffadd8f8ee0fda85434890778100f69544cfa40152ccde35ed16a0e
+        run: |
+          bin=$RUNNER_TEMP/imgpkg
+          mkdir -p "$bin"
+          curl -fsSL --retry 3 -o "$bin/imgpkg" "https://github.com/carvel-dev/imgpkg/releases/download/$VERSION/imgpkg-linux-amd64"
+          echo "$SHA256  $bin/imgpkg" | sha256sum -c -
+          chmod +x "$bin/imgpkg"
+          echo "$bin" >> "$GITHUB_PATH"
       - name: Publish the image
         env:
           TOKEN: ${{ github.token }}
@@ -115,7 +128,6 @@ jobs:
           podman image exists "vks-terminal-vcenter:$VERSION"
           podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$TOKEN"
           podman push --digestfile "$RUNNER_TEMP/digest" "vks-terminal-vcenter:$VERSION" "docker://$REPOSITORY:$VERSION"
-          podman logout ghcr.io
           echo "IMAGE=$REPOSITORY@$(cat "$RUNNER_TEMP/digest")" >> "$GITHUB_ENV"
       - name: Render the Supervisor Service file
         run: |
@@ -131,12 +143,45 @@ jobs:
           (cd "$RUNNER_TEMP/release" && sha256sum supervisor-service.yaml install-vks-terminal install-vks-terminal.ps1 > SHA256SUMS)
           { echo "### VKS Terminal for vCenter $VERSION"; echo '```'; echo "$IMAGE"
             cat "$RUNNER_TEMP/release/SHA256SUMS"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      # The release's files as an imgpkg bundle, with an ImagesLock of both images the service pulls,
+      # each by digest, so imgpkg copy takes it all to a tarball or a private registry.
+      - name: Publish the release bundle
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          toolbox=$(sed -n 's/^toolboxImage: *//p' supervisor-service/config/values.yaml)
+          [[ $toolbox =~ ^[^@\ ]+@sha256:[0-9a-f]{64}$ ]] || { echo "::error::no toolbox image by digest in values.yaml"; exit 1; }
+          bundle=$RUNNER_TEMP/bundle
+          mkdir -p "$bundle/.imgpkg"
+          cp "$RUNNER_TEMP/release"/* "$bundle/"
+          cat > "$bundle/.imgpkg/images.yml" <<EOF
+          apiVersion: imgpkg.carvel.dev/v1alpha1
+          kind: ImagesLock
+          images:
+          - image: $IMAGE
+            annotations:
+              kbld.carvel.dev/id: $REPOSITORY:$VERSION
+              vks-terminal/role: server
+          - image: ${toolbox%%:*}@${toolbox##*@}
+            annotations:
+              kbld.carvel.dev/id: ${toolbox%@*}
+              vks-terminal/role: toolbox
+          EOF
+          cat "$bundle/.imgpkg/images.yml"
+          # imgpkg reads the Docker client's login.
+          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$TOKEN"
+          imgpkg push -b "${REPOSITORY%/*}/release:$VERSION" -f "$bundle"
+          docker logout ghcr.io
+          podman logout ghcr.io
+          echo "BUNDLE=${REPOSITORY%/*}/release:$VERSION" >> "$GITHUB_ENV"
       - name: Make the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cat > "$RUNNER_TEMP/notes.md" <<EOF
           Server image: \`$IMAGE\`
+
+          For a private registry: the imgpkg bundle \`$BUNDLE\` holds this release's files and both images it pulls, by digest. See [docs/air-gap.md](https://github.com/$GITHUB_REPOSITORY/blob/v$VERSION/docs/air-gap.md).
 
           A vCenter administrator installs it from macOS or Linux (bash, curl, jq, openssl, unzip), or from Windows (PowerShell 5.1 or 7). The installer downloads this release's \`supervisor-service.yaml\`, checks it against \`SHA256SUMS\`, asks for what it needs, and asks before it changes anything:
 
