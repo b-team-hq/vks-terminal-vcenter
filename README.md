@@ -88,6 +88,7 @@ PowerShell has no `-Resolve`: if Windows cannot resolve vCenter's name, add it t
 | `--vcenter-address ADDR` | The Supervisor cannot resolve vCenter's name: an address to reach it at |
 | `--privilege PRIVILEGE` | Users need another vCenter privilege than `Namespaces.Manage` |
 | `--toolbox-image IMAGE` | The users' toolbox pods should run another [VKS Terminal](https://github.com/b-team-hq/vks-terminal-vcfa) toolbox image, pinned by digest |
+| `--idle-sign-out MINUTES` | Sign users out after another idle time than 60 minutes; `0` never does |
 | `--yes` | Answer yes to every question, except whether to trust a CA |
 
 What it does with the password, and how it verifies every connection, is in
@@ -97,7 +98,8 @@ What it does with the password, and how it verifies every connection, is in
 
 1. In the vSphere Client, open **VKS Terminal**.
 2. Type your password and click **Sign in**. The page signs you in to the Supervisor once, and your
-   sign-in lasts about ten hours.
+   sign-in lasts about ten hours, or until you go an hour without opening a terminal or typing in
+   one.
 3. The first time, the page creates your toolbox pod, which takes a few seconds once its image is
    on the Supervisor.
 
@@ -110,8 +112,8 @@ kubectl auth whoami
 ```
 
 Leaving the page keeps your shell running in its pod: open the page again to return to it.
-**Sign out** forgets your tokens on the server; **Delete toolbox** deletes your pod, its files and
-its shell. Resizing the page reconnects to the same shell, which redraws.
+**Sign out** forgets your tokens on the server and removes them from your pod, and ends your open
+terminals; **Delete toolbox** deletes your pod, its files and its shell. Resizing the page reconnects to the same shell, which redraws.
 
 ## Components
 

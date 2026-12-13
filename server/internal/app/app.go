@@ -56,6 +56,7 @@ type Toolboxes interface {
 	Shell(ctx context.Context, user, name string, rows, cols int) (*websocket.Conn, error)
 	Wipe(ctx context.Context, user string) error
 	Delete(ctx context.Context, user string) error
+	Users(ctx context.Context) ([]string, error)
 }
 
 // App serves the plugin.
@@ -72,6 +73,74 @@ type App struct {
 	// Refresh is how long a pod's setup stands before a new connection redoes it (finding new
 	// clusters).
 	Refresh time.Duration
+	// IdleSignOut signs out a user who has neither opened a terminal nor typed in one for this
+	// long (Run checks every minute). Zero never does.
+	IdleSignOut time.Duration
+}
+
+// Run does the server's background work until ctx ends: first it removes the tokens from every
+// toolbox pod whose user is not signed in here (a restart forgot them all, but the pods kept
+// theirs), then, every minute, it signs out the users who have been idle for IdleSignOut.
+func (a *App) Run(ctx context.Context) {
+	a.WipeOrphans(ctx)
+	if a.IdleSignOut <= 0 {
+		return
+	}
+	tick := time.NewTicker(time.Minute)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			a.SignOutIdle(ctx)
+		}
+	}
+}
+
+// WipeOrphans removes the tokens from the toolbox pods of users who are not signed in.
+func (a *App) WipeOrphans(ctx context.Context) {
+	users, err := a.Toolbox.Users(ctx)
+	if err != nil {
+		log.Printf("removing tokens from toolbox pods: %v", err)
+		return
+	}
+	for _, name := range users {
+		func() {
+			unlock := a.Store.LockPod(name)
+			defer unlock()
+			if _, ok := a.Store.Get(name); ok {
+				return
+			}
+			if err := a.Toolbox.Wipe(ctx, name); err != nil {
+				log.Printf("removing the tokens of %s from their toolbox pod: %v", name, err)
+			}
+		}()
+	}
+}
+
+// SignOutIdle signs out every user who has been idle for IdleSignOut.
+func (a *App) SignOutIdle(ctx context.Context) {
+	for _, name := range a.Store.Idle(a.IdleSignOut) {
+		why := fmt.Sprintf("Signed out after %s without use: sign in again.", a.IdleSignOut)
+		if err := a.signOut(ctx, name, why); err != nil {
+			log.Printf("signed out %s (idle), but could not remove the tokens from the toolbox pod: %v", name, err)
+		} else {
+			log.Printf("signed out %s (idle)", name)
+		}
+	}
+}
+
+// signOut forgets the user's tokens here, ends their open terminals with reason why, and removes
+// the tokens from their toolbox pod. It waits for a setup under way to finish first, so that the
+// setup cannot write the tokens back afterwards.
+func (a *App) signOut(ctx context.Context, name, why string) error {
+	for _, end := range a.Store.Delete(name) {
+		go end(why) // a stalled connection must not hold up the sign-out
+	}
+	unlock := a.Store.LockPod(name)
+	defer unlock()
+	return a.Toolbox.Wipe(ctx, name)
 }
 
 // Handler serves everything.
@@ -252,16 +321,15 @@ func (a *App) signin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, a.info(u))
 }
 
-// signout forgets the user's tokens, here and in their toolbox pod. Programs still running in the
-// pod keep what they read already, until they exit; the shell cannot open a new terminal
-// connection without a new sign-in.
+// signout forgets the user's tokens, here and in their toolbox pod, and ends their open terminals.
+// Programs still running in the pod keep what they read already, until they exit; the shell cannot
+// open a new terminal connection without a new sign-in.
 func (a *App) signout(w http.ResponseWriter, r *http.Request) {
 	u, ok := a.user(w, r)
 	if !ok {
 		return
 	}
-	a.Store.Delete(u.Name)
-	if err := a.Toolbox.Wipe(r.Context(), u.Name); err != nil {
+	if err := a.signOut(r.Context(), u.Name, "You signed out: sign in again."); err != nil {
 		log.Printf("signed out %s, but could not remove the tokens from the toolbox pod: %v", u.Name, err)
 		writeJSON(w, http.StatusBadGateway, apiError{"Signed out, but your toolbox pod still holds your tokens: " +
 			err.Error() + ". Delete your toolbox to remove them.", ""})
@@ -328,6 +396,7 @@ func (a *App) terminal(ws *websocket.Conn) {
 		send(ws, message{Type: "exit", Text: "Your sign-in has expired: sign in again.", Code: "signin"})
 		return
 	}
+	a.Store.Touch(name)
 	ctx, cancel := context.WithCancel(ws.Request().Context())
 	defer cancel()
 	progress := func(s string) { send(ws, message{Type: "progress", Text: s}) }
@@ -343,14 +412,17 @@ func (a *App) terminal(ws *websocket.Conn) {
 		access := a.access(ctx, tok, progress)
 		files, err := toolbox.Files(access)
 		if err == nil {
-			err = a.Toolbox.Setup(ctx, pod.Name, files)
+			err = a.setup(ctx, name, tok, pod, files)
+		}
+		if errors.Is(err, errSignedOut) {
+			send(ws, message{Type: "exit", Text: "You signed out: sign in again.", Code: "signin"})
+			return
 		}
 		if err != nil {
 			log.Printf("terminal for %s: %v", name, err)
 			send(ws, message{Type: "exit", Text: err.Error()})
 			return
 		}
-		a.Store.SetSetup(name, tokens.Setup{PodUID: pod.UID, Token: tok.Value, Written: time.Now()})
 		progress(fmt.Sprintf("kubectl contexts: supervisor, %d vSphere Namespace(s), %d VKS cluster(s); valid until %s.",
 			len(access.Namespaces), len(access.Clusters), tok.Expires.Format("15:04 MST")))
 	}
@@ -363,16 +435,47 @@ func (a *App) terminal(ws *websocket.Conn) {
 		return
 	}
 	defer shell.Close()
+	// Signing out ends this connection. Tracked before the check, so that a sign-out cannot fall
+	// between the two unseen.
+	untrack := a.Store.Track(name, func(why string) {
+		send(ws, message{Type: "exit", Text: why, Code: "signin"})
+		ws.Close()
+		shell.Close()
+	})
+	defer untrack()
+	if _, ok := a.Store.Get(name); !ok {
+		send(ws, message{Type: "exit", Text: "Your sign-in has ended: sign in again.", Code: "signin"})
+		return
+	}
 	log.Printf("terminal for %s: connected to pod %s", name, pod.Name)
 	send(ws, message{Type: "open"})
-	reason := relay(ws, shell)
+	reason := relay(ws, shell, func() { a.Store.Touch(name) })
 	log.Printf("terminal for %s: %s", name, reason)
+}
+
+// errSignedOut: the user signed out while their pod was being set up.
+var errSignedOut = errors.New("signed out")
+
+// setup writes the user's tokens into their toolbox pod, unless the user has signed out (or
+// signed in again) since tok was read: errSignedOut. It holds the pod against a sign-out while it
+// writes (see tokens.Store.LockPod).
+func (a *App) setup(ctx context.Context, name string, tok wcp.Token, pod toolbox.PodInfo, files []toolbox.File) error {
+	unlock := a.Store.LockPod(name)
+	defer unlock()
+	if cur, ok := a.Store.Get(name); !ok || cur.Value != tok.Value {
+		return errSignedOut
+	}
+	if err := a.Toolbox.Setup(ctx, pod.Name, files); err != nil {
+		return err
+	}
+	a.Store.SetSetup(name, tokens.Setup{PodUID: pod.UID, Token: tok.Value, Written: time.Now()})
+	return nil
 }
 
 // relay copies the terminal both ways until either side ends, and returns why it ended. Every 30
 // seconds it sends both sides something that types nothing, so that no proxy idles the
-// connection out.
-func relay(page, shell *websocket.Conn) string {
+// connection out. typed is called for each keystroke (or paste) from the page.
+func relay(page, shell *websocket.Conn, typed func()) string {
 	done := make(chan string, 2)
 	go func() {
 		for {
@@ -413,6 +516,7 @@ func relay(page, shell *websocket.Conn) string {
 			if len(msg) == 0 {
 				continue // the page's keepalive
 			}
+			typed()
 			if err := websocket.Message.Send(shell, append([]byte{kube.Stdin}, msg...)); err != nil {
 				done <- "the connection to the toolbox pod ended"
 				return

@@ -34,6 +34,8 @@ const (
 	State = "/var/lib/vks-terminal"
 	// UserAnnotation names the user a toolbox pod belongs to.
 	UserAnnotation = "vks-terminal-vcenter.b-team-hq.github.io/user"
+	// podLabel is the app.kubernetes.io/name label of every toolbox pod.
+	podLabel = "vks-terminal-vcenter-toolbox"
 	// ReadyLine is what a VKS Terminal toolbox prints once it has started.
 	ReadyLine  = "vks-terminal: ready"
 	failedLine = "vks-terminal: install failed"
@@ -77,7 +79,7 @@ func Pod(name, user, image string) map[string]any {
 		"metadata": map[string]any{
 			"name": name,
 			"labels": map[string]string{
-				"app.kubernetes.io/name":    "vks-terminal-vcenter-toolbox",
+				"app.kubernetes.io/name":    podLabel,
 				"app.kubernetes.io/part-of": "vks-terminal-vcenter",
 			},
 			"annotations": map[string]string{UserAnnotation: user},
@@ -444,13 +446,40 @@ func (m *Manager) Delete(ctx context.Context, user string) error {
 	return err
 }
 
-// Wipe removes the user's tokens from their toolbox pod, if it runs: the setup with no files.
+// Wipe removes the user's tokens from their toolbox pod: the setup with no files. A pod that has
+// not started yet, has ended or is being deleted holds none. One whose state is Unknown (its host
+// is not answering) may hold them, and cannot be reached, so that is an error.
 func (m *Manager) Wipe(ctx context.Context, user string) error {
 	p, err := m.mine(ctx, user)
-	if p == nil || p.Status.Phase != "Running" || p.Metadata.DeletionTimestamp != nil {
+	if p == nil || p.Metadata.DeletionTimestamp != nil {
 		return err
 	}
-	return m.Setup(ctx, PodName(user), nil)
+	switch p.Status.Phase {
+	case "Running":
+		return m.Setup(ctx, PodName(user), nil)
+	case "Unknown":
+		return fmt.Errorf("pod %s cannot be reached (its state is Unknown)", PodName(user))
+	}
+	return nil
+}
+
+// Users are the users who have a toolbox pod, by its annotation.
+func (m *Manager) Users(ctx context.Context) ([]string, error) {
+	var list struct {
+		Items []pod `json:"items"`
+	}
+	sel := url.QueryEscape("app.kubernetes.io/name=" + podLabel)
+	if err := m.Kube.Do(ctx, "GET", m.path("")+"?labelSelector="+sel, nil, &list); err != nil {
+		return nil, fmt.Errorf("listing the toolbox pods: %w", err)
+	}
+	var users []string
+	for _, p := range list.Items {
+		if u := p.Metadata.Annotations[UserAnnotation]; u != "" {
+			users = append(users, u)
+		}
+	}
+	sort.Strings(users)
+	return users, nil
 }
 
 func (m *Manager) deleteAndWait(ctx context.Context, name string) error {

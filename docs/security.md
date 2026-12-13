@@ -21,14 +21,20 @@ parts work together is in [architecture.md](architecture.md).
 | --- | --- | --- | --- |
 | The user's vSphere password | The server's memory, during one sign-in request | Until the request ends (cleared, best effort) | Sign in as the user anywhere |
 | The vSphere Client session token | Each API request's header | One request; the clone made from it is logged out | Whatever the user can in vCenter, until the vSphere Client session ends |
-| The user's Supervisor token | The server's memory, and the user's toolbox pod | Ten hours from sign-in at most; until sign-out | Whatever the user can on the Supervisor |
+| The user's Supervisor token | The server's memory, and the user's toolbox pod | Ten hours from sign-in at most; until sign-out, or an idle hour (`idleSignOutMinutes`) | Whatever the user can on the Supervisor |
 | A token for each VKS cluster | The server's memory, and the user's toolbox pod | As the Supervisor token | Whatever the user can in that cluster |
 | A terminal ticket | The server's memory, and the websocket URL | One minute, used once | Open the user's terminal |
 | The server's TLS key | The Secret `vks-terminal-vcenter-tls` | Until `--remove` | Answer as the server to vCenter's plugin proxy |
 
-The pods keep tokens on a memory-backed volume, never on a disk. Signing out removes them from the
-pod as well as from the server; a server restart does not touch the pods, so their tokens last
-until sign-out, the toolbox is deleted, or they expire.
+The pods keep tokens on a memory-backed volume, never on a disk. Signing out, by hand or after the
+idle time, removes them from the pod as well as from the server and ends the user's open
+terminals. A server restart forgets every sign-in, and the server then removes the tokens from
+every pod whose user is not signed in. A pod whose host stops answering (state Unknown) cannot be
+reached: signing out says so, and deleting the toolbox is the way to be sure.
+
+Signing out does not revoke the tokens at the Supervisor, which offers no way to: a copy taken
+before then (by a program in the pod, or by someone who could exec into it) still works until it
+expires, ten hours from sign-in at most.
 
 ## The service's vSphere Namespace is the boundary
 

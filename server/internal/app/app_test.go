@@ -59,11 +59,15 @@ func (fakeSupervisor) Cluster(context.Context, wcp.Token, string, string) (wcp.C
 
 func (fakeSupervisor) Namespaces(context.Context, wcp.Token) ([]string, error) { return nil, nil }
 
-// fakeToolbox records whose tokens were wiped; wipeErr fails the wipe.
+// fakeToolbox records whose tokens were wiped; wipeErr fails the wipe. users are the owners of
+// its pods.
 type fakeToolbox struct {
 	wiped   []string
 	wipeErr error
+	users   []string
 }
+
+func (f *fakeToolbox) Users(context.Context) ([]string, error) { return f.users, nil }
 
 func (*fakeToolbox) Ensure(context.Context, string, func(string)) (toolbox.PodInfo, error) {
 	return toolbox.PodInfo{}, errors.New("no pods in this test")
@@ -204,5 +208,110 @@ func TestSystemNamespace(t *testing.T) {
 		if systemNamespace(ns) != want {
 			t.Errorf("%s", ns)
 		}
+	}
+}
+
+func TestSignOutDuringSetup(t *testing.T) {
+	a := newApp("Administrator@vsphere.local")
+	h := a.Handler()
+	call(t, h, "/api/signin", session, signinBody(password))
+	user := "Administrator@vsphere.local"
+	tok, _ := a.Store.Get(user)
+	// A terminal read the token, then the user signed out before its setup wrote it.
+	call(t, h, "/api/signout", session, "")
+	if err := a.setup(context.Background(), user, tok, toolbox.PodInfo{Name: "p", UID: "u"}, nil); !errors.Is(err, errSignedOut) {
+		t.Errorf("setup after sign-out: %v", err)
+	}
+	if st := a.Store.Setup(user); st.Token != "" {
+		t.Errorf("setup recorded after sign-out: %+v", st)
+	}
+	// Signed in again with a new token: the old one is not written either.
+	call(t, h, "/api/signin", session, signinBody(password))
+	if err := a.setup(context.Background(), user, wcp.Token{Value: "older"}, toolbox.PodInfo{}, nil); !errors.Is(err, errSignedOut) {
+		t.Errorf("setup with a replaced token: %v", err)
+	}
+	if err := a.setup(context.Background(), user, tok, toolbox.PodInfo{UID: "u"}, nil); err != nil {
+		t.Errorf("setup with the current token: %v", err)
+	}
+}
+
+func TestSignOutWaitsForSetup(t *testing.T) {
+	a := newApp("Administrator@vsphere.local")
+	tb := a.Toolbox.(*fakeToolbox)
+	h := a.Handler()
+	call(t, h, "/api/signin", session, signinBody(password))
+	// A setup under way holds the pod: the sign-out's wipe comes after it.
+	unlock := a.Store.LockPod("Administrator@vsphere.local")
+	done := make(chan struct{})
+	go func() {
+		call(t, h, "/api/signout", session, "")
+		close(done)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if len(tb.wiped) != 0 {
+		t.Error("wiped while a setup held the pod")
+	}
+	unlock()
+	<-done
+	if len(tb.wiped) != 1 {
+		t.Errorf("wiped %v", tb.wiped)
+	}
+}
+
+func TestSignOutEndsTerminals(t *testing.T) {
+	a := newApp("Administrator@vsphere.local")
+	h := a.Handler()
+	call(t, h, "/api/signin", session, signinBody(password))
+	ended := make(chan string, 4)
+	untrack := a.Store.Track("Administrator@vsphere.local", func(why string) { ended <- why })
+	a.Store.Track("someone@else", func(why string) { ended <- "other: " + why })
+	call(t, h, "/api/signout", session, "")
+	if why := <-ended; !strings.Contains(why, "signed out") {
+		t.Errorf("ended: %s", why)
+	}
+	untrack()
+	call(t, h, "/api/signin", session, signinBody(password))
+	call(t, h, "/api/signout", session, "")
+	time.Sleep(50 * time.Millisecond)
+	if len(ended) != 0 {
+		t.Errorf("another terminal was ended: %s", <-ended)
+	}
+}
+
+func TestIdleSignOut(t *testing.T) {
+	now := time.Now()
+	a := newApp("Administrator@vsphere.local")
+	a.Store = tokens.New(func() time.Time { return now })
+	a.IdleSignOut = time.Hour
+	tb := a.Toolbox.(*fakeToolbox)
+	h := a.Handler()
+	call(t, h, "/api/signin", session, signinBody(password))
+	ended := make(chan string, 1)
+	a.Store.Track("Administrator@vsphere.local", func(why string) { ended <- why })
+	now = now.Add(50 * time.Minute)
+	a.Store.Touch("Administrator@vsphere.local") // typed
+	now = now.Add(50 * time.Minute)
+	a.SignOutIdle(context.Background())
+	if _, ok := a.Store.Get("Administrator@vsphere.local"); !ok || len(tb.wiped) != 0 {
+		t.Fatal("signed out within an hour of typing")
+	}
+	now = now.Add(11 * time.Minute)
+	a.SignOutIdle(context.Background())
+	if _, ok := a.Store.Get("Administrator@vsphere.local"); ok {
+		t.Error("still signed in after an idle hour")
+	}
+	if why := <-ended; len(tb.wiped) != 1 || !strings.Contains(why, "without use") {
+		t.Errorf("wiped %v, ended: %s", tb.wiped, why)
+	}
+}
+
+func TestWipeOrphans(t *testing.T) {
+	a := newApp("Administrator@vsphere.local")
+	tb := a.Toolbox.(*fakeToolbox)
+	tb.users = []string{"Administrator@vsphere.local", "gone@vsphere.local"}
+	call(t, a.Handler(), "/api/signin", session, signinBody(password))
+	a.WipeOrphans(context.Background())
+	if len(tb.wiped) != 1 || tb.wiped[0] != "gone@vsphere.local" {
+		t.Errorf("wiped %v: only the pods of users who are not signed in", tb.wiped)
 	}
 }

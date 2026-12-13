@@ -27,6 +27,9 @@ supervisor:
   endpoint: ""
 #@schema/desc "The vCenter privilege, on the root folder, that users need to open a terminal"
 requiredPrivilege: Namespaces.Manage
+#@schema/desc "Minutes without opening a terminal or typing in one before a user is signed out and their tokens leave their toolbox pod; 0 never"
+#@schema/validation min=0, max=600
+idleSignOutMinutes: 60
 #! Pinned by digest: every user's tokens go into pods of this image, so a moved tag must not change it.
 #@schema/desc "The image of the users' toolbox pods: a VKS Terminal toolbox image, by digest"
 toolboxImage: ghcr.io/b-team-hq/vks-terminal/vks-terminal:1.36-0.8.1@sha256:56ff5453fed935f41bdb03ff3016273dfbb74d86b920c2bae137a683af7acddd

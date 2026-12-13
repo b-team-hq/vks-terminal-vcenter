@@ -59,17 +59,19 @@ func run() error {
 		return err
 	}
 	a := &app.App{
-		Version:   version,
-		Privilege: s.RequiredPrivilege,
-		Identity:  identity.New(s.VCenter.Host, client(s.Roots(), s.VCenter.Host, s.VCenter.Address)),
-		WCP:       wcp.New(s.Supervisor.Endpoint, client(s.Roots(), "", "")),
-		Kube:      k,
-		Toolbox:   &toolbox.Manager{Kube: k, Namespace: s.Namespace, Image: s.ToolboxImage},
-		Store:     tokens.New(nil),
-		Web:       webui.Files(),
-		Manifest:  webui.Manifest(),
-		Refresh:   10 * time.Minute,
+		Version:     version,
+		Privilege:   s.RequiredPrivilege,
+		Identity:    identity.New(s.VCenter.Host, client(s.Roots(), s.VCenter.Host, s.VCenter.Address)),
+		WCP:         wcp.New(s.Supervisor.Endpoint, client(s.Roots(), "", "")),
+		Kube:        k,
+		Toolbox:     &toolbox.Manager{Kube: k, Namespace: s.Namespace, Image: s.ToolboxImage},
+		Store:       tokens.New(nil),
+		Web:         webui.Files(),
+		Manifest:    webui.Manifest(),
+		Refresh:     10 * time.Minute,
+		IdleSignOut: s.IdleSignOut(),
 	}
+	go a.Run(context.Background())
 	srv := &http.Server{
 		Addr:              env("LISTEN", ":8443"),
 		Handler:           a.Handler(),
@@ -81,8 +83,8 @@ func run() error {
 		MaxHeaderBytes: 64 << 10,
 		ErrorLog:       log.New(os.Stderr, "http: ", log.LstdFlags|log.LUTC),
 	}
-	log.Printf("vks-terminal-vcenter %s: vCenter %s, Supervisor %s, vSphere Namespace %s, toolbox %s, listening on %s",
-		version, s.VCenter.Host, s.Supervisor.Endpoint, s.Namespace, s.ToolboxImage, srv.Addr)
+	log.Printf("vks-terminal-vcenter %s: vCenter %s, Supervisor %s, vSphere Namespace %s, toolbox %s, idle sign-out %s, listening on %s",
+		version, s.VCenter.Host, s.Supervisor.Endpoint, s.Namespace, s.ToolboxImage, a.IdleSignOut, srv.Addr)
 	return srv.ListenAndServeTLS("", "")
 }
 
