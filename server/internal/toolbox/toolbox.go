@@ -290,8 +290,9 @@ type pod struct {
 		Reason            string `json:"reason"`
 		Message           string `json:"message"`
 		ContainerStatuses []struct {
-			Ready bool `json:"ready"`
-			State struct {
+			Ready   bool   `json:"ready"`
+			ImageID string `json:"imageID"`
+			State   struct {
 				Waiting *struct {
 					Reason  string `json:"reason"`
 					Message string `json:"message"`
@@ -326,8 +327,7 @@ func (m *Manager) Ensure(ctx context.Context, user string, progress func(string)
 	if err != nil {
 		return PodInfo{}, err
 	}
-	if p != nil && (p.Status.Phase == "Failed" || p.Status.Phase == "Succeeded" ||
-		len(p.Spec.Containers) != 1 || p.Spec.Containers[0].Image != m.Image) {
+	if p != nil && (p.Status.Phase == "Failed" || p.Status.Phase == "Succeeded" || !m.runsImage(p)) {
 		progress(fmt.Sprintf("Replacing your toolbox pod %s (%s).", name, describe(p)))
 		if err := m.deleteAndWait(ctx, name); err != nil {
 			return PodInfo{}, err
@@ -349,6 +349,31 @@ func (m *Manager) Ensure(ctx context.Context, user string, progress func(string)
 		}
 	}
 	return m.waitReady(ctx, name, progress)
+}
+
+// runsImage says whether p has one container, of the configured image, and, where the pod reports
+// the digest it ran, that it is the configured image's digest.
+func (m *Manager) runsImage(p *pod) bool {
+	if len(p.Spec.Containers) != 1 || p.Spec.Containers[0].Image != m.Image {
+		return false
+	}
+	want := digestOf(m.Image)
+	for _, c := range p.Status.ContainerStatuses {
+		if ran := digestOf(c.ImageID); want != "" && ran != "" && ran != want {
+			return false
+		}
+	}
+	return true
+}
+
+var digest = regexp.MustCompile(`@(sha256:[0-9a-f]{64})$`)
+
+// digestOf is the sha256 digest an image reference (or a container status's imageID) names, or "".
+func digestOf(ref string) string {
+	if m := digest.FindStringSubmatch(ref); m != nil {
+		return m[1]
+	}
+	return ""
 }
 
 func describe(p *pod) string {
@@ -393,6 +418,9 @@ func (m *Manager) waitReady(ctx context.Context, name string, progress func(stri
 				return PodInfo{}, fmt.Errorf("toolbox pod %s did not start: %s", name, lastLines(log, 3))
 			}
 			if err == nil && bytes.Contains(log, []byte(ReadyLine)) {
+				if !m.runsImage(p) {
+					return PodInfo{}, fmt.Errorf("toolbox pod %s does not run image %s", name, m.Image)
+				}
 				return PodInfo{Name: name, UID: p.Metadata.UID}, nil
 			}
 		}
@@ -450,7 +478,7 @@ func (m *Manager) Wipe(ctx context.Context, user string) error {
 	if p == nil || p.Status.Phase != "Running" || p.Metadata.DeletionTimestamp != nil {
 		return err
 	}
-	return m.Setup(ctx, PodName(user), nil)
+	return m.Setup(ctx, PodInfo{Name: PodName(user)}, nil)
 }
 
 func (m *Manager) deleteAndWait(ctx context.Context, name string) error {
@@ -476,10 +504,22 @@ func (m *Manager) waitGone(ctx context.Context, name string) error {
 	}
 }
 
-// Setup writes files into the pod.
-func (m *Manager) Setup(ctx context.Context, name string, files []File) error {
+// Setup writes files into the pod. With the pod's UID, as Ensure returned it, it first checks the
+// pod of that name is still that pod and runs the configured image, so a pod made again under the
+// same name in the meantime gets no tokens. (Wipe, which writes none, passes no UID.)
+func (m *Manager) Setup(ctx context.Context, pi PodInfo, files []File) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
+	name := pi.Name
+	if pi.UID != "" {
+		p, err := m.get(ctx, name)
+		if err != nil {
+			return fmt.Errorf("reading pod %s: %w", name, err)
+		}
+		if p.Metadata.UID != pi.UID || p.Metadata.DeletionTimestamp != nil || !m.runsImage(p) {
+			return fmt.Errorf("toolbox pod %s was replaced since it was checked; connect again", name)
+		}
+	}
 	conn, err := m.Kube.Exec(ctx, m.Namespace, name, Container, []string{"sh", "-c", setupScript}, false)
 	if err != nil {
 		return err

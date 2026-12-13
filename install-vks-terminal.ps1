@@ -426,9 +426,9 @@ $mode = 'install'
 if ($modes.Count -eq 1) { $mode = $modes[0] }
 else { Write-Step "Installing $Product (-Status, -Register and -Remove do the rest; -Help lists every option)" }
 if ($KeepService -and $mode -ne 'remove') { Stop-Install '-KeepService goes with -Remove' }
-if ($ToolboxImage -and $ToolboxImage -notmatch '@sha256:') {
-  Write-Warning ("-ToolboxImage $ToolboxImage has no digest. Users' tokens go into pods of this image, so whoever " +
-    'can move its tag can change them: pin it as IMAGE@sha256:DIGEST.')
+if ($ToolboxImage -and $ToolboxImage -cnotmatch '@sha256:[0-9a-f]{64}$') {
+  Stop-Install ("-ToolboxImage $ToolboxImage has no digest. Users' tokens go into pods of this image, so whoever " +
+    'can move its tag could change them: pin it as IMAGE@sha256:DIGEST.')
 }
 $registryHost = $Registry -replace '/$', ''
 if ($registryHost -and $registryHost -cnotmatch '^[a-z0-9]([-a-z0-9.]*[a-z0-9])?(:[0-9]+)?(/[a-z0-9]+([._-][a-z0-9]+)*)*$') {

@@ -104,8 +104,10 @@ applies on the Supervisor is the release's `supervisor-service.yaml`, which name
 by digest. The installer downloads it from its own release and checks it against that release's
 `SHA256SUMS`: both come from GitHub, so the check catches a damaged download, not a changed
 release. Trusting a release is trusting GitHub and whoever can publish to this repository. The
-toolbox image is pinned by digest too, and the installer warns about a `--toolbox-image` without
-one.
+toolbox image is pinned by digest too: the installers refuse a `--toolbox-image` without one, and
+so do the Supervisor Service's values and the server. The server replaces a toolbox pod that runs
+another image, or that reports running another digest, and checks just before it writes a user's
+tokens that the pod is still the one it checked (the same UID).
 
 ## Interfaces it depends on
 
