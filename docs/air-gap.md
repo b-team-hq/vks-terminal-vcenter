@@ -37,7 +37,7 @@ imgpkg puts the bundle and both images into that one repository, by digest. The 
 each image at the path it has on ghcr.io (see step 4), so copy the toolbox image to its own path too:
 
 ```bash
-toolbox=$(grep -B2 'vks-terminal/role: toolbox' vks-terminal-vcenter-VERSION/.imgpkg/images.yml | grep -o 'sha256:[0-9a-f]*')
+toolbox=$(grep -A1 'vks-terminal/role: toolbox' vks-terminal-vcenter-VERSION/.imgpkg/images.yml | grep -o 'sha256:[0-9a-f]*')
 imgpkg copy -i REGISTRY/vks-terminal-vcenter/vks-terminal-vcenter@$toolbox --to-repo REGISTRY/vks-terminal/vks-terminal
 ```
 
