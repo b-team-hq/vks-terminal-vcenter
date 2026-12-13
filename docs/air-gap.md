@@ -67,3 +67,11 @@ as it is:
 
 Repeat the steps for the new release. The installer replaces the Supervisor Service with the new
 version, which pulls the new images from your registry.
+
+## Switch an installation to your registry
+
+vCenter keeps each version of the service it has been given, and the installer reuses a version
+vCenter already has. So installing the version you already run, now with `--registry`, changes
+nothing: it still pulls from ghcr.io. Remove the service first (`install-vks-terminal --remove`,
+which also deletes its versions from vCenter), then install with `--registry`; or switch when you
+upgrade to a newer version.
