@@ -300,7 +300,9 @@ func (a *App) deleteToolbox(w http.ResponseWriter, r *http.Request) {
 // message is what the server tells the page over the terminal connection, in text frames. Binary
 // frames carry the terminal's bytes, both ways.
 type message struct {
-	Type string `json:"type"` // progress, open, exit, ping
+	// progress: a step, shown until the next; notice: a warning the page keeps showing while
+	// connected; open; exit; ping.
+	Type string `json:"type"`
 	Text string `json:"text,omitempty"`
 	Code string `json:"code,omitempty"` // with exit: "signin" when the sign-in has expired
 }
@@ -331,16 +333,26 @@ func (a *App) terminal(ws *websocket.Conn) {
 	ctx, cancel := context.WithCancel(ws.Request().Context())
 	defer cancel()
 	progress := func(s string) { send(ws, message{Type: "progress", Text: s}) }
+	notice := func(s string) { send(ws, message{Type: "notice", Text: s}) }
 	pod, err := a.Toolbox.Ensure(ctx, name, progress)
 	if err != nil {
 		log.Printf("terminal for %s: %v", name, err)
 		send(ws, message{Type: "exit", Text: err.Error()})
 		return
 	}
+	if pod.Outdated {
+		notice("Your toolbox pod runs an earlier toolbox image; it was kept, with your files and shell. " +
+			"Delete toolbox, then Reconnect, to move to the current image (the pod's files and shell are lost).")
+	}
 	st := a.Store.Setup(name)
 	if st.PodUID != pod.UID || st.Token != tok.Value || time.Since(st.Written) > a.Refresh {
 		progress("Signing your toolbox in to your vSphere Namespaces and VKS clusters.")
-		access := a.access(ctx, tok, progress)
+		// What the pod has already, which a discovery that fails in part keeps.
+		var prev *toolbox.Access
+		if st.PodUID == pod.UID {
+			prev = &st.Access
+		}
+		access, complete := a.access(ctx, tok, prev, notice)
 		files, err := toolbox.Files(access)
 		if err == nil {
 			err = a.Toolbox.Setup(ctx, pod.Name, files)
@@ -350,7 +362,12 @@ func (a *App) terminal(ws *websocket.Conn) {
 			send(ws, message{Type: "exit", Text: err.Error()})
 			return
 		}
-		a.Store.SetSetup(name, tokens.Setup{PodUID: pod.UID, Token: tok.Value, Written: time.Now()})
+		written := time.Now()
+		if !complete {
+			// Not a setup to stand by: the next connection tries again.
+			written = time.Time{}
+		}
+		a.Store.SetSetup(name, tokens.Setup{PodUID: pod.UID, Token: tok.Value, Written: written, Access: access.WithoutTokens()})
 		progress(fmt.Sprintf("kubectl contexts: supervisor, %d vSphere Namespace(s), %d VKS cluster(s); valid until %s.",
 			len(access.Namespaces), len(access.Clusters), tok.Expires.Format("15:04 MST")))
 	}
@@ -439,12 +456,30 @@ func relay(page, shell *websocket.Conn) string {
 
 // access finds what the user can reach, with the user's own token: the vSphere Namespaces the
 // Supervisor lists for the user, and the VKS clusters in them, with a token for each.
-func (a *App) access(ctx context.Context, sv wcp.Token, progress func(string)) toolbox.Access {
-	acc := toolbox.Access{Supervisor: toolbox.Endpoint{Server: a.Kube.Base(), CA: a.Kube.CA(), Token: sv.Value}}
+//
+// Only an answer drops a context: a vSphere Namespace the list leaves out, or one whose clusters
+// the user may not list (403) or that has none (404). What cannot be read this time (an error, a
+// timeout) is not taken to be gone: the vSphere Namespaces and clusters in PREV (what the pod was
+// given last, or nil) that could not be read are kept, with the tokens the pod has for them.
+// complete is false if anything could not be read; notice tells the user what.
+func (a *App) access(ctx context.Context, sv wcp.Token, prev *toolbox.Access, notice func(string)) (acc toolbox.Access, complete bool) {
+	acc = toolbox.Access{Supervisor: toolbox.Endpoint{Server: a.Kube.Base(), CA: a.Kube.CA(), Token: sv.Value}}
+	kept := func(c toolbox.Cluster) toolbox.Cluster {
+		c.Token, c.KeepToken = "", true
+		return c
+	}
 	all, err := a.WCP.Namespaces(ctx, sv)
 	if err != nil {
-		progress("Could not list your vSphere Namespaces: " + err.Error())
-		return acc
+		if prev == nil || len(prev.Namespaces) == 0 {
+			notice("Could not list your vSphere Namespaces (" + err.Error() + "): kubectl has only the supervisor context for now. Reconnect to try again.")
+			return acc, false
+		}
+		notice("Could not list your vSphere Namespaces (" + err.Error() + "): kept the contexts kubectl had. Reconnect to try again.")
+		acc.Namespaces = append(acc.Namespaces, prev.Namespaces...)
+		for _, c := range prev.Clusters {
+			acc.Clusters = append(acc.Clusters, kept(c))
+		}
+		return acc, false
 	}
 	for _, ns := range all {
 		if !systemNamespace(ns) {
@@ -452,12 +487,19 @@ func (a *App) access(ctx context.Context, sv wcp.Token, progress func(string)) t
 		}
 	}
 	sort.Strings(acc.Namespaces)
+	previous := map[string]toolbox.Cluster{}
+	if prev != nil {
+		for _, c := range prev.Clusters {
+			previous[c.Namespace+"/"+c.Name] = c
+		}
+	}
 	user := a.Kube.As(sv.Value)
 	type ref struct{ ns, name string }
 	var (
-		mu    sync.Mutex
-		refs  []ref
-		notes []string
+		mu     sync.Mutex
+		refs   []ref
+		notes  []string
+		failed []string // vSphere Namespaces whose clusters could not be listed
 	)
 	parallel(acc.Namespaces, 4, func(ns string) {
 		var list struct {
@@ -473,6 +515,7 @@ func (a *App) access(ctx context.Context, sv wcp.Token, progress func(string)) t
 		if err != nil {
 			if !kube.IsNotFound(err) && !isForbidden(err) {
 				notes = append(notes, fmt.Sprintf("Could not list the clusters in %s: %v", ns, err))
+				failed = append(failed, ns)
 			}
 			return
 		}
@@ -480,22 +523,37 @@ func (a *App) access(ctx context.Context, sv wcp.Token, progress func(string)) t
 			refs = append(refs, ref{ns, c.Metadata.Name})
 		}
 	})
+	for _, ns := range failed {
+		for _, c := range previous {
+			if c.Namespace == ns {
+				acc.Clusters = append(acc.Clusters, kept(c))
+			}
+		}
+	}
 	parallel(refs, 4, func(r ref) {
 		c, err := a.WCP.Cluster(ctx, sv, r.ns, r.name)
 		mu.Lock()
 		defer mu.Unlock()
 		if err != nil {
 			notes = append(notes, fmt.Sprintf("Cluster %s/%s: %v", r.ns, r.name, err))
+			if p, ok := previous[r.ns+"/"+r.name]; ok {
+				acc.Clusters = append(acc.Clusters, kept(p))
+			}
 			return
 		}
 		acc.Clusters = append(acc.Clusters, toolbox.Cluster{Namespace: r.ns, Name: r.name,
 			Endpoint: toolbox.Endpoint{Server: c.Server, CA: c.CA, Token: c.Token.Value}})
 	})
-	sort.Strings(notes)
-	for _, n := range notes {
-		progress(n)
+	if len(notes) == 0 {
+		return acc, true
 	}
-	return acc
+	sort.Strings(notes)
+	how := "kubectl has no context for them for now"
+	if prev != nil {
+		how = "kept any contexts kubectl had for them"
+	}
+	notice(strings.Join(notes, "; ") + ". " + strings.ToUpper(how[:1]) + how[1:] + ". Reconnect to try again.")
+	return acc, false
 }
 
 // systemNamespace reports whether a vSphere Namespace is one VCF runs its own services in.

@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/b-team-hq/vks-terminal-vcenter/server/internal/toolbox"
 	"github.com/b-team-hq/vks-terminal-vcenter/server/internal/wcp"
 )
 
@@ -53,6 +54,9 @@ type Setup struct {
 	PodUID  string
 	Token   string // the Supervisor token it was made from
 	Written time.Time
+	// Access is what the pod's kubeconfig names, without the tokens: a later setup that cannot
+	// read some of it keeps those entries, and the pod's tokens for them.
+	Access toolbox.Access
 }
 
 // New returns an empty store. now may be nil.

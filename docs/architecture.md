@@ -71,13 +71,26 @@ vSphere Namespace. The pod:
   no service links;
 - has limits of 2 CPUs, 2 GiB of memory and 4 GiB of ephemeral storage, and requests nothing;
 - keeps its tokens in `/var/lib/vks-terminal`, a memory-backed `emptyDir` (16 MiB): the tokens
-  never reach a disk.
+  never reach a disk;
+- is replaced only when it has stopped (Failed or Succeeded), when its files and shells are gone
+  already. A pod made before the toolbox image changed (an upgrade, or `--toolbox-image`) is kept,
+  with the user's files and shells: the page tells the user that it runs an earlier image, and
+  **Delete toolbox** then **Reconnect** moves them to the current one.
 
 Before a shell starts, and whenever the user's tokens changed, the server execs a setup script in
 the pod and sends the files over the exec's stdin: the Supervisor token and CA, each cluster's
 token and CA, and a kubeconfig whose users point at those files (`tokenFile`), so the kubeconfig
-itself holds no token. The files are mode 600. The script removes tokens of clusters that are gone
-and keeps the user's current context.
+itself holds no token. The files are mode 600, and each cluster's are named after the cluster
+(`cluster-<hash of its vSphere Namespace and name>`), never after its place in a list. The script
+writes each file whole (a new file, then a rename), the kubeconfig last, then removes the tokens
+of clusters that are gone, and keeps the user's current context.
+
+Only an answer takes a context away: a vSphere Namespace the Supervisor no longer lists, or one
+whose clusters the user may not list (403) or that has none (404). What cannot be read this time (an
+error or a timeout, listing the vSphere Namespaces, a vSphere Namespace's clusters or a cluster's
+token) is not taken to be gone: its contexts, and the tokens the pod has for them, are kept. The
+page shows a warning for as long as the connection is open, and the next connection tries again
+rather than standing by the incomplete setup for ten minutes.
 
 The pod reaches the Supervisor at `$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT`, with the
 Supervisor's own CA, and each cluster at the address `/wcp/login` gave for it.
@@ -94,7 +107,8 @@ in the pod.
    progress), runs the setup when needed, and execs the shell: `dtach` keeps the shell alive
    between connections, and `stty` sets its size.
 3. Binary frames carry the terminal's bytes both ways; text frames carry JSON messages from the
-   server (`progress`, `open`, `exit`, `ping`). Both sides send a keepalive every 30 seconds.
+   server (`progress`, `notice`, `open`, `exit`, `ping`); the page keeps a `notice` (a warning) on
+show while the connection is open. Both sides send a keepalive every 30 seconds.
 
 A vSphere Pod cannot resize a connected exec, so the page reconnects at the new size when its frame
 changes size, back to the same shell.
