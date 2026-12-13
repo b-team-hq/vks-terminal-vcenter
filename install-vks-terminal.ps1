@@ -25,7 +25,7 @@ try {
 [CmdletBinding(PositionalBinding = $false)]
 param(
   [switch]$Install, [switch]$Register, [switch]$Status, [switch]$Remove, [switch]$KeepService,
-  [string]$VCenter, [string]$User, [string]$Supervisor, [string]$Ca, [string]$Files,
+  [string]$VCenter, [string]$User, [string]$Supervisor, [string]$Ca, [string]$Files, [string]$Registry,
   [string]$VCenterAddress, [string]$Privilege, [string]$ToolboxImage, [switch]$Yes, [switch]$Help
 )
 Set-StrictMode -Version 1
@@ -62,6 +62,9 @@ usage: install-vks-terminal.ps1 [options] [-Install]
                           or vCenter's own root CA once you have checked its fingerprint)
   -Files DIR              supervisor-service.yaml from DIR (default: this release's, checked
                           against its SHA256SUMS)
+  -Registry REGISTRY      a private registry with a copy of this release (see docs/air-gap.md),
+                          such as registry.example.com: the server's and the toolbox's images come
+                          from REGISTRY/<path> instead of ghcr.io/<owner>/<path>, same digests
   -VCenterAddress ADDR    an address for the server to reach vCenter at, if the Supervisor cannot
                           resolve vCenter's name
   -Privilege PRIVILEGE    the vCenter privilege users need (default Namespaces.Manage)
@@ -427,6 +430,10 @@ if ($ToolboxImage -and $ToolboxImage -notmatch '@sha256:') {
   Write-Warning ("-ToolboxImage $ToolboxImage has no digest. Users' tokens go into pods of this image, so whoever " +
     'can move its tag can change them: pin it as IMAGE@sha256:DIGEST.')
 }
+$registryHost = $Registry -replace '/$', ''
+if ($registryHost -and $registryHost -cnotmatch '^[a-z0-9]([-a-z0-9.]*[a-z0-9])?(:[0-9]+)?(/[a-z0-9]+([._-][a-z0-9]+)*)*$') {
+  Stop-Install '-Registry must look like registry.example.com[:port][/path], in lower case'
+}
 $vc = $VCenter
 if (-not $vc) { $vc = Read-Answer "vCenter's address (e.g. vcenter.example.com)" 'pass -VCenter HOST' }
 $vc = (($vc -replace '\s', '') -replace '^https://', '') -replace '/$', ''
@@ -452,6 +459,14 @@ if ($mode -eq 'install') {
   } else {
     if (-not $version) { Stop-Install 'which release? Use the install-vks-terminal.ps1 of a GitHub release, or pass -Files DIR' }
     $package = Get-ReleaseFile 'supervisor-service.yaml'
+  }
+  # With -Registry, the images' addresses on the private registry: the same path, without ghcr.io
+  # and its owner, and the same digest.
+  if ($registryHost) {
+    $text = [Text.Encoding]::UTF8.GetString($package) -creplace 'ghcr[.]io/[a-z0-9]([-a-z0-9]*[a-z0-9])?/', "$registryHost/"
+    if ($text -cnotmatch ([regex]::Escape("$registryHost/") + '[^\s"]*@sha256:')) { Stop-Install "supervisor-service.yaml names no image to pull from $registryHost" }
+    $package = (New-Object Text.UTF8Encoding $false).GetBytes($text)
+    Write-Step "Images from $registryHost"
   }
 }
 # Get-PackageVersion: spec.version of the document whose kind is Package, in the Supervisor Service

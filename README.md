@@ -123,7 +123,7 @@ and builds them.
 | [server](server/README.md) | The Go server: the page's API, who the user is, their tokens and toolbox pods, the terminal; and its image | podman (Go in a pinned container) |
 | [plugin](plugin/README.md) | The vSphere Client page: a terminal, with xterm.js | npm, esbuild |
 | [supervisor-service](supervisor-service/README.md) | The Supervisor Service that runs the server: its Kubernetes objects and its definition for vCenter | ytt |
-| [docs](docs) | The [architecture](docs/architecture.md) and the [security model](docs/security.md) | |
+| [docs](docs) | The [architecture](docs/architecture.md), the [security model](docs/security.md), and [installing from a private registry](docs/air-gap.md) | |
 
 The installer, [`install-vks-terminal`](#what-the-installer-does), is the one shell script: bash,
 checked with `shellcheck install-vks-terminal`. `install-vks-terminal.ps1` is the same installer in
@@ -140,4 +140,6 @@ with `install-vks-terminal --files supervisor-service/dist`.
 commit in `main`: GitHub Actions checks every component, publishes the image to
 `ghcr.io/b-team-hq/vks-terminal-vcenter/vks-terminal-vcenter:<version>`, builds the Supervisor
 Service file for it by digest, and makes the GitHub release with that file, the two installers (set
-to download that file) and `SHA256SUMS`. A version is released once.
+to download that file) and `SHA256SUMS`. It also pushes those files as an imgpkg bundle,
+`ghcr.io/b-team-hq/vks-terminal-vcenter/release:<version>`, which lists both images by digest, for
+[a private registry](docs/air-gap.md). A version is released once.

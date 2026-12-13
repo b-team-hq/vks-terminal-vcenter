@@ -50,6 +50,9 @@ usage: install-vks-terminal [options] [--install]
   --resolve HOST:443:IP   passed to curl, for a name this machine cannot resolve
   --files DIR             supervisor-service.yaml from DIR (default: this release's, checked
                           against its SHA256SUMS)
+  --registry REGISTRY     a private registry with a copy of this release (see docs/air-gap.md),
+                          such as registry.example.com: the server's and the toolbox's images come
+                          from REGISTRY/<path> instead of ghcr.io/<owner>/<path>, same digests
   --vcenter-address ADDR  an address for the server to reach vCenter at, if the Supervisor cannot
                           resolve vCenter's name
   --privilege PRIVILEGE   the vCenter privilege users need (default Namespaces.Manage)
@@ -149,7 +152,7 @@ trust() {
 # token_ok TOKEN: whether a token from a reply is safe to put in curl's config
 token_ok() { [[ $1 =~ ^[A-Za-z0-9._~+/=-]+$ ]]; }
 # --- Options --------------------------------------------------------------------------------------
-vcenter=; supervisor=; user=${VSPHERE_USER:-}; password=${VSPHERE_PASSWORD:-}; ca=; files=; mode=; yes=
+vcenter=; supervisor=; user=${VSPHERE_USER:-}; password=${VSPHERE_PASSWORD:-}; ca=; files=; registry=; mode=; yes=
 vc_address=; privilege=; toolbox_image=; keep_service=
 unset VSPHERE_PASSWORD   # nothing this runs needs it
 resolves=(); curlopts=(--proto '=https')
@@ -163,6 +166,7 @@ while [ $# -gt 0 ]; do
     --ca) need "$1" "${2:-}"; ca=$2; shift ;;
     --resolve) need "$1" "${2:-}"; curlopts+=(--resolve "$2"); resolves+=("$2"); shift ;;
     --files) need "$1" "${2:-}"; files=${2%/}; shift ;;
+    --registry) need "$1" "${2:-}"; registry=${2%/}; shift ;;
     --vcenter-address) need "$1" "${2:-}"; vc_address=$2; shift ;;
     --privilege) need "$1" "${2:-}"; privilege=$2; shift ;;
     --toolbox-image) need "$1" "${2:-}"; toolbox_image=$2; shift ;;
@@ -189,6 +193,8 @@ esac
 vcenter=$(printf '%s' "$vcenter" | tr -d '[:space:]'); vcenter=${vcenter#https://}; vcenter=${vcenter%/}
 [[ $vcenter =~ ^[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || die "vCenter's address must be a host name, e.g. vcenter.example.com"
 if [ -n "$ca" ] && ! grep -qs 'BEGIN CERTIFICATE' "$ca"; then die "--ca $ca is not a PEM certificate file"; fi
+[ -z "$registry" ] || [[ $registry =~ ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?(:[0-9]+)?(/[a-z0-9]+([._-][a-z0-9]+)*)*$ ]] ||
+  die "--registry must look like registry.example.com[:port][/path], in lower case"
 [ -n "$user" ] || user=$(ask_for "vSphere user (e.g. administrator@vsphere.local)" "pass --user USER")
 [[ $user =~ ^[^:[:space:][:cntrl:]]+$ ]] || die "unexpected characters in the user name"
 
@@ -207,6 +213,14 @@ if [ "$mode" = install ]; then
   else
     [ -n "$version" ] || die "which release? Use the install-vks-terminal of a GitHub release, or pass --files DIR"
     fetch supervisor-service.yaml
+  fi
+  # With --registry, the images' addresses on the private registry: the same path, without ghcr.io
+  # and its owner, and the same digest.
+  if [ -n "$registry" ]; then
+    sed -E "s#ghcr[.]io/[a-z0-9]([-a-z0-9]*[a-z0-9])?/#$registry/#g" "$package" > "$package.relocated"
+    mv "$package.relocated" "$package"
+    grep -q "$registry/[^ \"]*@sha256:" "$package" || die "supervisor-service.yaml names no image to pull from $registry"
+    info "Images from $registry"
   fi
 fi
 
