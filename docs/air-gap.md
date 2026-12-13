@@ -43,11 +43,11 @@ imgpkg copy -i REGISTRY/vks-terminal-vcenter/vks-terminal-vcenter@$toolbox --to-
 
 ## 3. Install
 
-From the pulled folder:
+From the pulled folder (imgpkg does not keep the installer's execute bit, so run it with bash):
 
 ```bash
 cd vks-terminal-vcenter-VERSION
-./install-vks-terminal --files . --registry REGISTRY
+bash install-vks-terminal --files . --registry REGISTRY
 ```
 
 In PowerShell, `install-vks-terminal.ps1 -Files . -Registry REGISTRY`.
