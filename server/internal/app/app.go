@@ -96,7 +96,8 @@ const maxWipeWait = 30 * time.Minute
 // Run does the server's background work until ctx ends: first it removes the tokens from every
 // toolbox pod whose user is not signed in here (a restart forgot them all, but the pods kept
 // theirs), then, every minute, it tries again what could not be removed (listing the pods
-// included), and signs out the users who have been idle for IdleSignOut.
+// included), and signs out the users whose sign-in has expired or who have been idle for
+// IdleSignOut.
 func (a *App) Run(ctx context.Context) {
 	listed := a.WipeOrphans(ctx)
 	tick := time.NewTicker(time.Minute)
@@ -110,6 +111,7 @@ func (a *App) Run(ctx context.Context) {
 				listed = a.WipeOrphans(ctx)
 			}
 			a.RetryWipes(ctx, time.Now())
+			a.SignOutExpired(ctx)
 			if a.IdleSignOut > 0 {
 				a.SignOutIdle(ctx)
 			}
@@ -202,6 +204,19 @@ func (a *App) RetryWipes(ctx context.Context, now time.Time) {
 			log.Printf("still could not remove the tokens of %s from their toolbox pod (trying again in %s): %v", name, wait, err)
 		} else {
 			log.Printf("removed the tokens of %s from their toolbox pod", name)
+		}
+	}
+}
+
+// SignOutExpired signs out every user whose sign-in has run out, idle or not: it ends their open
+// terminals, which could no longer reach the Supervisor or the clusters, and removes the expired
+// tokens from their pod.
+func (a *App) SignOutExpired(ctx context.Context) {
+	for _, name := range a.Store.Expired() {
+		if err := a.signOut(ctx, name, "Your sign-in has expired: sign in again."); err != nil {
+			log.Printf("signed out %s (sign-in expired), but could not remove the tokens from the toolbox pod: %v", name, err)
+		} else {
+			log.Printf("signed out %s (sign-in expired)", name)
 		}
 	}
 }

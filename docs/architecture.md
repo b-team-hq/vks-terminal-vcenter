@@ -72,6 +72,11 @@ token itself.
 every minute. Output alone does not count, so a long `kubectl logs -f` that nobody types into ends
 with a sign-out.
 
+**Expiry.** When a user's Supervisor token runs out (within a minute of its expiry), the server
+signs the user out the same way, within a minute, whether or not they are typing and even with
+idle sign-out off: an open terminal could no longer reach the Supervisor or the clusters, so it
+ends and asks for a new sign-in rather than look usable.
+
 A server restart drops everyone's tokens from the server: users sign in again. When it starts, the
 server removes the tokens from every toolbox pod whose user is not signed in.
 

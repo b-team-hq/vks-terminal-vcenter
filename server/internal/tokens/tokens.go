@@ -149,6 +149,20 @@ func (s *Store) Idle(d time.Duration) []string {
 	return names
 }
 
+// Expired returns the users whose token is still kept but no longer usable (see Get): their
+// sign-in has run out.
+func (s *Store) Expired() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var names []string
+	for name, u := range s.users {
+		if u.token.Value != "" && u.token.Expires.Sub(s.now()) < MinValid {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
 // Track records an open terminal connection of the user's: Delete hands back its closer, so that
 // signing out ends it. Call untrack when the connection ends.
 func (s *Store) Track(name string, closer func(reason string)) (untrack func()) {
