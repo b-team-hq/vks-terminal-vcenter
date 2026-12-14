@@ -105,7 +105,7 @@ The service's Role, in its own vSphere Namespace only:
 
 | Resource | Verbs | Why |
 | --- | --- | --- |
-| pods | get, list, watch, create, delete | the toolbox pods |
+| pods | get, create, delete | the toolbox pods |
 | pods/log | get | the pod's ready line |
 | pods/exec | create, get | the setup and the shell |
 | secrets | create; get on `vks-terminal-vcenter-tls` | its TLS key, generated once |
