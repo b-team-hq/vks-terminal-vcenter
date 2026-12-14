@@ -540,3 +540,32 @@ func TestWipeOrphansListFails(t *testing.T) {
 		t.Errorf("pending wipes %v", p)
 	}
 }
+
+// TestExpiredSignOut: once a sign-in runs out, the user is signed out even while typing and with
+// idle sign-out off: their terminals end and their pod is wiped (V05).
+func TestExpiredSignOut(t *testing.T) {
+	now := time.Now()
+	a := newApp("Administrator@vsphere.local")
+	a.Store = tokens.New(func() time.Time { return now })
+	a.IdleSignOut = 0
+	tb := a.Toolbox.(*fakeToolbox)
+	h := a.Handler()
+	call(t, h, "/api/signin", session, signinBody(password)) // valid for 10 hours
+	ended := make(chan string, 1)
+	a.Store.Track("Administrator@vsphere.local", func(why string) { ended <- why })
+	now = now.Add(9 * time.Hour)
+	a.Store.Touch("Administrator@vsphere.local")
+	a.SignOutExpired(context.Background())
+	if len(tb.wiped) != 0 {
+		t.Fatal("signed out an hour before expiry")
+	}
+	now = now.Add(time.Hour)
+	a.Store.Touch("Administrator@vsphere.local") // still typing
+	a.SignOutExpired(context.Background())
+	if why := <-ended; len(tb.wiped) != 1 || !strings.Contains(why, "expired") {
+		t.Errorf("wiped %v, ended: %s", tb.wiped, why)
+	}
+	if len(a.Store.Expired()) != 0 {
+		t.Error("still listed as expired after the sign-out")
+	}
+}
