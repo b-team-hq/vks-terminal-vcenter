@@ -13,7 +13,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
+	"time"
 )
 
 // Settings are what the server needs to know about the VCF it runs in. None of it is secret.
@@ -40,6 +42,10 @@ type Settings struct {
 	RequiredPrivilege string `json:"requiredPrivilege"`
 	// ToolboxImage is the image of the users' toolbox pods: a VKS Terminal toolbox image.
 	ToolboxImage string `json:"toolboxImage"`
+	// IdleSignOutMinutes signs out a user who has neither opened a terminal nor typed in one for
+	// this many minutes, removing their tokens from their toolbox pod. Unset means 60; 0 never
+	// signs anyone out for being idle.
+	IdleSignOutMinutes *int `json:"idleSignOutMinutes"`
 
 	roots *x509.CertPool
 }
@@ -63,6 +69,9 @@ func Load(path string) (*Settings, error) {
 	return s, nil
 }
 
+// digestRef is an image reference pinned by digest.
+var digestRef = regexp.MustCompile(`^[^@\s]+@sha256:[0-9a-f]{64}$`)
+
 // Parse reads settings from JSON and checks them.
 func Parse(b []byte) (*Settings, error) {
 	var s Settings
@@ -82,6 +91,14 @@ func Parse(b []byte) (*Settings, error) {
 	}
 	if len(missing) > 0 {
 		return nil, fmt.Errorf("missing %s", strings.Join(sorted(missing), ", "))
+	}
+	if m := s.IdleSignOutMinutes; m != nil && (*m < 0 || *m > 600) {
+		return nil, fmt.Errorf("idleSignOutMinutes: %d is not between 0 and 600", *m)
+	}
+	// Every user's tokens go into pods of this image, so it must be pinned: a moved tag must not
+	// change what receives them.
+	if !digestRef.MatchString(s.ToolboxImage) {
+		return nil, fmt.Errorf("toolboxImage %s is not pinned by digest (<repository>@sha256:<digest>)", s.ToolboxImage)
 	}
 	if s.RequiredPrivilege == "" {
 		s.RequiredPrivilege = "Namespaces.Manage"
@@ -110,6 +127,18 @@ func Parse(b []byte) (*Settings, error) {
 	s.roots = roots
 	return &s, nil
 }
+
+// IdleSignOut is how long a user may be idle before being signed out (see IdleSignOutMinutes);
+// zero never signs anyone out.
+func (s *Settings) IdleSignOut() time.Duration {
+	if s.IdleSignOutMinutes == nil {
+		return DefaultIdleSignOut
+	}
+	return time.Duration(*s.IdleSignOutMinutes) * time.Minute
+}
+
+// DefaultIdleSignOut is IdleSignOut when the settings do not say.
+const DefaultIdleSignOut = time.Hour
 
 // Roots are the certificates that verify vCenter and the Supervisor's endpoint.
 func (s *Settings) Roots() *x509.CertPool { return s.roots }

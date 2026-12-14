@@ -26,7 +26,7 @@ try {
 param(
   [switch]$Install, [switch]$Register, [switch]$Status, [switch]$Remove, [switch]$KeepService,
   [string]$VCenter, [string]$User, [string]$Supervisor, [string]$Ca, [string]$Files, [string]$Registry,
-  [string]$VCenterAddress, [string]$Privilege, [string]$ToolboxImage, [switch]$Yes, [switch]$Help
+  [string]$VCenterAddress, [string]$Privilege, [string]$ToolboxImage, [string]$IdleSignOut, [switch]$Yes, [switch]$Help
 )
 Set-StrictMode -Version 1
 $ErrorActionPreference = 'Stop'
@@ -69,6 +69,8 @@ usage: install-vks-terminal.ps1 [options] [-Install]
                           resolve vCenter's name
   -Privilege PRIVILEGE    the vCenter privilege users need (default Namespaces.Manage)
   -ToolboxImage IMAGE     the users' toolbox image, by digest (default: the service's)
+  -IdleSignOut MINUTES    sign out a user who has not opened a terminal or typed in one for this
+                          long, removing their tokens from their toolbox pod; 0 never (default 60)
   -Yes                    answer yes to every question, except whether to trust a CA
 
 Downloaded with irm, it takes options this way:
@@ -426,9 +428,10 @@ $mode = 'install'
 if ($modes.Count -eq 1) { $mode = $modes[0] }
 else { Write-Step "Installing $Product (-Status, -Register and -Remove do the rest; -Help lists every option)" }
 if ($KeepService -and $mode -ne 'remove') { Stop-Install '-KeepService goes with -Remove' }
-if ($ToolboxImage -and $ToolboxImage -notmatch '@sha256:') {
-  Write-Warning ("-ToolboxImage $ToolboxImage has no digest. Users' tokens go into pods of this image, so whoever " +
-    'can move its tag can change them: pin it as IMAGE@sha256:DIGEST.')
+if ($IdleSignOut -and -not ($IdleSignOut -match '^[0-9]{1,3}$' -and [int]$IdleSignOut -le 600)) { Stop-Install '-IdleSignOut takes minutes, 0 to 600' }
+if ($ToolboxImage -and $ToolboxImage -cnotmatch '@sha256:[0-9a-f]{64}$') {
+  Stop-Install ("-ToolboxImage $ToolboxImage has no digest. Users' tokens go into pods of this image, so whoever " +
+    'can move its tag could change them: pin it as IMAGE@sha256:DIGEST.')
 }
 $registryHost = $Registry -replace '/$', ''
 if ($registryHost -and $registryHost -cnotmatch '^[a-z0-9]([-a-z0-9.]*[a-z0-9])?(:[0-9]+)?(/[a-z0-9]+([._-][a-z0-9]+)*)*$') {
@@ -701,6 +704,7 @@ function Get-ServiceConfig {
   }
   if ($Privilege) { $values.requiredPrivilege = $Privilege }
   if ($ToolboxImage) { $values.toolboxImage = $ToolboxImage }
+  if ($IdleSignOut) { $values.idleSignOutMinutes = [int]$IdleSignOut }
   return [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-JsonText $values)))
 }
 # Send-ServiceChange METHOD PATH BODY WHAT: a change to the installed service; a version just added

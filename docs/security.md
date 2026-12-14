@@ -21,14 +21,20 @@ parts work together is in [architecture.md](architecture.md).
 | --- | --- | --- | --- |
 | The user's vSphere password | The server's memory, during one sign-in request | Until the request ends (cleared, best effort) | Sign in as the user anywhere |
 | The vSphere Client session token | Each API request's header | One request; the clone made from it is logged out | Whatever the user can in vCenter, until the vSphere Client session ends |
-| The user's Supervisor token | The server's memory, and the user's toolbox pod | Ten hours from sign-in at most; until sign-out | Whatever the user can on the Supervisor |
+| The user's Supervisor token | The server's memory, and the user's toolbox pod | Ten hours from sign-in at most; until sign-out, or an idle hour (`idleSignOutMinutes`) | Whatever the user can on the Supervisor |
 | A token for each VKS cluster | The server's memory, and the user's toolbox pod | As the Supervisor token | Whatever the user can in that cluster |
 | A terminal ticket | The server's memory, and the websocket URL | One minute, used once | Open the user's terminal |
 | The server's TLS key | The Secret `vks-terminal-vcenter-tls` | Until `--remove` | Answer as the server to vCenter's plugin proxy |
 
-The pods keep tokens on a memory-backed volume, never on a disk. Signing out removes them from the
-pod as well as from the server; a server restart does not touch the pods, so their tokens last
-until sign-out, the toolbox is deleted, or they expire.
+The pods keep tokens on a memory-backed volume, never on a disk. Signing out, by hand or after the
+idle time, removes them from the pod as well as from the server and ends the user's open
+terminals. A server restart forgets every sign-in, and the server then removes the tokens from
+every pod whose user is not signed in. A pod whose host stops answering (state Unknown) cannot be
+reached: signing out says so, and deleting the toolbox is the way to be sure.
+
+Signing out does not revoke the tokens at the Supervisor, which offers no way to: a copy taken
+before then (by a program in the pod, or by someone who could exec into it) still works until it
+expires, ten hours from sign-in at most.
 
 ## The service's vSphere Namespace is the boundary
 
@@ -71,7 +77,10 @@ Programs still running in a pod keep what they read before the user signed out, 
 `install-vks-terminal` signs in as a vCenter administrator. It reads the password without echo, or
 from `VSPHERE_PASSWORD`, which it removes from its environment at once, and gives it to curl
 through a pipe or a file descriptor: never on a command line or in a file. Session IDs stay in
-variables, and it signs its vCenter sessions out when it exits, however it exits.
+variables, and it signs its vCenter sessions out when it exits, however it exits (a `kill -9` or a
+crash leaves them to expire). The Supervisor has no documented way to end the session the installer
+signs in to it with: that session expires on its own, after hours, so run the installer only on a
+machine you trust.
 
 Piped from curl, it runs as one function called on its last line, so a download cut short runs
 nothing, and it reads its questions from the terminal, not from the pipe. It changes nothing until
@@ -104,8 +113,13 @@ applies on the Supervisor is the release's `supervisor-service.yaml`, which name
 by digest. The installer downloads it from its own release and checks it against that release's
 `SHA256SUMS`: both come from GitHub, so the check catches a damaged download, not a changed
 release. Trusting a release is trusting GitHub and whoever can publish to this repository. The
-toolbox image is pinned by digest too, and the installer warns about a `--toolbox-image` without
-one.
+toolbox image is pinned by digest too: the installers refuse a `--toolbox-image` without one, and
+so do the Supervisor Service's values and the server. A toolbox pod whose spec names another image (one made
+before an upgrade) gets none of the user's tokens: it is kept, so that the user does not lose its
+files and shell unasked, and opens without them until the user deletes it. The server checks just before it writes a user's tokens that the pod is still the
+one it checked (the same UID). It also compares the digest a pod reports running, but a vSphere
+Pod reports none: its `imageID` is not a digest (on VCF 9.1 it reads like
+`vks-terminal-5345aed…-v28253`), so on a Supervisor the spec's image is what is checked.
 
 ## Interfaces it depends on
 
@@ -120,9 +134,17 @@ change them.
   at install; its bundled packages are listed with their licences.
 - GitHub Actions are pinned by commit, and ytt by checksum.
 - A release builds and tests with read-only permissions. Only the job that publishes the image and
-  the release can write, and it runs only podman, ytt and gh, on the image the build job saved.
-- The release's `SHA256SUMS` covers its files. The repository is private, so its builds carry no
-  GitHub attestations.
+  the release can write, and it runs only podman, ytt, imgpkg, gh and GitHub's
+  attest-build-provenance action, on the image the build job saved. The build job runs in the
+  GitHub environment `release`: with a required reviewer set there, nothing builds until they
+  approve the run.
+- The publish job cannot tell a build job's honest image from one a compromised build step
+  replaced: the read-only build keeps a compromised dependency from taking the token, not from
+  changing what it builds. Pinned dependencies and offline builds are what guard that.
+- The release's `SHA256SUMS` covers its files, and the publish job attests the image and those
+  files with GitHub's build provenance: `gh attestation verify oci://IMAGE@DIGEST --repo
+  b-team-hq/vks-terminal-vcenter` (or `gh attestation verify FILE --repo …`) shows that this
+  repository's release workflow published it.
 
 ## Licences and third-party code
 

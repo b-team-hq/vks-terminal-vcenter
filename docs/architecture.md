@@ -58,9 +58,20 @@ vCenter cannot hand the server a Supervisor token for the user, so the user sign
 
 Five failed sign-ins in five minutes lock a user's sign-in for the rest of the five minutes; sign-ins
 still under way count as failures until they end, so parallel tries cannot get past the limit.
-**Sign out** drops the user's tokens from the server, and removes them from the user's toolbox pod
-(the setup script, with no files). Programs still running in the pod keep what they had read. A
-server restart drops everyone's tokens from the server: users sign in again.
+**Sign out** drops the user's tokens from the server, ends the user's open terminal connections (in
+every tab), and removes the tokens from the user's toolbox pod (the setup script, with no files).
+Programs still running in the pod keep what they had read. A setup and a sign-out of the same user
+take turns: a terminal that read the token before the sign-out finds it gone when its turn comes,
+and writes nothing, so a sign-out cannot be undone by a connection that was opening at the time.
+
+**Idle sign-out.** A user who has neither opened a terminal nor typed in one for
+`idleSignOutMinutes` (60 unless set; 0 turns it off) is signed out the same way: the server checks
+every minute. Output alone does not count, so a long `kubectl logs -f` that nobody types into ends
+with a sign-out.
+
+A server restart drops everyone's tokens from the server: users sign in again. When it starts, the
+server removes the tokens from every toolbox pod whose user is not signed in, so a restart leaves
+none behind in the pods.
 
 ## The toolbox pod
 
@@ -73,9 +84,10 @@ vSphere Namespace. The pod:
 - keeps its tokens in `/var/lib/vks-terminal`, a memory-backed `emptyDir` (16 MiB): the tokens
   never reach a disk;
 - is replaced only when it has stopped (Failed or Succeeded), when its files and shells are gone
-  already. A pod made before the toolbox image changed (an upgrade, or `--toolbox-image`) is kept,
-  with the user's files and shells: the page tells the user that it runs an earlier image, and
-  **Delete toolbox** then **Reconnect** moves them to the current one.
+  already, or when it reports running another digest than its spec names. A pod made before the toolbox image changed (an upgrade, or `--toolbox-image`) is kept,
+  with the user's files and shells, but gets none of the user's tokens (only a pod of the current
+  image does): the page says so, and **Delete toolbox** then **Reconnect** moves the user to the
+  current image.
 
 Before a shell starts, and whenever the user's tokens changed, the server execs a setup script in
 the pod and sends the files over the exec's stdin: the Supervisor token and CA, each cluster's
@@ -119,7 +131,7 @@ The service's Role, in its own vSphere Namespace only:
 
 | Resource | Verbs | Why |
 | --- | --- | --- |
-| pods | get, list, watch, create, delete | the toolbox pods |
+| pods | get, list, create, delete | the toolbox pods; list only at start, to remove tokens a restart left behind |
 | pods/log | get | the pod's ready line |
 | pods/exec | create, get | the setup and the shell |
 | secrets | create; get on `vks-terminal-vcenter-tls` | its TLS key, generated once |
@@ -153,6 +165,7 @@ The installer writes the service's settings; the Supervisor passes them to the p
 | `supervisor.endpoint` | the Supervisor's API endpoint | where to sign users in |
 | `requiredPrivilege` | `Namespaces.Manage` | the privilege a user needs on the root folder (`--privilege`) |
 | `toolboxImage` | VKS Terminal's toolbox for Kubernetes 1.36, by digest | the toolbox pods' image (`--toolbox-image`) |
+| `idleSignOutMinutes` | 60 | minutes without opening a terminal or typing in one before a user is signed out; 0 never (`--idle-sign-out`) |
 
 ## Interfaces it depends on
 

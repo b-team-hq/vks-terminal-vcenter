@@ -15,7 +15,6 @@ rules:
   verbs:
   - get
   - list
-  - watch
   - create
   - delete
 - apiGroups:
@@ -74,7 +73,7 @@ kind: ConfigMap
 metadata:
   name: vks-terminal-vcenter-settings
 data:
-  settings.json: '{"namespace":"svc-vks-terminal-vcenter-abcde","requiredPrivilege":"Namespaces.Manage","supervisor":{"endpoint":"192.0.2.10"},"toolboxImage":"ghcr.io/b-team-hq/vks-terminal/vks-terminal:1.36-0.8.1@sha256:56ff5453fed935f41bdb03ff3016273dfbb74d86b920c2bae137a683af7acddd","vcenter":{"address":"","caBundle":"-----BEGIN CERTIFICATE-----\nnot a certificate: the templates only pass it on\n-----END CERTIFICATE-----\n","host":"vcenter.example.com"}}'
+  settings.json: '{"idleSignOutMinutes":60,"namespace":"svc-vks-terminal-vcenter-abcde","requiredPrivilege":"Namespaces.Manage","supervisor":{"endpoint":"192.0.2.10"},"toolboxImage":"ghcr.io/b-team-hq/vks-terminal/vks-terminal:1.36-0.8.1@sha256:56ff5453fed935f41bdb03ff3016273dfbb74d86b920c2bae137a683af7acddd","vcenter":{"address":"","caBundle":"-----BEGIN CERTIFICATE-----\nnot a certificate: the templates only pass it on\n-----END CERTIFICATE-----\n","host":"vcenter.example.com"}}'
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -94,7 +93,7 @@ spec:
       labels:
         app.kubernetes.io/name: vks-terminal-vcenter
       annotations:
-        vks-terminal-vcenter.b-team-hq.github.io/settings: 2c70693fb4fc60512cfd4940b7d0495e27db3a75bf34b4c251fe5a1ed599c5b5
+        vks-terminal-vcenter.b-team-hq.github.io/settings: 958e89844d1eefb34f4c230cf7a1e33b30cc2593a8610b5ee1556508ff952e8a
     spec:
       serviceAccountName: vks-terminal-vcenter
       securityContext:

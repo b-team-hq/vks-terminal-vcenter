@@ -26,7 +26,9 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: [pods]
-    verbs: [get, list, watch, create, delete]
+    #! list: at start, the server finds the toolbox pods whose users a restart signed out, to
+    #! remove their tokens.
+    verbs: [get, list, create, delete]
   - apiGroups: [""]
     resources: [pods/log]
     verbs: [get]

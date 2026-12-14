@@ -34,6 +34,8 @@ const (
 	State = "/var/lib/vks-terminal"
 	// UserAnnotation names the user a toolbox pod belongs to.
 	UserAnnotation = "vks-terminal-vcenter.b-team-hq.github.io/user"
+	// podLabel is the app.kubernetes.io/name label of every toolbox pod.
+	podLabel = "vks-terminal-vcenter-toolbox"
 	// ReadyLine is what a VKS Terminal toolbox prints once it has started.
 	ReadyLine  = "vks-terminal: ready"
 	failedLine = "vks-terminal: install failed"
@@ -77,7 +79,7 @@ func Pod(name, user, image string) map[string]any {
 		"metadata": map[string]any{
 			"name": name,
 			"labels": map[string]string{
-				"app.kubernetes.io/name":    "vks-terminal-vcenter-toolbox",
+				"app.kubernetes.io/name":    podLabel,
 				"app.kubernetes.io/part-of": "vks-terminal-vcenter",
 			},
 			"annotations": map[string]string{UserAnnotation: user},
@@ -321,7 +323,8 @@ type PodInfo struct {
 	Name string
 	UID  string
 	// Outdated: the pod runs another image than the Manager's, as it was made before the image
-	// changed (an upgrade). It is kept, with the user's files and shells, until the user deletes it.
+	// changed (an upgrade). It is kept, with the user's files and shells, until the user deletes
+	// it, but gets no tokens: Setup refuses it.
 	Outdated bool
 }
 
@@ -341,8 +344,9 @@ type pod struct {
 		Reason            string `json:"reason"`
 		Message           string `json:"message"`
 		ContainerStatuses []struct {
-			Ready bool `json:"ready"`
-			State struct {
+			Ready   bool   `json:"ready"`
+			ImageID string `json:"imageID"`
+			State   struct {
 				Waiting *struct {
 					Reason  string `json:"reason"`
 					Message string `json:"message"`
@@ -379,7 +383,8 @@ func (m *Manager) Ensure(ctx context.Context, user string, progress func(string)
 	if err != nil {
 		return PodInfo{}, err
 	}
-	if p != nil && (p.Status.Phase == "Failed" || p.Status.Phase == "Succeeded" || len(p.Spec.Containers) != 1) {
+	if p != nil && (p.Status.Phase == "Failed" || p.Status.Phase == "Succeeded" || len(p.Spec.Containers) != 1 ||
+		(!outdated(p, m.Image) && !m.runsImage(p))) {
 		progress(fmt.Sprintf("Replacing your toolbox pod %s (%s).", name, describe(p)))
 		if err := m.deleteAndWait(ctx, name); err != nil {
 			return PodInfo{}, err
@@ -401,6 +406,39 @@ func (m *Manager) Ensure(ctx context.Context, user string, progress func(string)
 		}
 	}
 	return m.waitReady(ctx, name, progress)
+}
+
+// outdated says whether p was made for another image than image: before an upgrade, or a change
+// of --toolbox-image. Such a pod is kept, with the user's files and shells, but given no tokens
+// (Setup refuses it, as runsImage does): the user deletes it to move to the current image.
+func outdated(p *pod, image string) bool {
+	return len(p.Spec.Containers) == 1 && p.Spec.Containers[0].Image != image
+}
+
+// runsImage says whether p has one container, of the configured image, and, where the pod reports
+// the digest it ran, that it is the configured image's digest. A vSphere Pod reports none (its
+// imageID reads like vks-terminal-5345aed...-v28253, on VCF 9.1), so there only the spec counts.
+func (m *Manager) runsImage(p *pod) bool {
+	if len(p.Spec.Containers) != 1 || p.Spec.Containers[0].Image != m.Image {
+		return false
+	}
+	want := digestOf(m.Image)
+	for _, c := range p.Status.ContainerStatuses {
+		if ran := digestOf(c.ImageID); want != "" && ran != "" && ran != want {
+			return false
+		}
+	}
+	return true
+}
+
+var digest = regexp.MustCompile(`@(sha256:[0-9a-f]{64})$`)
+
+// digestOf is the sha256 digest an image reference (or a container status's imageID) names, or "".
+func digestOf(ref string) string {
+	if m := digest.FindStringSubmatch(ref); m != nil {
+		return m[1]
+	}
+	return ""
 }
 
 func describe(p *pod) string {
@@ -445,8 +483,13 @@ func (m *Manager) waitReady(ctx context.Context, name string, progress func(stri
 				return PodInfo{}, fmt.Errorf("toolbox pod %s did not start: %s", name, lastLines(log, 3))
 			}
 			if err == nil && bytes.Contains(log, []byte(ReadyLine)) {
-				outdated := len(p.Spec.Containers) == 1 && p.Spec.Containers[0].Image != m.Image
-				return PodInfo{Name: name, UID: p.Metadata.UID, Outdated: outdated}, nil
+				if outdated(p, m.Image) {
+					return PodInfo{Name: name, UID: p.Metadata.UID, Outdated: true}, nil
+				}
+				if !m.runsImage(p) {
+					return PodInfo{}, fmt.Errorf("toolbox pod %s does not run image %s", name, m.Image)
+				}
+				return PodInfo{Name: name, UID: p.Metadata.UID}, nil
 			}
 		}
 		if p.Status.Phase == "Failed" {
@@ -497,13 +540,40 @@ func (m *Manager) Delete(ctx context.Context, user string) error {
 	return err
 }
 
-// Wipe removes the user's tokens from their toolbox pod, if it runs: the setup with no files.
+// Wipe removes the user's tokens from their toolbox pod: the setup with no files. A pod that has
+// not started yet, has ended or is being deleted holds none. One whose state is Unknown (its host
+// is not answering) may hold them, and cannot be reached, so that is an error.
 func (m *Manager) Wipe(ctx context.Context, user string) error {
 	p, err := m.mine(ctx, user)
-	if p == nil || p.Status.Phase != "Running" || p.Metadata.DeletionTimestamp != nil {
+	if p == nil || p.Metadata.DeletionTimestamp != nil {
 		return err
 	}
-	return m.Setup(ctx, PodName(user), nil)
+	switch p.Status.Phase {
+	case "Running":
+		return m.Setup(ctx, PodInfo{Name: PodName(user)}, nil)
+	case "Unknown":
+		return fmt.Errorf("pod %s cannot be reached (its state is Unknown)", PodName(user))
+	}
+	return nil
+}
+
+// Users are the users who have a toolbox pod, by its annotation.
+func (m *Manager) Users(ctx context.Context) ([]string, error) {
+	var list struct {
+		Items []pod `json:"items"`
+	}
+	sel := url.QueryEscape("app.kubernetes.io/name=" + podLabel)
+	if err := m.Kube.Do(ctx, "GET", m.path("")+"?labelSelector="+sel, nil, &list); err != nil {
+		return nil, fmt.Errorf("listing the toolbox pods: %w", err)
+	}
+	var users []string
+	for _, p := range list.Items {
+		if u := p.Metadata.Annotations[UserAnnotation]; u != "" {
+			users = append(users, u)
+		}
+	}
+	sort.Strings(users)
+	return users, nil
 }
 
 func (m *Manager) deleteAndWait(ctx context.Context, name string) error {
@@ -529,10 +599,22 @@ func (m *Manager) waitGone(ctx context.Context, name string) error {
 	}
 }
 
-// Setup writes files into the pod.
-func (m *Manager) Setup(ctx context.Context, name string, files []File) error {
+// Setup writes files into the pod. With the pod's UID, as Ensure returned it, it first checks the
+// pod of that name is still that pod and runs the configured image, so a pod made again under the
+// same name in the meantime gets no tokens. (Wipe, which writes none, passes no UID.)
+func (m *Manager) Setup(ctx context.Context, pi PodInfo, files []File) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
+	name := pi.Name
+	if pi.UID != "" {
+		p, err := m.get(ctx, name)
+		if err != nil {
+			return fmt.Errorf("reading pod %s: %w", name, err)
+		}
+		if p.Metadata.UID != pi.UID || p.Metadata.DeletionTimestamp != nil || !m.runsImage(p) {
+			return fmt.Errorf("toolbox pod %s was replaced since it was checked; connect again", name)
+		}
+	}
 	conn, err := m.Kube.Exec(ctx, m.Namespace, name, Container, []string{"sh", "-c", setupScript}, false)
 	if err != nil {
 		return err

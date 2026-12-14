@@ -35,6 +35,7 @@ type Store struct {
 	mu      sync.Mutex
 	users   map[string]*user
 	tickets map[string]ticket
+	nextID  uint64
 }
 
 type user struct {
@@ -42,6 +43,14 @@ type user struct {
 	failed []time.Time
 	trying int // sign-ins under way
 	setup  Setup
+	// active is when the user last signed in, opened a terminal or typed in one.
+	active time.Time
+	// terminals closes each of the user's open terminal connections, with a reason.
+	terminals map[uint64]func(reason string)
+	// pod serializes what writes tokens into the user's toolbox pod (a setup) with what removes
+	// them (a sign-out), so that a setup under way when the user signs out cannot write the old
+	// tokens back afterwards.
+	pod sync.Mutex
 }
 
 type ticket struct {
@@ -83,7 +92,7 @@ func (s *Store) Put(name string, t wcp.Token) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	u := s.entry(name)
-	u.token, u.failed = t, nil
+	u.token, u.failed, u.active = t, nil, s.now()
 }
 
 // Get returns a user's Supervisor token, if it is valid for MinValid more.
@@ -97,13 +106,72 @@ func (s *Store) Get(name string) (wcp.Token, bool) {
 	return u.token, true
 }
 
-// Delete forgets a user's token and setup.
-func (s *Store) Delete(name string) {
+// Delete forgets a user's token and setup. It returns the closers of the user's open terminals
+// (see Track), which the caller should call once it holds no lock.
+func (s *Store) Delete(name string) []func(reason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u := s.users[key(name)]
+	if u == nil {
+		return nil
+	}
+	u.token, u.setup = wcp.Token{}, Setup{}
+	var closers []func(string)
+	for _, c := range u.terminals {
+		closers = append(closers, c)
+	}
+	return closers
+}
+
+// Touch records that the user did something: opened a terminal or typed in one.
+func (s *Store) Touch(name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if u := s.users[key(name)]; u != nil {
-		u.token, u.setup = wcp.Token{}, Setup{}
+		u.active = s.now()
 	}
+}
+
+// Idle returns the signed-in users who have done nothing for d or longer (see Touch).
+func (s *Store) Idle(d time.Duration) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var names []string
+	for name, u := range s.users {
+		if u.token.Value != "" && s.now().Sub(u.active) >= d {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// Track records an open terminal connection of the user's: Delete hands back its closer, so that
+// signing out ends it. Call untrack when the connection ends.
+func (s *Store) Track(name string, closer func(reason string)) (untrack func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u := s.entry(name)
+	if u.terminals == nil {
+		u.terminals = map[uint64]func(string){}
+	}
+	s.nextID++
+	id := s.nextID
+	u.terminals[id] = closer
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		delete(u.terminals, id)
+	}
+}
+
+// LockPod holds the user's toolbox pod for writing or removing tokens (see user.pod) until unlock
+// is called.
+func (s *Store) LockPod(name string) (unlock func()) {
+	s.mu.Lock()
+	u := s.entry(name)
+	s.mu.Unlock()
+	u.pod.Lock()
+	return u.pod.Unlock
 }
 
 // Attempt starts a sign-in for a user, if they may try now: fewer than FailedLimit failures in
