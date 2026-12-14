@@ -69,11 +69,13 @@ type fakeToolbox struct {
 	wiped   []string
 	wipeErr error
 	users   []string
+	// usersErr fails listing the pods.
+	usersErr error
 	// writing, if set, is called while a setup writes into the pod.
 	writing func()
 }
 
-func (f *fakeToolbox) Users(context.Context) ([]string, error) { return f.users, nil }
+func (f *fakeToolbox) Users(context.Context) ([]string, error) { return f.users, f.usersErr }
 
 func (*fakeToolbox) Ensure(context.Context, string, func(string)) (toolbox.PodInfo, error) {
 	return toolbox.PodInfo{}, errors.New("no pods in this test")
@@ -466,5 +468,104 @@ func TestWipeOrphans(t *testing.T) {
 	a.WipeOrphans(context.Background())
 	if len(tb.wiped) != 1 || tb.wiped[0] != "gone@vsphere.local" {
 		t.Errorf("wiped %v: only the pods of users who are not signed in", tb.wiped)
+	}
+}
+
+// TestRetryWipes: a wipe that fails at sign-out, or after a pod list that failed, is tried again
+// until it works, a minute later and then less and less often; one whose user signed in again and
+// whose pod has the new sign-in's tokens is dropped (V02).
+func TestRetryWipes(t *testing.T) {
+	a := newApp("Administrator@vsphere.local")
+	tb := a.Toolbox.(*fakeToolbox)
+	h := a.Handler()
+	user := "Administrator@vsphere.local"
+	call(t, h, "/api/signin", session, signinBody(password))
+	tb.wipeErr = errors.New("the pod's host is not answering")
+	if code, _ := call(t, h, "/api/signout", session, ""); code != http.StatusBadGateway {
+		t.Fatalf("sign-out with a failed wipe: %d", code)
+	}
+	if p := a.PendingWipes(); len(p) != 1 || p[0] != user {
+		t.Fatalf("pending wipes %v", p)
+	}
+	now := time.Now()
+	a.RetryWipes(context.Background(), now) // not yet due
+	if len(tb.wiped) != 1 {
+		t.Fatalf("wiped %v before the retry was due", tb.wiped)
+	}
+	a.RetryWipes(context.Background(), now.Add(time.Minute)) // fails again: next in two minutes
+	a.RetryWipes(context.Background(), now.Add(2*time.Minute))
+	if len(tb.wiped) != 2 {
+		t.Fatalf("wiped %v: the second retry came before its wait", tb.wiped)
+	}
+	tb.wipeErr = nil
+	a.RetryWipes(context.Background(), now.Add(3*time.Minute))
+	if len(tb.wiped) != 3 || len(a.PendingWipes()) != 0 {
+		t.Fatalf("wiped %v, pending %v", tb.wiped, a.PendingWipes())
+	}
+
+	// The user signs in again and a terminal sets the pod up before the retry: it is dropped, and
+	// the new tokens stay.
+	tb.wipeErr = errors.New("not answering")
+	call(t, h, "/api/signout", session, "")
+	tb.wipeErr = nil
+	call(t, h, "/api/signin", session, signinBody(password))
+	tok, _ := a.Store.Get(user)
+	if err := a.setup(context.Background(), user, tok, toolbox.PodInfo{Name: "p", UID: "u"}, nil, toolbox.Access{}, true); err != nil {
+		t.Fatal(err)
+	}
+	wiped := len(tb.wiped)
+	a.RetryWipes(context.Background(), time.Now().Add(time.Hour))
+	if len(tb.wiped) != wiped || len(a.PendingWipes()) != 0 {
+		t.Errorf("wiped the new sign-in's pod: %v, pending %v", tb.wiped, a.PendingWipes())
+	}
+	if _, ok := a.Store.Get(user); !ok {
+		t.Error("the retry signed the user out")
+	}
+}
+
+// TestWipeOrphansListFails: when the pods cannot be listed at start, WipeOrphans says so (Run
+// tries again a minute later), and a pod it cannot wipe is left for RetryWipes.
+func TestWipeOrphansListFails(t *testing.T) {
+	a := newApp("Administrator@vsphere.local")
+	tb := a.Toolbox.(*fakeToolbox)
+	tb.users, tb.usersErr = []string{"gone@vsphere.local"}, errors.New("the Supervisor is not answering")
+	if a.WipeOrphans(context.Background()) || len(tb.wiped) != 0 {
+		t.Fatalf("listed: wiped %v", tb.wiped)
+	}
+	tb.usersErr, tb.wipeErr = nil, errors.New("not answering")
+	if !a.WipeOrphans(context.Background()) {
+		t.Fatal("not listed")
+	}
+	if p := a.PendingWipes(); len(p) != 1 || p[0] != "gone@vsphere.local" {
+		t.Errorf("pending wipes %v", p)
+	}
+}
+
+// TestExpiredSignOut: once a sign-in runs out, the user is signed out even while typing and with
+// idle sign-out off: their terminals end and their pod is wiped (V05).
+func TestExpiredSignOut(t *testing.T) {
+	now := time.Now()
+	a := newApp("Administrator@vsphere.local")
+	a.Store = tokens.New(func() time.Time { return now })
+	a.IdleSignOut = 0
+	tb := a.Toolbox.(*fakeToolbox)
+	h := a.Handler()
+	call(t, h, "/api/signin", session, signinBody(password)) // valid for 10 hours
+	ended := make(chan string, 1)
+	a.Store.Track("Administrator@vsphere.local", func(why string) { ended <- why })
+	now = now.Add(9 * time.Hour)
+	a.Store.Touch("Administrator@vsphere.local")
+	a.SignOutExpired(context.Background())
+	if len(tb.wiped) != 0 {
+		t.Fatal("signed out an hour before expiry")
+	}
+	now = now.Add(time.Hour)
+	a.Store.Touch("Administrator@vsphere.local") // still typing
+	a.SignOutExpired(context.Background())
+	if why := <-ended; len(tb.wiped) != 1 || !strings.Contains(why, "expired") {
+		t.Errorf("wiped %v, ended: %s", tb.wiped, why)
+	}
+	if len(a.Store.Expired()) != 0 {
+		t.Error("still listed as expired after the sign-out")
 	}
 }
