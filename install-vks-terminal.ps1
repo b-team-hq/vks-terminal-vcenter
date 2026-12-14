@@ -538,6 +538,19 @@ function Invoke-Api([string]$Method, [string]$Path, $Body = $null) {
   if ($r.Status -eq 0) { Stop-Install "could not reach vCenter at ${vc}: $($r.Error)" }
   return $r
 }
+# Test-Exists PATH: whether vCenter has PATH: true on 2xx, false on 404. A 429 or 5xx is tried again
+# for two minutes; that or any other answer then ends the run: an error is not proof that something
+# is gone, and what follows (deleting pods, keys and the service) must not run on a guess.
+function Test-Exists([string]$Path) {
+  for ($i = 1; $i -le 12; $i++) {
+    $r = Invoke-Api GET $Path
+    if (Test-Ok $r) { return $true }
+    if ($r.Status -eq 404) { return $false }
+    if ($r.Status -ne 429 -and ($r.Status -lt 500 -or $r.Status -gt 599)) { break }
+    if ($i -lt 12) { Start-Sleep -Seconds 10 }
+  }
+  Stop-Install "could not tell whether $Path is there: vCenter answered $(Get-ReplyError $r)"
+}
 # Invoke-Vim METHOD [JSON]: ExtensionManager, over VI/JSON; the reply's body
 function Invoke-Vim([string]$Method, [string]$Json = '{}') {
   $r = Invoke-Https POST "https://$vc/sdk/vim25/$($run.vim)/ExtensionManager/ExtensionManager/$Method" $vcTrust @{ 'vmware-api-session-id' = $run.vimSession } $Json
@@ -848,9 +861,9 @@ try {
       Register-Plugin $installed
     }
     'status' {
-      $r = Invoke-Api GET "/vcenter/namespace-management/supervisors/$sup/supervisor-services/$ServiceId"
-      if (Test-Ok $r) {
-        $s = ConvertFrom-Json $r.Text
+      $path = "/vcenter/namespace-management/supervisors/$sup/supervisor-services/$ServiceId"
+      if (Test-Exists $path) {
+        $s = ConvertFrom-Json (Invoke-Api GET $path).Text
         Write-Step "Service: $($s.config_status), version $(if ($s.current_version) { $s.current_version } else { '?' })"
         Connect-Supervisor
         $n = Get-ServiceNamespace
@@ -871,12 +884,15 @@ try {
       $also = ', then delete the service from vCenter'
       if ($KeepService) { $also = '' }
       if (-not (Confirm-Change "Remove $Product from Supervisor $($run.supName): unregister its plugin, delete every user's toolbox pod and uninstall the service$($also)?")) { Stop-Install 'nothing changed' }
+      # Whether the service is installed, asked before anything changes: an answer that is neither
+      # "here" nor "not found" stops the run with nothing removed.
+      $path = "/vcenter/namespace-management/supervisors/$sup/supervisor-services/$ServiceId"
+      $installed = Test-Exists $path
       if ($null -ne (Get-Extension)) {
         Write-Step 'Unregistering the vSphere Client plugin'
         [void](Invoke-Vim UnregisterExtension (ConvertTo-JsonText @{ extensionKey = $ExtensionKey }))
       }
-      $path = "/vcenter/namespace-management/supervisors/$sup/supervisor-services/$ServiceId"
-      if (Test-Ok (Invoke-Api GET $path)) {
+      if ($installed) {
         if ($n) {
           Write-Step "Deleting the toolbox pods in $n"
           Remove-Toolboxes $n
@@ -884,7 +900,7 @@ try {
         Write-Step 'Uninstalling the service from the Supervisor'
         $r = Invoke-Api DELETE $path
         if (-not (Test-Ok $r)) { Stop-Install "vCenter refused the uninstall: $(Get-ReplyError $r)" }
-        if (-not (Wait-Until 90 10 { -not (Test-Ok (Invoke-Api GET $path)) })) { Stop-Install 'the service is still on the Supervisor after 15 minutes' }
+        if (-not (Wait-Until 90 10 { -not (Test-Exists $path) })) { Stop-Install 'the service is still on the Supervisor after 15 minutes' }
       }
       if ($n) {
         # The Supervisor keeps the service's vSphere Namespace; the server's own objects go.
@@ -894,7 +910,7 @@ try {
         Remove-Kube "/api/v1/namespaces/$n/configmaps/vks-terminal-vcenter-certificate"
       }
       $service = "/vcenter/namespace-management/supervisor-services/$ServiceId"
-      if (-not $KeepService -and (Test-Ok (Invoke-Api GET $service))) {
+      if (-not $KeepService -and (Test-Exists $service)) {
         Write-Step 'Deleting the service from vCenter'
         $versions = ConvertFrom-Json (Invoke-Api GET "$service/versions").Text
         foreach ($v in $versions) {
