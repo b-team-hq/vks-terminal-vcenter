@@ -8,6 +8,8 @@
   --muted: #565656;
   --line: #dddddd;
   --accent: #0072a3;
+  /* Text on --accent: 5.3:1 here, 5.9:1 in the dark theme (WCAG AA asks 4.5:1). */
+  --on-accent: #ffffff;
   --error: #c21d00;
   font-family: 'Clarity City', 'Segoe UI', system-ui, -apple-system, sans-serif;
   font-size: 14px;
@@ -19,6 +21,7 @@ body.dark {
   --muted: #adbbc4;
   --line: #485864;
   --accent: #49afd9;
+  --on-accent: #1b2a32;
   --error: #f27963;
 }
 
@@ -39,6 +42,7 @@ header {
   display: flex;
   align-items: center;
   gap: 1rem;
+  flex-wrap: wrap;
   padding: 0.5rem 1rem;
   border-bottom: 1px solid var(--line);
   white-space: nowrap;
@@ -54,10 +58,12 @@ header {
 
 #status {
   flex: 1;
+  min-width: 8rem;
 }
 
 .actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.5rem;
 }
 
@@ -73,7 +79,7 @@ button {
 
 button[type='submit'] {
   background: var(--accent);
-  color: #ffffff;
+  color: var(--on-accent);
 }
 
 button:disabled {
@@ -96,6 +102,7 @@ main {
 #signin {
   max-width: 34rem;
   margin: 2rem;
+  min-width: 0;
 }
 
 #signin h1 {
@@ -111,6 +118,8 @@ main {
 #signin input {
   font: inherit;
   width: 20rem;
+  max-width: 100%;
+  box-sizing: border-box;
   padding: 0.3rem;
   margin-right: 0.5rem;
   border: 1px solid var(--line);
