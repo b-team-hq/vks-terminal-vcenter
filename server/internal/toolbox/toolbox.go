@@ -352,7 +352,8 @@ func (m *Manager) Ensure(ctx context.Context, user string, progress func(string)
 }
 
 // runsImage says whether p has one container, of the configured image, and, where the pod reports
-// the digest it ran, that it is the configured image's digest.
+// the digest it ran, that it is the configured image's digest. A vSphere Pod reports none (its
+// imageID reads like vks-terminal-5345aed...-v28253, on VCF 9.1), so there only the spec counts.
 func (m *Manager) runsImage(p *pod) bool {
 	if len(p.Spec.Containers) != 1 || p.Spec.Containers[0].Image != m.Image {
 		return false
