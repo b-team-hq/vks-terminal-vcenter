@@ -73,8 +73,15 @@ every minute. Output alone does not count, so a long `kubectl logs -f` that nobo
 with a sign-out.
 
 A server restart drops everyone's tokens from the server: users sign in again. When it starts, the
-server removes the tokens from every toolbox pod whose user is not signed in, so a restart leaves
-none behind in the pods.
+server removes the tokens from every toolbox pod whose user is not signed in.
+
+A removal that fails (the pod's host is not answering, or the pods cannot be listed when the server
+starts) is not given up: the server tries again a minute later, then after 2, 4, 8 minutes and so
+on, up to every 30 minutes, until it works, the pod is gone, or the user has signed in again and
+their pod holds the new sign-in's tokens. Each failed try is logged ("still could not remove the
+tokens of ..."), so the server's log shows what is outstanding. These retries live in the server's
+memory: a restart starts over with the list of pods. A pod whose host never answers again keeps
+its tokens until they expire or the pod is deleted.
 
 ## The toolbox pod
 
