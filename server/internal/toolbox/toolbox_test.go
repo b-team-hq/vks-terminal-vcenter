@@ -267,3 +267,70 @@ func TestSetupScript(t *testing.T) {
 		t.Error("the wipe removed the toolbox's own file")
 	}
 }
+
+// TestSetupScriptKeepsLostContext runs the setup script with kubectl: when the user's current
+// context is gone from the new kubeconfig, kubectl must not move to the one cluster that is left.
+func TestSetupScriptKeepsLostContext(t *testing.T) {
+	kubectl, err := exec.LookPath("kubectl")
+	if err != nil {
+		t.Skip("no kubectl")
+	}
+	dir := t.TempDir()
+	state, kc := filepath.Join(dir, "state"), filepath.Join(dir, "home", ".kube", "config")
+	os.Mkdir(state, 0o700)
+	setup := func(a Access) {
+		t.Helper()
+		files, err := Files(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("sh", "-c", setupScript)
+		cmd.Env = append(os.Environ(), "VKS_TERMINAL_STATE="+state, "KUBECONFIG="+kc,
+			"PATH="+filepath.Dir(kubectl)+":/usr/bin:/bin")
+		cmd.Stdin = bytes.NewReader(SetupInput(files))
+		if out, err := cmd.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "done" {
+			t.Fatalf("setup: %v %s", err, out)
+		}
+	}
+	current := func() string {
+		t.Helper()
+		cmd := exec.Command(kubectl, "config", "current-context")
+		cmd.Env = append(os.Environ(), "KUBECONFIG="+kc)
+		out, _ := cmd.Output()
+		return strings.TrimSpace(string(out))
+	}
+	cluster := func(ns, name string) Cluster {
+		return Cluster{Namespace: ns, Name: name, Endpoint: Endpoint{Server: "https://" + name + ".example:6443", Token: name + "-token"}}
+	}
+	sup := Endpoint{Server: "https://sv.example:6443", Token: "sv-token"}
+	// First use, one cluster: that cluster is the current context.
+	setup(Access{Supervisor: sup, Clusters: []Cluster{cluster("ns", "a")}})
+	if c := current(); c != "ns/a" {
+		t.Fatalf("first use: current context %q", c)
+	}
+	// A second cluster appears: the user's choice stays.
+	setup(Access{Supervisor: sup, Clusters: []Cluster{cluster("ns", "a"), cluster("ns", "b")}})
+	if c := current(); c != "ns/a" {
+		t.Fatalf("after adding ns/b: current context %q", c)
+	}
+	// ns/a goes, leaving ns/b alone: the current context must not become ns/b.
+	setup(Access{Supervisor: sup, Clusters: []Cluster{cluster("ns", "b")}})
+	if c := current(); c != "ns/a" {
+		t.Fatalf("after ns/a went: current context %q, want the lost ns/a", c)
+	}
+	cmd := exec.Command(kubectl, "get", "pods")
+	cmd.Env = append(os.Environ(), "KUBECONFIG="+kc)
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "context was not found") {
+		t.Errorf("kubectl with a lost context: %v %s", err, out)
+	}
+	// The user picks ns/b: later setups keep it.
+	cmd = exec.Command(kubectl, "config", "use-context", "ns/b")
+	cmd.Env = append(os.Environ(), "KUBECONFIG="+kc)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("use-context: %v %s", err, out)
+	}
+	setup(Access{Supervisor: sup, Clusters: []Cluster{cluster("ns", "b")}})
+	if c := current(); c != "ns/b" {
+		t.Errorf("after choosing ns/b: current context %q", c)
+	}
+}

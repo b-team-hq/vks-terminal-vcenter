@@ -98,7 +98,11 @@ token and CA, and a kubeconfig whose users point at those files (`tokenFile`), s
 itself holds no token. The files are mode 600, and each cluster's are named after the cluster
 (`cluster-<hash of its vSphere Namespace and name>`), never after its place in a list. The script
 writes each file whole (a new file, then a rename), the kubeconfig last, then removes the tokens
-of clusters that are gone, and keeps the user's current context.
+of clusters that are gone, and keeps the user's current context. If that context is gone (its
+cluster was deleted, or the user lost access to it), the current context still names it, so
+kubectl refuses to run (`context was not found for specified context`) until the user picks one
+with `kubectl config use-context` or passes `--context`: it never moves the user's next command to
+another cluster on its own.
 
 Only an answer takes a context away: a vSphere Namespace the Supervisor no longer lists, or one
 whose clusters the user may not list (403) or that has none (404). What cannot be read this time (an

@@ -254,8 +254,10 @@ func Files(a Access) ([]File, error) {
 // line for each, the data in base64, or "-" to keep the pod's file of that name. It writes each
 // file whole (a new file, then a rename) in the order given, the kubeconfig last, and only then
 // removes the tokens and CAs it was not given, so the kubeconfig never names a file that is not
-// there. It keeps the user's current context if the new kubeconfig still has it. It reads exactly
-// what it needs, as the exec cannot close stdin.
+// there. It keeps the user's current context, even when the new kubeconfig no longer has it: kubectl
+// then refuses to run without --context ("context was not found") rather than send the user's next
+// command to whichever cluster the new kubeconfig would pick. It reads exactly what it needs, as
+// the exec cannot close stdin.
 const setupScript = `set -eu
 s=${VKS_TERMINAL_STATE:-` + State + `}
 umask 077
@@ -286,8 +288,12 @@ for f in "$s"/supervisor-* "$s"/cluster-*; do
   [ -e "$f" ] || continue
   case $given in *" ${f##*/} "*) ;; *) rm -f "$f";; esac
 done
-if [ -n "$cur" ] && kubectl config get-contexts -o name 2>/dev/null | grep -qxF -- "$cur"; then
-  kubectl config use-context "$cur" >/dev/null
+if [ -n "$cur" ]; then
+  if kubectl config get-contexts -o name 2>/dev/null | grep -qxF -- "$cur"; then
+    kubectl config use-context "$cur" >/dev/null
+  else
+    kubectl config set current-context "$cur" >/dev/null
+  fi
 fi
 echo done
 `
