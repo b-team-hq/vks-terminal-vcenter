@@ -65,8 +65,9 @@ as it is:
 
 ## Upgrade
 
-Repeat the steps for the new release. The installer replaces the Supervisor Service with the new
-version, which pulls the new images from your registry.
+Repeat the steps for the new release, with `--registry` again. The installer replaces the
+Supervisor Service with the new version, which pulls the new images from your registry. It keeps
+the other settings given at the last install (see the README), and says which.
 
 ## Switch an installation to your registry
 

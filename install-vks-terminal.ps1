@@ -26,7 +26,7 @@ try {
 param(
   [switch]$Install, [switch]$Register, [switch]$Status, [switch]$Remove, [switch]$KeepService,
   [string]$VCenter, [string]$User, [string]$Supervisor, [string]$Ca, [string]$Files, [string]$Registry,
-  [string]$VCenterAddress, [string]$Privilege, [string]$ToolboxImage, [string]$IdleSignOut, [switch]$Yes, [switch]$Help
+  [string]$VCenterAddress, [string]$Privilege, [string]$ToolboxImage, [string]$IdleSignOut, [switch]$ResetSettings, [switch]$Yes, [switch]$Help
 )
 Set-StrictMode -Version 1
 $ErrorActionPreference = 'Stop'
@@ -71,6 +71,10 @@ usage: install-vks-terminal.ps1 [options] [-Install]
   -ToolboxImage IMAGE     the users' toolbox image, by digest (default: the service's)
   -IdleSignOut MINUTES    sign out a user who has not opened a terminal or typed in one for this
                           long, removing their tokens from their toolbox pod; 0 never (default 60)
+  -ResetSettings          on an upgrade, use only this run's options and the new version's defaults
+                          (without it, -VCenterAddress, -Privilege, -IdleSignOut and a -ToolboxImage
+                          from another repository, given at the last install or upgrade, are kept
+                          unless given again)
   -Yes                    answer yes to every question, except whether to trust a CA
 
 Downloaded with irm, it takes options this way:
@@ -428,6 +432,7 @@ $mode = 'install'
 if ($modes.Count -eq 1) { $mode = $modes[0] }
 else { Write-Step "Installing $Product (-Status, -Register and -Remove do the rest; -Help lists every option)" }
 if ($KeepService -and $mode -ne 'remove') { Stop-Install '-KeepService goes with -Remove' }
+if ($ResetSettings -and $mode -ne 'install') { Stop-Install '-ResetSettings goes with -Install' }
 if ($IdleSignOut -and -not ($IdleSignOut -match '^[0-9]{1,3}$' -and [int]$IdleSignOut -le 600)) { Stop-Install '-IdleSignOut takes minutes, 0 to 600' }
 if ($ToolboxImage -and $ToolboxImage -cnotmatch '@sha256:[0-9a-f]{64}$') {
   Stop-Install ("-ToolboxImage $ToolboxImage has no digest. Users' tokens go into pods of this image, so whoever " +
@@ -450,7 +455,10 @@ if (-not $userName) { $userName = Read-Answer 'vSphere user (e.g. administrator@
 if ($userName -notmatch '^[^:\s\p{Cc}]+$') { Stop-Install 'unexpected characters in the user name' }
 
 # What a run holds: vCenter's and the Supervisor's sessions, and what it learns about them
-$run = @{ password = ''; session = ''; vimSession = ''; vim = ''; svToken = '' }
+$run = @{ password = ''; session = ''; vimSession = ''; vim = ''; svToken = ''
+  # The settings the service gets: these options, and on an upgrade what Set-KeptSettings keeps.
+  address = [string]$VCenterAddress; privilege = [string]$Privilege; toolboxImage = [string]$ToolboxImage; idle = [string]$IdleSignOut
+}
 
 # --- The file to install: from -Files DIR, or this release's --------------------------------------
 $package = $null
@@ -696,15 +704,86 @@ function Add-Service([string]$Ver) {
     if (-not (Test-Ok $r)) { Stop-Install "vCenter refused the service: $(Get-ReplyError $r)" }
   }
 }
+# Get-PackageDefault KEY: the default of a top-level setting in the Supervisor Service file
+function Get-PackageDefault([string]$Key) {
+  $text = [Text.Encoding]::UTF8.GetString($package)
+  if ($text -match "(?m)^ *${Key}: *(.*?) *\r?$") { return ($Matches[1] -replace '^"(.*)"$', '$1' -replace "^'(.*)'$", '$1') }
+  return ''
+}
+# Get-InstalledSetting TEXT KEY: a setting in the configuration vCenter recorded for the installed
+# service (JSON as this script sends it, or YAML): requiredPrivilege, toolboxImage,
+# idleSignOutMinutes or vcenter.address. '' if it has none.
+function Get-InstalledSetting([string]$Text, [string]$Key) {
+  $j = $null
+  try { $j = ConvertFrom-Json $Text } catch { $j = $null }
+  if ($j -is [Management.Automation.PSCustomObject]) {
+    $v = $j
+    foreach ($part in $Key -split '\.') { if ($null -eq $v) { break }; $v = $v.$part }
+    if ($null -eq $v) { return '' }
+    return [string]$v
+  }
+  $v = ''
+  if ($Key -eq 'vcenter.address') {
+    if ($Text -match '(?ms)^vcenter:\s*\r?\n((?:[ #].*\r?\n?)*)') {
+      if ($Matches[1] -match '(?m)^ +address: *(.*?) *\r?$') { $v = $Matches[1] }
+    }
+  } elseif ($Text -match "(?m)^${Key}: *(.*?) *\r?$") { $v = $Matches[1] }
+  return ($v -replace '^"(.*)"$', '$1' -replace "^'(.*)'$", '$1')
+}
+# Set-KeptSettings: on an upgrade, the settings given at the last install or upgrade that this run
+# does not give again are kept, rather than reset to the new version's defaults without a word. The
+# toolbox image is kept only if it comes from another repository than the new version's: one from
+# the same repository may be the last version's default, so it moves, after asking.
+function Set-KeptSettings {
+  $r = Invoke-Api GET "/vcenter/namespace-management/supervisors/$($run.sup)/supervisor-services/$ServiceId"
+  if (-not (Test-Ok $r)) {
+    if ($r.Status -ne 404) { Stop-Install "reading the service on the Supervisor: $(Get-ReplyError $r)" }
+    return # not installed: a first install
+  }
+  if ($ResetSettings) { Write-Note '-ResetSettings: this run''s options and the new version''s defaults only'; return }
+  $config = [string](ConvertFrom-Json $r.Text).yaml_service_config
+  if (-not $config) { return }
+  try { $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($config)) } catch { return }
+  $v = Get-InstalledSetting $text 'vcenter.address'
+  if (-not $run.address -and $v) {
+    $run.address = $v
+    Write-Note "keeping -VCenterAddress $v from the last install (-ResetSettings drops it)"
+  }
+  $d = Get-PackageDefault 'requiredPrivilege'
+  $v = Get-InstalledSetting $text 'requiredPrivilege'
+  if (-not $run.privilege -and $v -and $v -cne $d) {
+    $run.privilege = $v
+    Write-Note "keeping -Privilege $v from the last install (this version's default: $d)"
+  }
+  $d = Get-PackageDefault 'idleSignOutMinutes'
+  $v = Get-InstalledSetting $text 'idleSignOutMinutes'
+  if (-not $run.idle -and $v -match '^[0-9]{1,3}$' -and $v -ne $d) {
+    $run.idle = $v
+    Write-Note "keeping -IdleSignOut $v from the last install (this version's default: $d)"
+  }
+  $d = Get-PackageDefault 'toolboxImage'
+  $v = Get-InstalledSetting $text 'toolboxImage'
+  if (-not $run.toolboxImage -and $v -cmatch '@sha256:[0-9a-f]{64}$' -and $v -cne $d) {
+    if (($v -split '[:@]')[0] -cne ($d -split '[:@]')[0]) {
+      $run.toolboxImage = $v
+      Write-Note "keeping -ToolboxImage $v from the last install (this version's default: $d)"
+    } elseif (Confirm-Change "The users' toolbox image is $v. Move it to this version's ${d}? (Pass -ToolboxImage to choose.)") {
+      Write-Note "moving the users' toolbox image from $v to $d"
+    } else {
+      $run.toolboxImage = $v
+      Write-Note "keeping -ToolboxImage $v"
+    }
+  }
+}
 # Get-ServiceConfig: the service's values (JSON is YAML), base64
 function Get-ServiceConfig {
   $values = [ordered]@{
-    vcenter    = [ordered]@{ host = $vc; address = [string]$VCenterAddress; caBundle = $run.trustedPem }
+    vcenter    = [ordered]@{ host = $vc; address = [string]$run.address; caBundle = $run.trustedPem }
     supervisor = [ordered]@{ endpoint = $run.endpoint }
   }
-  if ($Privilege) { $values.requiredPrivilege = $Privilege }
-  if ($ToolboxImage) { $values.toolboxImage = $ToolboxImage }
-  if ($IdleSignOut) { $values.idleSignOutMinutes = [int]$IdleSignOut }
+  if ($run.privilege) { $values.requiredPrivilege = $run.privilege }
+  if ($run.toolboxImage) { $values.toolboxImage = $run.toolboxImage }
+  if ($run.idle) { $values.idleSignOutMinutes = [int]$run.idle }
   return [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-JsonText $values)))
 }
 # Send-ServiceChange METHOD PATH BODY WHAT: a change to the installed service; a version just added
@@ -829,6 +908,7 @@ try {
   switch ($mode) {
     'install' {
       Write-Note "$Product is not signed by Broadcom: vCenter installs it as an unverified Supervisor Service."
+      Set-KeptSettings
       if (-not (Confirm-Change "Install $Product $serviceVersion on Supervisor $($run.supName), and register its plugin in vCenter ${vc}?")) { Stop-Install 'nothing changed' }
       Add-Service $serviceVersion
       Install-Service $serviceVersion
