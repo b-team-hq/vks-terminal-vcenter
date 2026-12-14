@@ -34,7 +34,7 @@ imgpkg pull -b REGISTRY/vks-terminal-vcenter/vks-terminal-vcenter:VERSION -o vks
 ```
 
 imgpkg puts the bundle and both images into that one repository, by digest. The installer looks for
-each image at the path it has on ghcr.io (see step 4), so copy the toolbox image to its own path too:
+each image at the path it has on ghcr.io (see step 3), so copy the toolbox image to its own path too:
 
 ```bash
 toolbox=$(grep -A1 'vks-terminal/role: toolbox' vks-terminal-vcenter-VERSION/.imgpkg/images.yml | grep -o 'sha256:[0-9a-f]*')
@@ -50,7 +50,11 @@ cd vks-terminal-vcenter-VERSION
 bash install-vks-terminal --files . --registry REGISTRY
 ```
 
-In PowerShell, `install-vks-terminal.ps1 -Files . -Registry REGISTRY`.
+In PowerShell, from the same folder:
+
+```powershell
+.\install-vks-terminal.ps1 -Files . -Registry REGISTRY
+```
 
 `--registry` changes where the images are pulled from, and nothing else. Every
 `ghcr.io/<owner>/<path>` in `supervisor-service.yaml` becomes `REGISTRY/<path>`, and a digest stays
