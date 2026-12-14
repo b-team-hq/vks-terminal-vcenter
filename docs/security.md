@@ -77,7 +77,10 @@ Programs still running in a pod keep what they read before the user signed out, 
 `install-vks-terminal` signs in as a vCenter administrator. It reads the password without echo, or
 from `VSPHERE_PASSWORD`, which it removes from its environment at once, and gives it to curl
 through a pipe or a file descriptor: never on a command line or in a file. Session IDs stay in
-variables, and it signs its vCenter sessions out when it exits, however it exits.
+variables, and it signs its vCenter sessions out when it exits, however it exits (a `kill -9` or a
+crash leaves them to expire). The Supervisor has no documented way to end the session the installer
+signs in to it with: that session expires on its own, after hours, so run the installer only on a
+machine you trust.
 
 Piped from curl, it runs as one function called on its last line, so a download cut short runs
 nothing, and it reads its questions from the terminal, not from the pipe. It changes nothing until
@@ -110,8 +113,10 @@ applies on the Supervisor is the release's `supervisor-service.yaml`, which name
 by digest. The installer downloads it from its own release and checks it against that release's
 `SHA256SUMS`: both come from GitHub, so the check catches a damaged download, not a changed
 release. Trusting a release is trusting GitHub and whoever can publish to this repository. The
-toolbox image is pinned by digest too, and the installer warns about a `--toolbox-image` without
-one.
+toolbox image is pinned by digest too: the installers refuse a `--toolbox-image` without one, and
+so do the Supervisor Service's values and the server. The server replaces a toolbox pod that runs
+another image, or that reports running another digest, and checks just before it writes a user's
+tokens that the pod is still the one it checked (the same UID).
 
 ## Interfaces it depends on
 
@@ -126,9 +131,17 @@ change them.
   at install; its bundled packages are listed with their licences.
 - GitHub Actions are pinned by commit, and ytt by checksum.
 - A release builds and tests with read-only permissions. Only the job that publishes the image and
-  the release can write, and it runs only podman, ytt and gh, on the image the build job saved.
-- The release's `SHA256SUMS` covers its files. The repository is private, so its builds carry no
-  GitHub attestations.
+  the release can write, and it runs only podman, ytt, imgpkg, gh and GitHub's
+  attest-build-provenance action, on the image the build job saved. The build job runs in the
+  GitHub environment `release`: with a required reviewer set there, nothing builds until they
+  approve the run.
+- The publish job cannot tell a build job's honest image from one a compromised build step
+  replaced: the read-only build keeps a compromised dependency from taking the token, not from
+  changing what it builds. Pinned dependencies and offline builds are what guard that.
+- The release's `SHA256SUMS` covers its files, and the publish job attests the image and those
+  files with GitHub's build provenance: `gh attestation verify oci://IMAGE@DIGEST --repo
+  b-team-hq/vks-terminal-vcenter` (or `gh attestation verify FILE --repo …`) shows that this
+  repository's release workflow published it.
 
 ## Licences and third-party code
 

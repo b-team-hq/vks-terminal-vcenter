@@ -33,10 +33,46 @@ func TestPodName(t *testing.T) {
 
 func TestPod(t *testing.T) {
 	b, _ := json.Marshal(Pod("toolbox-x", "Administrator@vsphere.local", "img:1"))
-	for _, want := range []string{`"automountServiceAccountToken":false`, `"medium":"Memory"`,
+	// No service account token and no service environment variables: kubectl acts only as the user.
+	for _, want := range []string{`"automountServiceAccountToken":false`, `"enableServiceLinks":false`, `"medium":"Memory"`,
 		`"readOnlyRootFilesystem":true`, `"requests":{"cpu":"0","memory":"0"}`, `"` + UserAnnotation + `":"Administrator@vsphere.local"`} {
 		if !bytes.Contains(b, []byte(want)) {
 			t.Errorf("pod lacks %s", want)
+		}
+	}
+}
+
+func TestRunsImage(t *testing.T) {
+	d := func(c byte) string { return "sha256:" + strings.Repeat(string(c), 64) }
+	m := &Manager{Image: "registry.example.com/vks-terminal@" + d('a')}
+	for _, c := range []struct {
+		image, imageID string
+		want           bool
+	}{
+		{m.Image, "", true},
+		{m.Image, "registry.example.com/vks-terminal@" + d('a'), true},
+		{m.Image, "docker-pullable://other.example.com/x@" + d('a'), true},
+		{m.Image, "registry.example.com/vks-terminal@" + d('b'), false},
+		{"registry.example.com/vks-terminal@" + d('b'), "", false},
+		{"registry.example.com/vks-terminal:1.36", "", false},
+	} {
+		var p pod
+		p.Spec.Containers = append(p.Spec.Containers, struct {
+			Image string `json:"image"`
+		}{c.image})
+		p.Status.ContainerStatuses = make([]struct {
+			Ready   bool   `json:"ready"`
+			ImageID string `json:"imageID"`
+			State   struct {
+				Waiting *struct {
+					Reason  string `json:"reason"`
+					Message string `json:"message"`
+				} `json:"waiting"`
+			} `json:"state"`
+		}, 1)
+		p.Status.ContainerStatuses[0].ImageID = c.imageID
+		if got := m.runsImage(&p); got != c.want {
+			t.Errorf("image %s, imageID %s: %v, want %v", c.image, c.imageID, got, c.want)
 		}
 	}
 }

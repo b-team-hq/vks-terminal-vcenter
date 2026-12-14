@@ -8,14 +8,17 @@
 #
 # Two jobs, so that nothing that builds can write:
 #   build    read-only: checks every component as CI does, and builds and tests the server's image
-#            (npm, esbuild and Go run here).
+#            (npm, esbuild and Go run here). It runs in the GitHub environment "release", so a
+#            reviewer set there approves the run before anything builds.
 #   publish  publishes that image as ghcr.io/<owner>/vks-terminal-vcenter/vks-terminal-vcenter:
 #            <version>, renders the Supervisor Service file for it (by digest) with ytt, and makes
 #            the GitHub release with that file, the two installers (bash and PowerShell, their
 #            version stamped in, so that they download that file) and their SHA256SUMS; and pushes
 #            the same files as an imgpkg bundle, vks-terminal-vcenter/release:<version>, whose
 #            ImagesLock lists the server's and the toolbox's images by digest, for a private
-#            registry (docs/air-gap.md). It runs only podman, ytt, imgpkg and gh.
+#            registry (docs/air-gap.md). It attests the image and the release's files with
+#            GitHub's build provenance. It runs only podman, ytt, imgpkg, gh and GitHub's
+#            attest-build-provenance action.
 name: Release
 
 on:
@@ -40,6 +43,8 @@ jobs:
     name: Build
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    # A reviewer on this environment (repository settings) approves a release before it builds.
+    environment: release
     permissions:
       contents: read
     outputs:
@@ -98,6 +103,8 @@ jobs:
     permissions:
       contents: write # the GitHub release
       packages: write # the image
+      id-token: write # the provenance attestations
+      attestations: write
     env:
       VERSION: ${{ needs.build.outputs.version }}
     steps:
@@ -129,6 +136,14 @@ jobs:
           podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$TOKEN"
           podman push --digestfile "$RUNNER_TEMP/digest" "vks-terminal-vcenter:$VERSION" "docker://$REPOSITORY:$VERSION"
           echo "IMAGE=$REPOSITORY@$(cat "$RUNNER_TEMP/digest")" >> "$GITHUB_ENV"
+          echo "DIGEST=$(cat "$RUNNER_TEMP/digest")" >> "$GITHUB_ENV"
+      # GitHub's provenance attestations: gh attestation verify oci://IMAGE@DIGEST --repo OWNER/REPO
+      # (or FILE) shows that this workflow published it, from this tag.
+      - name: Attest the image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REPOSITORY }}
+          subject-digest: ${{ env.DIGEST }}
       - name: Render the Supervisor Service file
         run: |
           make -C supervisor-service release IMAGE="$IMAGE"
@@ -174,6 +189,10 @@ jobs:
           docker logout ghcr.io
           podman logout ghcr.io
           echo "BUNDLE=${REPOSITORY%/*}/release:$VERSION" >> "$GITHUB_ENV"
+      - name: Attest the release's files
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/release/*
       - name: Make the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}

@@ -188,11 +188,9 @@ if [ -z "$mode" ]; then
 fi
 [ -z "$keep_service" ] || [ "$mode" = remove ] || die "--keep-service goes with --remove"
 [ -z "$idle" ] || { [[ $idle =~ ^[0-9]{1,3}$ ]] && [ "$idle" -le 600 ]; } || die "--idle-sign-out takes minutes, 0 to 600"
-case $toolbox_image in
-  '' | *@sha256:*) ;;
-  *) echo "$me: warning: --toolbox-image $toolbox_image has no digest. Users' tokens go into pods of this" \
-    "image, so whoever can move its tag can change them: pin it as IMAGE@sha256:DIGEST." >&2 ;;
-esac
+[ -z "$toolbox_image" ] || [[ $toolbox_image =~ @sha256:[0-9a-f]{64}$ ]] ||
+  die "--toolbox-image $toolbox_image has no digest. Users' tokens go into pods of this image, so whoever" \
+    "can move its tag could change them: pin it as IMAGE@sha256:DIGEST."
 [ -n "$vcenter" ] || vcenter=$(ask_for "vCenter's address (e.g. vcenter.example.com)" "pass --vcenter HOST")
 vcenter=$(printf '%s' "$vcenter" | tr -d '[:space:]'); vcenter=${vcenter#https://}; vcenter=${vcenter%/}
 [[ $vcenter =~ ^[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || die "vCenter's address must be a host name, e.g. vcenter.example.com"

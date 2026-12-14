@@ -4,6 +4,7 @@
 
 #! The service's settings. The install script sets vcenter, supervisor and the optional ones; the
 #! Supervisor sets namespace; the Package sets image (config/image.yaml, which the build adds).
+#@ load("@ytt:regexp", "regexp")
 #@data/values-schema
 ---
 #@schema/desc "The service's vSphere Namespace: the Supervisor sets it"
@@ -32,4 +33,5 @@ requiredPrivilege: Namespaces.Manage
 idleSignOutMinutes: 60
 #! Pinned by digest: every user's tokens go into pods of this image, so a moved tag must not change it.
 #@schema/desc "The image of the users' toolbox pods: a VKS Terminal toolbox image, by digest"
+#@schema/validation ("<repository>@sha256:<digest>", lambda v: regexp.match("^[^@ ]+@sha256:[0-9a-f]{64}$", v))
 toolboxImage: ghcr.io/b-team-hq/vks-terminal/vks-terminal:1.36-0.8.1@sha256:56ff5453fed935f41bdb03ff3016273dfbb74d86b920c2bae137a683af7acddd
