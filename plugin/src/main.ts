@@ -293,9 +293,9 @@ class Page {
     $('user').title = `${info.fullName || info.user} · toolbox pod ${info.pod} · VKS Terminal for vCenter ${info.version}`;
     const until = info.expires ? new Date(info.expires) : undefined;
     $('expires').textContent = until ? `signed in until ${until.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : '';
-    for (const id of ['reconnect', 'signout']) {
-      $<HTMLButtonElement>(id).hidden = !info.signedIn;
-    }
+    $<HTMLButtonElement>('reconnect').hidden = !info.signedIn;
+    // Shown signed out too: it removes any tokens a toolbox pod still holds.
+    $<HTMLButtonElement>('signout').hidden = false;
     $<HTMLButtonElement>('delete').hidden = false;
   }
 
@@ -350,7 +350,7 @@ class Page {
     try {
       this.console.hide();
       this.show(await api<Info>('api/signout'));
-      this.status('Signed out. The toolbox pod and its shell stay, without your tokens once they expire.');
+      this.status('Signed out: your tokens are gone from the server and your toolbox pod. Its shell and files stay.');
       this.askPassword();
     } catch (e) {
       this.status(errorText(e));

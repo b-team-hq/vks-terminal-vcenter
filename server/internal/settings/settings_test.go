@@ -71,3 +71,23 @@ func TestParseBadCA(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+func TestIdleSignOut(t *testing.T) {
+	s, _ := parse(t, valid())
+	if s.IdleSignOut() != DefaultIdleSignOut {
+		t.Errorf("default %s", s.IdleSignOut())
+	}
+	m := valid()
+	m["idleSignOutMinutes"] = 0
+	if s, err := parse(t, m); err != nil || s.IdleSignOut() != 0 {
+		t.Errorf("0: %v %v", s, err)
+	}
+	m["idleSignOutMinutes"] = 15
+	if s, err := parse(t, m); err != nil || s.IdleSignOut().Minutes() != 15 {
+		t.Errorf("15: %v", err)
+	}
+	m["idleSignOutMinutes"] = -1
+	if _, err := parse(t, m); err == nil {
+		t.Error("-1 accepted")
+	}
+}
