@@ -417,7 +417,7 @@ func (a *App) terminal(ws *websocket.Conn) {
 			"Delete toolbox, then Reconnect, to move to the current image (the pod's files and shell are lost).")
 	}
 	st := a.Store.Setup(name)
-	if !pod.Outdated && (st.PodUID != pod.UID || st.Token != tok.Value || time.Since(st.Written) > a.Refresh) {
+	if !pod.Outdated && (st.PodUID != pod.UID || st.Session != tokens.Digest(tok.Value) || time.Since(st.Written) > a.Refresh) {
 		progress("Signing your toolbox in to your vSphere Namespaces and VKS clusters.")
 		// What the pod has already, which a discovery that fails in part keeps.
 		var prev *toolbox.Access
@@ -489,7 +489,12 @@ func (a *App) setup(ctx context.Context, name string, tok wcp.Token, pod toolbox
 		// Not a setup to stand by: the next connection tries again.
 		written = time.Time{}
 	}
-	a.Store.SetSetup(name, tokens.Setup{PodUID: pod.UID, Token: tok.Value, Written: written, Access: access.WithoutTokens()})
+	// A sign-out does not wait for the pod (see signOut) to forget the token: one that came while
+	// the pod was being written has dropped it already, and waits for this to unlock before it
+	// wipes the pod. Recording the setup now would keep what the sign-out forgot.
+	if !a.Store.CommitSetup(name, tok.Value, tokens.Setup{PodUID: pod.UID, Written: written, Access: access.WithoutTokens()}) {
+		return errSignedOut
+	}
 	return nil
 }
 
