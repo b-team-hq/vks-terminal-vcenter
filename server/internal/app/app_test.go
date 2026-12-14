@@ -68,7 +68,7 @@ type fakeToolbox struct {
 func (*fakeToolbox) Ensure(context.Context, string, func(string)) (toolbox.PodInfo, error) {
 	return toolbox.PodInfo{}, errors.New("no pods in this test")
 }
-func (*fakeToolbox) Setup(context.Context, string, []toolbox.File) error { return nil }
+func (*fakeToolbox) Setup(context.Context, toolbox.PodInfo, []toolbox.File) error { return nil }
 func (*fakeToolbox) Shell(context.Context, string, string, int, int) (*websocket.Conn, error) {
 	return nil, errors.New("no pods in this test")
 }

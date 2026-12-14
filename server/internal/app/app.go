@@ -52,7 +52,7 @@ type Supervisor interface {
 // Toolboxes manages the users' toolbox pods (toolbox.Manager).
 type Toolboxes interface {
 	Ensure(ctx context.Context, user string, progress func(string)) (toolbox.PodInfo, error)
-	Setup(ctx context.Context, name string, files []toolbox.File) error
+	Setup(ctx context.Context, pod toolbox.PodInfo, files []toolbox.File) error
 	Shell(ctx context.Context, user, name string, rows, cols int) (*websocket.Conn, error)
 	Wipe(ctx context.Context, user string) error
 	Delete(ctx context.Context, user string) error
@@ -343,7 +343,7 @@ func (a *App) terminal(ws *websocket.Conn) {
 		access := a.access(ctx, tok, progress)
 		files, err := toolbox.Files(access)
 		if err == nil {
-			err = a.Toolbox.Setup(ctx, pod.Name, files)
+			err = a.Toolbox.Setup(ctx, pod, files)
 		}
 		if err != nil {
 			log.Printf("terminal for %s: %v", name, err)

@@ -184,11 +184,9 @@ if [ -z "$mode" ]; then
   info "Installing VKS Terminal for vCenter (--status, --register and --remove do the rest; --help lists every option)"
 fi
 [ -z "$keep_service" ] || [ "$mode" = remove ] || die "--keep-service goes with --remove"
-case $toolbox_image in
-  '' | *@sha256:*) ;;
-  *) echo "$me: warning: --toolbox-image $toolbox_image has no digest. Users' tokens go into pods of this" \
-    "image, so whoever can move its tag can change them: pin it as IMAGE@sha256:DIGEST." >&2 ;;
-esac
+[ -z "$toolbox_image" ] || [[ $toolbox_image =~ @sha256:[0-9a-f]{64}$ ]] ||
+  die "--toolbox-image $toolbox_image has no digest. Users' tokens go into pods of this image, so whoever" \
+    "can move its tag could change them: pin it as IMAGE@sha256:DIGEST."
 [ -n "$vcenter" ] || vcenter=$(ask_for "vCenter's address (e.g. vcenter.example.com)" "pass --vcenter HOST")
 vcenter=$(printf '%s' "$vcenter" | tr -d '[:space:]'); vcenter=${vcenter#https://}; vcenter=${vcenter%/}
 [[ $vcenter =~ ^[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || die "vCenter's address must be a host name, e.g. vcenter.example.com"

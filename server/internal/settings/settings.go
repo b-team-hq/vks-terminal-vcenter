@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 )
 
@@ -63,6 +64,9 @@ func Load(path string) (*Settings, error) {
 	return s, nil
 }
 
+// digestRef is an image reference pinned by digest.
+var digestRef = regexp.MustCompile(`^[^@\s]+@sha256:[0-9a-f]{64}$`)
+
 // Parse reads settings from JSON and checks them.
 func Parse(b []byte) (*Settings, error) {
 	var s Settings
@@ -82,6 +86,11 @@ func Parse(b []byte) (*Settings, error) {
 	}
 	if len(missing) > 0 {
 		return nil, fmt.Errorf("missing %s", strings.Join(sorted(missing), ", "))
+	}
+	// Every user's tokens go into pods of this image, so it must be pinned: a moved tag must not
+	// change what receives them.
+	if !digestRef.MatchString(s.ToolboxImage) {
+		return nil, fmt.Errorf("toolboxImage %s is not pinned by digest (<repository>@sha256:<digest>)", s.ToolboxImage)
 	}
 	if s.RequiredPrivilege == "" {
 		s.RequiredPrivilege = "Namespaces.Manage"
