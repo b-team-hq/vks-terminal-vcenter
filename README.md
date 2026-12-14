@@ -12,6 +12,10 @@ supported Broadcom product: it signs users in through Supervisor APIs that are n
 other clients, which a later vCenter release may change
 ([details](docs/architecture.md#interfaces-it-depends-on)).
 
+> **main and the releases differ.** This README describes `main`, which may be ahead of the latest
+> release. The quickstart commands download the latest *release*: for its instructions, read the
+> README at that release's tag ([releases](https://github.com/b-team-hq/vks-terminal-vcenter/releases)).
+
 ## Quickstart
 
 Needs vCenter 9 with a Supervisor that gives out load balancer addresses and pulls from `ghcr.io`
