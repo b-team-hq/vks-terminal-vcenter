@@ -296,6 +296,22 @@ api() {
 }
 code() { cat "$work/code"; }
 
+# exists PATH: whether vCenter has PATH: yes on 2xx, no on 404. A 429 or 5xx is tried again for two
+# minutes; that or any other answer then ends the run: an error is not proof that something is
+# gone, and what follows (deleting pods, keys and the service) must not run on a guess.
+exists() {
+  local i
+  for i in $(seq 1 12); do
+    if api GET "$1" >/dev/null; then return 0; fi
+    case $(code) in
+      404) return 1 ;;
+      429 | 5??) [ "$i" = 12 ] || sleep 10 ;;
+      *) break ;;
+    esac
+  done
+  die "could not tell whether $1 is there: vCenter answered HTTP $(code) $(head -c 300 "$work/body")"
+}
+
 # vim METHOD [JSON]: ExtensionManager, over VI/JSON.
 vim() {
   local code
@@ -605,8 +621,9 @@ case $mode in
     register_plugin "$installed"
     ;;
   status)
-    if api GET "/vcenter/namespace-management/supervisors/$sup/supervisor-services/$SERVICE_ID" >"$work/svc"; then
-      info "Service: $(jq -r '"\(.config_status), version \(.current_version // "?")"' "$work/svc")"
+    path=/vcenter/namespace-management/supervisors/$sup/supervisor-services/$SERVICE_ID
+    if exists "$path"; then
+      info "Service: $(api GET "$path" | jq -r '"\(.config_status), version \(.current_version // "?")"')"
       supervisor_login
       ns=$(service_namespace)
       [ -z "$ns" ] || note "vSphere Namespace $ns, address $(k "/api/v1/namespaces/$ns/services/vks-terminal-vcenter" | jq -r '.status.loadBalancer.ingress[0].ip // "none"')"
@@ -622,24 +639,29 @@ case $mode in
     if [ -n "$keep_service" ]; then also=''; else also=', then delete the service from vCenter'; fi
     ask "Remove VKS Terminal for vCenter from Supervisor $sup_name: unregister its plugin, delete every user's toolbox pod and uninstall the service$also?" ||
       die "nothing changed"
+    # Whether the service is installed, asked before anything changes: an answer that is neither
+    # "here" nor "not found" stops the run with nothing removed.
+    path=/vcenter/namespace-management/supervisors/$sup/supervisor-services/$SERVICE_ID
+    installed=''
+    if exists "$path"; then installed=1; fi
     ext=$(extension)
     if [ "$ext" != null ]; then
       info "Unregistering the vSphere Client plugin"
       vim UnregisterExtension "$(jq -nc --arg k "$EXTENSION_KEY" '{extensionKey: $k}')" >/dev/null
     fi
-    path=/vcenter/namespace-management/supervisors/$sup/supervisor-services/$SERVICE_ID
-    if api GET "$path" >/dev/null; then
+    if [ -n "$installed" ]; then
       if [ -n "$ns" ]; then
         info "Deleting the toolbox pods in $ns"
         delete_toolboxes "$ns"
       fi
       info "Uninstalling the service from the Supervisor"
       api DELETE "$path" >/dev/null || die "vCenter refused the uninstall: $(head -c 300 "$work/body")"
+      gone=''
       for _ in $(seq 1 90); do
-        api GET "$path" >/dev/null || break
+        if ! exists "$path"; then gone=1; break; fi
         sleep 10
       done
-      ! api GET "$path" >/dev/null || die "the service is still on the Supervisor after 15 minutes"
+      [ -n "$gone" ] || die "the service is still on the Supervisor after 15 minutes"
     fi
     if [ -n "$ns" ]; then
       # The Supervisor keeps the service's vSphere Namespace; the server's own objects go.
@@ -648,7 +670,7 @@ case $mode in
       kdelete "/api/v1/namespaces/$ns/secrets/vks-terminal-vcenter-tls"
       kdelete "/api/v1/namespaces/$ns/configmaps/vks-terminal-vcenter-certificate"
     fi
-    if [ -z "$keep_service" ] && api GET "/vcenter/namespace-management/supervisor-services/$SERVICE_ID" >/dev/null; then
+    if [ -z "$keep_service" ] && exists "/vcenter/namespace-management/supervisor-services/$SERVICE_ID"; then
       info "Deleting the service from vCenter"
       for v in $(api GET "/vcenter/namespace-management/supervisor-services/$SERVICE_ID/versions" | jq -r '.[].version'); do
         api PATCH "/vcenter/namespace-management/supervisor-services/$SERVICE_ID/versions/$v?action=deactivate" >/dev/null || true
