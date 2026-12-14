@@ -120,6 +120,10 @@ class Console {
   private notices: string[] = [];
   private keepalive?: ReturnType<typeof setInterval>;
   private resizeTimer?: ReturnType<typeof setTimeout>;
+  /** The reconnection after a dropped connection, while it waits. */
+  private retryTimer?: ReturnType<typeof setTimeout>;
+  /** Counts connection attempts: each connect, and each close, starts a new one. */
+  private attempt = 0;
 
   constructor(
     private readonly el: HTMLElement,
@@ -148,6 +152,8 @@ class Console {
   /** Opens a connection to the user's shell, at the terminal's size. */
   async connect(): Promise<void> {
     this.close();
+    // This attempt, until another (or close) starts: a ticket that comes back later is dropped.
+    const attempt = this.attempt;
     this.el.hidden = false;
     this.fit.fit();
     this.notices = [];
@@ -156,8 +162,13 @@ class Console {
     try {
       ticket = (await api<{ ticket: string }>('api/ticket')).ticket;
     } catch (e) {
-      this.ended(errorText(e), e instanceof ApiError ? e.code : '');
+      if (attempt === this.attempt) {
+        this.ended(errorText(e), e instanceof ApiError ? e.code : '');
+      }
       return;
+    }
+    if (attempt !== this.attempt) {
+      return; // superseded while the ticket was on its way
     }
     const { rows, cols } = this.term;
     this.size = `${rows}x${cols}`;
@@ -208,7 +219,7 @@ class Console {
         // A dropped connection (a sleeping laptop, a proxy) goes back to the same shell.
         this.retries = Date.now() - this.openedAt > 60_000 ? 1 : this.retries + 1;
         this.term.write('\r\n\x1b[2mThe connection dropped: reconnecting.\x1b[0m\r\n');
-        setTimeout(() => void this.connect(), 1000 * this.retries);
+        this.retryTimer = setTimeout(() => void this.connect(), 1000 * this.retries);
       } else if (was || this.ws) {
         this.ended('The connection closed.', '');
       }
@@ -237,8 +248,13 @@ class Console {
     clearInterval(this.keepalive);
   }
 
-  /** Closes the connection; the shell goes on in the pod. */
+  /**
+   * Closes the connection, and drops an attempt or a retry still under way; the shell goes on in
+   * the pod.
+   */
   close(): void {
+    this.attempt++;
+    clearTimeout(this.retryTimer);
     const ws = this.ws;
     this.ws = undefined;
     this.stop();
