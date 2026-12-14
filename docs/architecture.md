@@ -63,6 +63,9 @@ every tab), and removes the tokens from the user's toolbox pod (the setup script
 Programs still running in the pod keep what they had read. A setup and a sign-out of the same user
 take turns: a terminal that read the token before the sign-out finds it gone when its turn comes,
 and writes nothing, so a sign-out cannot be undone by a connection that was opening at the time.
+A setup that was already writing when the user signed out finishes first, records nothing, and is
+then wiped by the sign-out. The server remembers a pod's setup by a digest of the token, never the
+token itself.
 
 **Idle sign-out.** A user who has neither opened a terminal nor typed in one for
 `idleSignOutMinutes` (60 unless set; 0 turns it off) is signed out the same way: the server checks

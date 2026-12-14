@@ -9,7 +9,9 @@ package tokens
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"strings"
 	"sync"
 	"time"
@@ -60,8 +62,10 @@ type ticket struct {
 
 // Setup records what a user's toolbox pod was last given.
 type Setup struct {
-	PodUID  string
-	Token   string // the Supervisor token it was made from
+	PodUID string
+	// Session is the Digest of the Supervisor token it was made from: the store keeps no second
+	// copy of the token.
+	Session string
 	Written time.Time
 	// Access is what the pod's kubeconfig names, without the tokens: a later setup that cannot
 	// read some of it keeps those entries, and the pod's tokens for them.
@@ -219,11 +223,32 @@ func (s *Store) Setup(name string) Setup {
 	return Setup{}
 }
 
+// Digest names a Supervisor token without holding it, for Setup.Session.
+func Digest(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
 // SetSetup records what the user's pod was given.
 func (s *Store) SetSetup(name string, st Setup) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.entry(name).setup = st
+}
+
+// CommitSetup records what the user's pod was given from token, only if token is still the user's
+// current token: a sign-out (or a new sign-in) since the setup read it keeps the setup from being
+// recorded. It reports whether it recorded it.
+func (s *Store) CommitSetup(name, token string, st Setup) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u := s.users[key(name)]
+	if u == nil || token == "" || u.token.Value != token {
+		return false
+	}
+	st.Session = Digest(token)
+	u.setup = st
+	return true
 }
 
 // Ticket issues a one-time ticket for a user's terminal connection.

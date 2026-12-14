@@ -69,6 +69,8 @@ type fakeToolbox struct {
 	wiped   []string
 	wipeErr error
 	users   []string
+	// writing, if set, is called while a setup writes into the pod.
+	writing func()
 }
 
 func (f *fakeToolbox) Users(context.Context) ([]string, error) { return f.users, nil }
@@ -76,7 +78,12 @@ func (f *fakeToolbox) Users(context.Context) ([]string, error) { return f.users,
 func (*fakeToolbox) Ensure(context.Context, string, func(string)) (toolbox.PodInfo, error) {
 	return toolbox.PodInfo{}, errors.New("no pods in this test")
 }
-func (*fakeToolbox) Setup(context.Context, toolbox.PodInfo, []toolbox.File) error { return nil }
+func (f *fakeToolbox) Setup(context.Context, toolbox.PodInfo, []toolbox.File) error {
+	if f.writing != nil {
+		f.writing()
+	}
+	return nil
+}
 func (*fakeToolbox) Shell(context.Context, string, string, int, int) (*websocket.Conn, error) {
 	return nil, errors.New("no pods in this test")
 }
@@ -320,7 +327,7 @@ func TestSignOutDuringSetup(t *testing.T) {
 	if err := a.setup(context.Background(), user, tok, toolbox.PodInfo{Name: "p", UID: "u"}, nil, toolbox.Access{}, true); !errors.Is(err, errSignedOut) {
 		t.Errorf("setup after sign-out: %v", err)
 	}
-	if st := a.Store.Setup(user); st.Token != "" {
+	if st := a.Store.Setup(user); st.Session != "" {
 		t.Errorf("setup recorded after sign-out: %+v", st)
 	}
 	// Signed in again with a new token: the old one is not written either.
@@ -330,6 +337,54 @@ func TestSignOutDuringSetup(t *testing.T) {
 	}
 	if err := a.setup(context.Background(), user, tok, toolbox.PodInfo{UID: "u"}, nil, toolbox.Access{}, true); err != nil {
 		t.Errorf("setup with the current token: %v", err)
+	}
+}
+
+// TestSignOutWhileSetupWrites signs out while a setup is writing the pod: the sign-out waits for
+// it, then wipes the pod once, and the server keeps nothing of the setup (V01).
+func TestSignOutWhileSetupWrites(t *testing.T) {
+	a := newApp("Administrator@vsphere.local")
+	tb := a.Toolbox.(*fakeToolbox)
+	h := a.Handler()
+	user := "Administrator@vsphere.local"
+	call(t, h, "/api/signin", session, signinBody(password))
+	tok, _ := a.Store.Get(user)
+	writing, release := make(chan struct{}), make(chan struct{})
+	tb.writing = func() { close(writing); <-release }
+	setupDone := make(chan error, 1)
+	go func() {
+		setupDone <- a.setup(context.Background(), user, tok, toolbox.PodInfo{Name: "p", UID: "u"}, nil, toolbox.Access{}, true)
+	}()
+	<-writing
+	tb.writing = nil
+	signedOut := make(chan struct{})
+	go func() {
+		call(t, h, "/api/signout", session, "")
+		close(signedOut)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	if err := <-setupDone; !errors.Is(err, errSignedOut) {
+		t.Errorf("setup that finished after a sign-out: %v", err)
+	}
+	<-signedOut
+	if _, ok := a.Store.Get(user); ok {
+		t.Error("still signed in")
+	}
+	if st := a.Store.Setup(user); st.PodUID != "" || st.Session != "" || !st.Written.IsZero() {
+		t.Errorf("the server kept the setup: %+v", st)
+	}
+	if len(tb.wiped) != 1 {
+		t.Errorf("wiped %v, want once", tb.wiped)
+	}
+	// A new sign-in's setup is recorded.
+	call(t, h, "/api/signin", session, signinBody(password))
+	tok, _ = a.Store.Get(user)
+	if err := a.setup(context.Background(), user, tok, toolbox.PodInfo{Name: "p", UID: "u"}, nil, toolbox.Access{}, true); err != nil {
+		t.Fatalf("setup after signing in again: %v", err)
+	}
+	if st := a.Store.Setup(user); st.PodUID != "u" || st.Session != tokens.Digest(tok.Value) || strings.Contains(fmt.Sprintf("%+v", st), tok.Value) {
+		t.Errorf("setup after signing in again: %+v", st)
 	}
 }
 
