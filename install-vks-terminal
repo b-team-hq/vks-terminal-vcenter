@@ -59,6 +59,10 @@ usage: install-vks-terminal [options] [--install]
   --toolbox-image IMAGE   the users' toolbox image, by digest (default: the service's)
   --idle-sign-out MINUTES sign out a user who has not opened a terminal or typed in one for this
                           long, removing their tokens from their toolbox pod; 0 never (default 60)
+  --reset-settings        on an upgrade, use only this run's options and the new version's defaults
+                          (without it, --vcenter-address, --privilege, --idle-sign-out and a
+                          --toolbox-image from another repository, given at the last install or
+                          upgrade, are kept unless given again)
   --yes                   answer yes to every question, except whether to trust a CA
 EOF
 }
@@ -155,7 +159,7 @@ trust() {
 token_ok() { [[ $1 =~ ^[A-Za-z0-9._~+/=-]+$ ]]; }
 # --- Options --------------------------------------------------------------------------------------
 vcenter=; supervisor=; user=${VSPHERE_USER:-}; password=${VSPHERE_PASSWORD:-}; ca=; files=; registry=; mode=; yes=
-vc_address=; privilege=; toolbox_image=; idle=; keep_service=
+vc_address=; privilege=; toolbox_image=; idle=; keep_service=; reset_settings=
 unset VSPHERE_PASSWORD   # nothing this runs needs it
 resolves=(); curlopts=(--proto '=https')
 need() { if [ -z "$2" ] || [ "$2" = - ]; then die "$1 needs a value"; fi; }
@@ -174,6 +178,7 @@ while [ $# -gt 0 ]; do
     --toolbox-image) need "$1" "${2:-}"; toolbox_image=$2; shift ;;
     --idle-sign-out) need "$1" "${2:-}"; idle=$2; shift ;;
     --keep-service) keep_service=1 ;;
+    --reset-settings) reset_settings=1 ;;
     --install | --register | --status | --remove) choose "${1#--}" ;;
     --yes) yes=1 ;;
     -h | --help) usage; exit 0 ;;
@@ -187,6 +192,7 @@ if [ -z "$mode" ]; then
   info "Installing VKS Terminal for vCenter (--status, --register and --remove do the rest; --help lists every option)"
 fi
 [ -z "$keep_service" ] || [ "$mode" = remove ] || die "--keep-service goes with --remove"
+[ -z "$reset_settings" ] || [ "$mode" = install ] || die "--reset-settings goes with --install"
 [ -z "$idle" ] || { [[ $idle =~ ^[0-9]{1,3}$ ]] && [ "$idle" -le 600 ]; } || die "--idle-sign-out takes minutes, 0 to 600"
 [ -z "$toolbox_image" ] || [[ $toolbox_image =~ @sha256:[0-9a-f]{64}$ ]] ||
   die "--toolbox-image $toolbox_image has no digest. Users' tokens go into pods of this image, so whoever" \
@@ -473,6 +479,67 @@ service_config() {
     + (if $idle != "" then {idleSignOutMinutes: ($idle | tonumber)} else {} end)' | b64
 }
 
+# package_default KEY: the default of a top-level setting in the Supervisor Service file.
+package_default() {
+  sed -n "s/^ *$1: *//p" "$package" | head -n 1 | sed -E "s/^\"(.*)\"\$/\1/; s/^'(.*)'\$/\1/"
+}
+
+# installed_setting KEY: a setting in $work/installed (the configuration vCenter recorded for the
+# installed service, JSON as this script sends it, or YAML): requiredPrivilege, toolboxImage,
+# idleSignOutMinutes or vcenter.address. Nothing if it has none.
+installed_setting() {
+  local f=$work/installed
+  if jq -e 'type == "object"' "$f" >/dev/null 2>&1; then
+    jq -r --arg k "$1" 'getpath($k | split(".")) // empty | tostring' "$f"
+  else
+    case $1 in
+      vcenter.address) awk '/^vcenter:/ { v = 1; next } /^[^ #]/ { v = 0 } v && /^ +address:/ { sub(/^ +address: */, ""); print; exit }' "$f" ;;
+      *) sed -n "s/^$1: *//p" "$f" | head -n 1 ;;
+    esac | sed -E "s/^\"(.*)\"\$/\1/; s/^'(.*)'\$/\1/"
+  fi
+}
+
+# keep_settings: on an upgrade, the settings given at the last install or upgrade that this run does
+# not give again are kept, rather than reset to the new version's defaults without a word. The
+# toolbox image is kept only if it comes from another repository than the new version's: one from
+# the same repository may be the last version's default, so it moves, after asking.
+keep_settings() {
+  local path=/vcenter/namespace-management/supervisors/$sup/supervisor-services/$SERVICE_ID v d
+  if ! api GET "$path" >"$work/record"; then
+    [ "$(code)" = 404 ] || die "reading the service on the Supervisor: HTTP $(code) $(head -c 300 "$work/body")"
+    return 0 # not installed: a first install
+  fi
+  [ -z "$reset_settings" ] || { note "--reset-settings: this run's options and the new version's defaults only"; return 0; }
+  jq -r '.yaml_service_config // empty' "$work/record" | openssl base64 -d -A >"$work/installed" 2>/dev/null || return 0
+  [ -s "$work/installed" ] || return 0
+  if [ -z "$vc_address" ] && v=$(installed_setting vcenter.address) && [ -n "$v" ] && [ "$v" != null ]; then
+    vc_address=$v
+    note "keeping --vcenter-address $v from the last install (--reset-settings drops it)"
+  fi
+  d=$(package_default requiredPrivilege)
+  if [ -z "$privilege" ] && v=$(installed_setting requiredPrivilege) && [ -n "$v" ] && [ "$v" != "$d" ]; then
+    privilege=$v
+    note "keeping --privilege $v from the last install (this version's default: $d)"
+  fi
+  d=$(package_default idleSignOutMinutes)
+  if [ -z "$idle" ] && v=$(installed_setting idleSignOutMinutes) && [[ $v =~ ^[0-9]{1,3}$ ]] && [ "$v" != "$d" ]; then
+    idle=$v
+    note "keeping --idle-sign-out $v from the last install (this version's default: $d)"
+  fi
+  d=$(package_default toolboxImage)
+  if [ -z "$toolbox_image" ] && v=$(installed_setting toolboxImage) && [[ $v =~ @sha256:[0-9a-f]{64}$ ]] && [ "$v" != "$d" ]; then
+    if [ "${v%%[:@]*}" != "${d%%[:@]*}" ]; then
+      toolbox_image=$v
+      note "keeping --toolbox-image $v from the last install (this version's default: $d)"
+    elif ask "The users' toolbox image is $v. Move it to this version's $d? (Pass --toolbox-image to choose.)"; then
+      note "moving the users' toolbox image from $v to $d"
+    else
+      toolbox_image=$v
+      note "keeping --toolbox-image $v"
+    fi
+  fi
+}
+
 install_service() {
   local version=$1 config path try
   config=$(service_config)
@@ -600,6 +667,7 @@ trusted_roots
 case $mode in
   install)
     note "VKS Terminal for vCenter is not signed by Broadcom: vCenter installs it as an unverified Supervisor Service."
+    keep_settings
     ask "Install VKS Terminal for vCenter $service_version on Supervisor $sup_name, and register its plugin in vCenter $vcenter?" ||
       die "nothing changed"
     add_service "$service_version"

@@ -80,6 +80,8 @@ jobs:
         run: |
           shellcheck install-vks-terminal
           bash install-vks-terminal --help > /dev/null
+          out=$(bash install-vks-terminal --status --reset-settings </dev/null 2>&1) && exit 1
+          grep -q -- '--reset-settings goes with --install' <<<"$out"
           # The release can stamp its version in (release.yml).
           grep -qx 'release_version=1.2.3' <(sed 's/^release_version=$/release_version=1.2.3/' install-vks-terminal)
           pwsh -NoProfile -File install-vks-terminal.ps1 -Help > /dev/null
@@ -109,6 +111,7 @@ jobs:
             expect $ps 0 '^usage: install-vks-terminal\.ps1' -Help
             expect $ps 1 "parameter name 'Bogus'" -Bogus
             expect $ps 1 'one of -Install, -Register' -Status -Remove
+            expect $ps 1 '-ResetSettings goes with -Install' -Status -ResetSettings
             # Without a console it asks nothing: it says what to pass instead.
             expect $ps 1 'pass -VCenter HOST, or run this in a console' -Status
             # Nothing listens there, so it gets no certificate to check.

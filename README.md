@@ -70,6 +70,13 @@ check before trusting it. Then, once you say yes, it:
 upgrade, run the new release's installer. vCenter upgrades a service only to a newer version: to go
 back, remove it first.
 
+An upgrade keeps the settings given at the last install or upgrade that it is not given again:
+`--vcenter-address`, `--privilege`, `--idle-sign-out`, and a `--toolbox-image` from another
+repository than the release's (a private one, say). It says which it keeps. A toolbox image from
+the release's own repository may be the last release's default, so the installer asks whether to
+move it to the new release's (with `--yes`, it does). Pass an option again to change it, or
+`--reset-settings` to start from the new release's defaults.
+
 Piped from curl, options go after `bash -s --`, for example `bash -s -- --status`; `--help` lists
 them. In PowerShell they are the same, spelled `-Status`, `-VCenter HOST` and so on, and passed to
 the downloaded script this way:
