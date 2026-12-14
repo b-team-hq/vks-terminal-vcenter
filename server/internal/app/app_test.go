@@ -9,11 +9,14 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sort"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -22,6 +25,7 @@ import (
 	"golang.org/x/net/websocket"
 
 	"github.com/b-team-hq/vks-terminal-vcenter/server/internal/identity"
+	"github.com/b-team-hq/vks-terminal-vcenter/server/internal/kube"
 	"github.com/b-team-hq/vks-terminal-vcenter/server/internal/tokens"
 	"github.com/b-team-hq/vks-terminal-vcenter/server/internal/toolbox"
 	"github.com/b-team-hq/vks-terminal-vcenter/server/internal/wcp"
@@ -211,6 +215,100 @@ func TestSystemNamespace(t *testing.T) {
 	}
 }
 
+// discovery is a Supervisor whose vSphere Namespace list and clusters fail on demand.
+type discovery struct {
+	nsErr      error
+	clusterErr map[string]error // by <namespace>/<name>
+}
+
+func (discovery) Login(context.Context, string, []byte) (wcp.Token, error) {
+	return wcp.Token{}, errors.New("no sign-in in this test")
+}
+
+func (d discovery) Cluster(_ context.Context, _ wcp.Token, ns, name string) (wcp.Cluster, error) {
+	if err := d.clusterErr[ns+"/"+name]; err != nil {
+		return wcp.Cluster{}, err
+	}
+	return wcp.Cluster{Server: "https://" + name + ":6443", CA: []byte(name + "-ca"),
+		Token: wcp.Token{Value: name + "-token"}}, nil
+}
+
+func (d discovery) Namespaces(context.Context, wcp.Token) ([]string, error) {
+	if d.nsErr != nil {
+		return nil, d.nsErr
+	}
+	return []string{"ns1", "ns2", "ns3", "svc-x"}, nil
+}
+
+// TestAccess checks that only an answer drops a context: what cannot be read is kept.
+func TestAccess(t *testing.T) {
+	// The Supervisor's API: ns1 has cluster a, ns2 fails, ns3 is forbidden.
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/apis/cluster.x-k8s.io/v1beta1/namespaces/ns1/clusters":
+			w.Write([]byte(`{"items":[{"metadata":{"name":"a"}}]}`))
+		case "/apis/cluster.x-k8s.io/v1beta1/namespaces/ns3/clusters":
+			http.Error(w, `{"kind":"Status","code":403}`, http.StatusForbidden)
+		default:
+			http.Error(w, `{"kind":"Status","code":500}`, http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	k, err := kube.New(srv.URL, ca, func() (string, error) { return "sa", nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	sv := wcp.Token{Value: "sv-token"}
+	prev := toolbox.Access{
+		Namespaces: []string{"ns1", "ns2", "old"},
+		Clusters: []toolbox.Cluster{
+			{Namespace: "ns1", Name: "a"}, {Namespace: "ns2", Name: "b"},
+			{Namespace: "ns3", Name: "c"}, {Namespace: "old", Name: "d"},
+		},
+	}
+	names := func(acc toolbox.Access) string {
+		var out []string
+		for _, c := range acc.Clusters {
+			out = append(out, fmt.Sprintf("%s/%s:%s:%v", c.Namespace, c.Name, c.Token, c.KeepToken))
+		}
+		sort.Strings(out)
+		return strings.Join(acc.Namespaces, ",") + " " + strings.Join(out, " ")
+	}
+	run := func(d discovery, prev *toolbox.Access) (toolbox.Access, bool, []string) {
+		var notices []string
+		a := &App{WCP: d, Kube: k}
+		acc, complete := a.access(context.Background(), sv, prev, func(s string) { notices = append(notices, s) })
+		return acc, complete, notices
+	}
+
+	// ns2's clusters cannot be listed: its cluster b is kept with the pod's token. ns3's are
+	// forbidden and old is no longer listed: c and d go.
+	acc, complete, notices := run(discovery{}, &prev)
+	if got := names(acc); got != "ns1,ns2,ns3 ns1/a:a-token:false ns2/b::true" || complete || len(notices) != 1 {
+		t.Errorf("got %s, complete %v, notices %q", got, complete, notices)
+	}
+	// Without a pod to keep anything in, nothing is kept.
+	acc, _, _ = run(discovery{}, nil)
+	if got := names(acc); got != "ns1,ns2,ns3 ns1/a:a-token:false" {
+		t.Errorf("without prev: %s", got)
+	}
+	// Cluster a's token cannot be had: a is kept.
+	acc, complete, _ = run(discovery{clusterErr: map[string]error{"ns1/a": errors.New("timeout")}}, &prev)
+	if got := names(acc); got != "ns1,ns2,ns3 ns1/a::true ns2/b::true" || complete {
+		t.Errorf("failed cluster: %s, complete %v", got, complete)
+	}
+	// The vSphere Namespaces cannot be listed: everything is kept.
+	acc, complete, notices = run(discovery{nsErr: errors.New("503")}, &prev)
+	if got := names(acc); got != "ns1,ns2,old ns1/a::true ns2/b::true ns3/c::true old/d::true" || complete ||
+		len(notices) != 1 || !strings.Contains(notices[0], "kept") {
+		t.Errorf("failed list: %s, complete %v, notices %q", got, complete, notices)
+	}
+	if acc.Supervisor.Token != "sv-token" {
+		t.Error("the supervisor token was not given")
+	}
+}
+
 func TestSignOutDuringSetup(t *testing.T) {
 	a := newApp("Administrator@vsphere.local")
 	h := a.Handler()
@@ -219,7 +317,7 @@ func TestSignOutDuringSetup(t *testing.T) {
 	tok, _ := a.Store.Get(user)
 	// A terminal read the token, then the user signed out before its setup wrote it.
 	call(t, h, "/api/signout", session, "")
-	if err := a.setup(context.Background(), user, tok, toolbox.PodInfo{Name: "p", UID: "u"}, nil); !errors.Is(err, errSignedOut) {
+	if err := a.setup(context.Background(), user, tok, toolbox.PodInfo{Name: "p", UID: "u"}, nil, toolbox.Access{}, true); !errors.Is(err, errSignedOut) {
 		t.Errorf("setup after sign-out: %v", err)
 	}
 	if st := a.Store.Setup(user); st.Token != "" {
@@ -227,10 +325,10 @@ func TestSignOutDuringSetup(t *testing.T) {
 	}
 	// Signed in again with a new token: the old one is not written either.
 	call(t, h, "/api/signin", session, signinBody(password))
-	if err := a.setup(context.Background(), user, wcp.Token{Value: "older"}, toolbox.PodInfo{}, nil); !errors.Is(err, errSignedOut) {
+	if err := a.setup(context.Background(), user, wcp.Token{Value: "older"}, toolbox.PodInfo{}, nil, toolbox.Access{}, true); !errors.Is(err, errSignedOut) {
 		t.Errorf("setup with a replaced token: %v", err)
 	}
-	if err := a.setup(context.Background(), user, tok, toolbox.PodInfo{UID: "u"}, nil); err != nil {
+	if err := a.setup(context.Background(), user, tok, toolbox.PodInfo{UID: "u"}, nil, toolbox.Access{}, true); err != nil {
 		t.Errorf("setup with the current token: %v", err)
 	}
 }

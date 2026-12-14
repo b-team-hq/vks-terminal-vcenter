@@ -114,8 +114,9 @@ by digest. The installer downloads it from its own release and checks it against
 `SHA256SUMS`: both come from GitHub, so the check catches a damaged download, not a changed
 release. Trusting a release is trusting GitHub and whoever can publish to this repository. The
 toolbox image is pinned by digest too: the installers refuse a `--toolbox-image` without one, and
-so do the Supervisor Service's values and the server. The server replaces a toolbox pod whose spec
-names another image, and checks just before it writes a user's tokens that the pod is still the
+so do the Supervisor Service's values and the server. A toolbox pod whose spec names another image (one made
+before an upgrade) gets none of the user's tokens: it is kept, so that the user does not lose its
+files and shell unasked, and opens without them until the user deletes it. The server checks just before it writes a user's tokens that the pod is still the
 one it checked (the same UID). It also compares the digest a pod reports running, but a vSphere
 Pod reports none: its `imageID` is not a digest (on VCF 9.1 it reads like
 `vks-terminal-5345aed…-v28253`), so on a Supervisor the spec's image is what is checked.

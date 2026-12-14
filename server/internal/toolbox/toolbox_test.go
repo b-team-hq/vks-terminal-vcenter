@@ -74,6 +74,11 @@ func TestRunsImage(t *testing.T) {
 		if got := m.runsImage(&p); got != c.want {
 			t.Errorf("image %s, imageID %s: %v, want %v", c.image, c.imageID, got, c.want)
 		}
+		// A pod made for another image is kept as outdated; one whose spec names the image but
+		// that ran another digest is not outdated, and is replaced.
+		if got := outdated(&p, m.Image); got != (c.image != m.Image) {
+			t.Errorf("image %s: outdated %v", c.image, got)
+		}
 	}
 }
 
@@ -106,11 +111,15 @@ func TestFiles(t *testing.T) {
 		got[f.Name] = string(f.Data)
 		names = append(names, f.Name)
 	}
-	if strings.Join(names, " ") != "supervisor-token supervisor-ca.crt cluster-0-token cluster-0-ca.crt cluster-1-token cluster-1-ca.crt kubeconfig" {
+	a, b := clusterFile("ns1", "a"), clusterFile("ns2", "b")
+	if strings.Join(names, " ") != "supervisor-token supervisor-ca.crt "+a+"-token "+a+"-ca.crt "+b+"-token "+b+"-ca.crt kubeconfig" {
 		t.Fatalf("files %v", names)
 	}
-	if got["cluster-0-token"] != "a-token" || got["cluster-1-ca.crt"] != "b-ca" {
-		t.Error("clusters are not in name order")
+	if got[a+"-token"] != "a-token" || got[b+"-ca.crt"] != "b-ca" {
+		t.Error("a cluster's files do not hold its token and CA")
+	}
+	if clusterFile("ns1", "a") == clusterFile("ns1a", "") || !strings.HasPrefix(a, "cluster-") {
+		t.Errorf("cluster file names %s, %s", a, clusterFile("ns1a", ""))
 	}
 	kc := got["kubeconfig"]
 	for _, secret := range []string{"sv-token", "a-token", "b-token"} {
@@ -139,7 +148,7 @@ func TestFiles(t *testing.T) {
 	if strings.Join(contexts, " ") != "supervisor ns1 ns2 ns1/a ns2/b" || cfg.Current != "supervisor" {
 		t.Errorf("contexts %v, current %s", contexts, cfg.Current)
 	}
-	if cfg.Users[1].User["tokenFile"] != State+"/cluster-0-token" {
+	if cfg.Users[1].User["tokenFile"] != State+"/"+a+"-token" {
 		t.Errorf("users %+v", cfg.Users)
 	}
 	one := access()
@@ -147,6 +156,28 @@ func TestFiles(t *testing.T) {
 	files, _ = Files(one)
 	if !strings.Contains(string(files[len(files)-1].Data), `"current-context": "ns2/b"`) {
 		t.Error("with one cluster, its context is not the current one")
+	}
+}
+
+func TestFilesKeep(t *testing.T) {
+	acc := access()
+	acc.Clusters[0].Token, acc.Clusters[0].KeepToken = "", true
+	files, err := Files(acc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keep := clusterFile("ns2", "b") + "-token"
+	for _, f := range files {
+		if f.Keep != (f.Name == keep) {
+			t.Errorf("%s: keep %v", f.Name, f.Keep)
+		}
+	}
+	if in := string(SetupInput(files)); !strings.Contains(in, keep+"\n-\n") {
+		t.Errorf("the setup input does not keep %s:\n%s", keep, in)
+	}
+	w := acc.WithoutTokens()
+	if w.Supervisor.Token != "" || w.Clusters[1].Token != "" || w.Clusters[0].KeepToken || acc.Clusters[1].Token != "a-token" {
+		t.Errorf("WithoutTokens: %+v (from %+v)", w, acc)
 	}
 }
 
@@ -190,6 +221,36 @@ func TestSetupScript(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(state, "ca-certificates.crt")); err != nil {
 		t.Error("the toolbox's own file was removed")
+	}
+	// A later setup that could read cluster ns1/a but not ns2/b: b's token is kept, a's replaced.
+	partial := access()
+	partial.Clusters[0].Token, partial.Clusters[0].KeepToken = "", true // ns2/b
+	partial.Clusters[1].Token = "a-token-2"
+	files2, _ := Files(partial)
+	if out, err := run(SetupInput(files2)); err != nil || strings.TrimSpace(out) != "done" {
+		t.Fatalf("partial setup: %v %s", err, out)
+	}
+	if b, _ := os.ReadFile(filepath.Join(state, clusterFile("ns2", "b")+"-token")); string(b) != "b-token" {
+		t.Errorf("the kept token is %q", b)
+	}
+	if b, _ := os.ReadFile(filepath.Join(state, clusterFile("ns1", "a")+"-token")); string(b) != "a-token-2" {
+		t.Errorf("the new token is %q", b)
+	}
+	// Then ns2/b is gone: its files go.
+	gone := access()
+	gone.Clusters = gone.Clusters[1:] // ns1/a only
+	files3, _ := Files(gone)
+	if out, err := run(SetupInput(files3)); err != nil || strings.TrimSpace(out) != "done" {
+		t.Fatalf("setup: %v %s", err, out)
+	}
+	if left, _ := filepath.Glob(filepath.Join(state, clusterFile("ns2", "b")+"-*")); len(left) != 0 {
+		t.Errorf("the files of a cluster that is gone were kept: %v", left)
+	}
+	if out, err := run([]byte("1\nkubeconfig\n-\n")); err == nil || !strings.Contains(out, "cannot be kept") {
+		t.Errorf("kept the kubeconfig: %v %s", err, out)
+	}
+	if out, err := run([]byte("1\ncluster-../x-token\nZm9v\n")); err == nil || !strings.Contains(out, "unexpected file") {
+		t.Errorf("accepted a cluster file outside the state folder: %v %s", err, out)
 	}
 	if out, err := run([]byte("1\n../escape\nZm9v\n")); err == nil || !strings.Contains(out, "unexpected file") {
 		t.Errorf("accepted a file outside the state folder: %v %s", err, out)

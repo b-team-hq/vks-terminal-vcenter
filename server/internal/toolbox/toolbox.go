@@ -160,6 +160,28 @@ type Endpoint struct {
 type Cluster struct {
 	Namespace, Name string
 	Endpoint
+	// KeepToken keeps the token the pod already has for the cluster (Token is empty): the cluster
+	// could not be read this time, which does not mean that it is gone.
+	KeepToken bool
+}
+
+// WithoutTokens is a copy of a without any token, for remembering what a pod was given.
+func (a Access) WithoutTokens() Access {
+	a.Supervisor.Token = ""
+	a.Namespaces = append([]string(nil), a.Namespaces...)
+	a.Clusters = append([]Cluster(nil), a.Clusters...)
+	for i := range a.Clusters {
+		a.Clusters[i].Token = ""
+		a.Clusters[i].KeepToken = false
+	}
+	return a
+}
+
+// clusterFile is the start of the names of a cluster's files in State: cluster-<hash>, after the
+// cluster's vSphere Namespace and name, so that a name always means the same cluster.
+func clusterFile(namespace, name string) string {
+	sum := sha256.Sum256([]byte(namespace + "/" + name))
+	return "cluster-" + hex.EncodeToString(sum[:])[:16]
 }
 
 // Access is everything the user's kubeconfig names.
@@ -169,21 +191,25 @@ type Access struct {
 	Clusters   []Cluster
 }
 
-// File is a file the setup writes in the pod: Name is a file in State, or "kubeconfig".
+// File is a file the setup writes in the pod: Name is a file in State, or "kubeconfig". With Keep,
+// the setup keeps the pod's file of that name as it is (and Data is empty).
 type File struct {
 	Name string
 	Data []byte
+	Keep bool
 }
 
 // Files are the files that give the pod the user's access: the tokens and CAs in State, and a
 // kubeconfig that names them (it holds no token itself).
 //
 // Contexts: "supervisor" (the Supervisor, no namespace), one per vSphere Namespace, named after
-// it, and one per VKS cluster, named <vSphere Namespace>/<cluster>.
+// it, and one per VKS cluster, named <vSphere Namespace>/<cluster>. A cluster's files are named
+// after it (clusterFile), not after its place in the list, so that a kubectl that reads the
+// kubeconfig while the setup replaces it never pairs one cluster's address with another's token.
 func Files(a Access) ([]File, error) {
 	files := []File{
-		{"supervisor-token", []byte(a.Supervisor.Token)},
-		{"supervisor-ca.crt", a.Supervisor.CA},
+		{Name: "supervisor-token", Data: []byte(a.Supervisor.Token)},
+		{Name: "supervisor-ca.crt", Data: a.Supervisor.CA},
 	}
 	type entry = map[string]any
 	clusters := []entry{{"name": "supervisor", "cluster": entry{
@@ -197,10 +223,15 @@ func Files(a Access) ([]File, error) {
 	}
 	cl := append([]Cluster(nil), a.Clusters...)
 	sort.Slice(cl, func(i, j int) bool { return cl[i].Namespace+"/"+cl[i].Name < cl[j].Namespace+"/"+cl[j].Name })
-	for i, c := range cl {
+	for _, c := range cl {
 		name := c.Namespace + "/" + c.Name
-		token, ca := fmt.Sprintf("cluster-%d-token", i), fmt.Sprintf("cluster-%d-ca.crt", i)
-		files = append(files, File{token, []byte(c.Token)}, File{ca, c.CA})
+		token, ca := clusterFile(c.Namespace, c.Name)+"-token", clusterFile(c.Namespace, c.Name)+"-ca.crt"
+		if c.KeepToken {
+			files = append(files, File{Name: token, Keep: true})
+		} else {
+			files = append(files, File{Name: token, Data: []byte(c.Token)})
+		}
+		files = append(files, File{Name: ca, Data: c.CA})
 		clusters = append(clusters, entry{"name": name, "cluster": entry{"server": c.Server, "certificate-authority": State + "/" + ca}})
 		users = append(users, entry{"name": name, "user": entry{"tokenFile": State + "/" + token}})
 		contexts = append(contexts, entry{"name": name, "context": entry{"cluster": name, "user": name}})
@@ -216,31 +247,44 @@ func Files(a Access) ([]File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return append(files, File{"kubeconfig", append(kc, '\n')}), nil
+	return append(files, File{Name: "kubeconfig", Data: append(kc, '\n')}), nil
 }
 
-// setupScript writes the files it reads on standard input: a count, then a name line and a base64
-// line for each. It replaces the earlier tokens, and keeps the user's current context if the new
-// kubeconfig still has it. It reads exactly what it needs, as the exec cannot close stdin.
+// setupScript writes the files it reads on standard input: a count, then a name line and a data
+// line for each, the data in base64, or "-" to keep the pod's file of that name. It writes each
+// file whole (a new file, then a rename) in the order given, the kubeconfig last, and only then
+// removes the tokens and CAs it was not given, so the kubeconfig never names a file that is not
+// there. It keeps the user's current context if the new kubeconfig still has it. It reads exactly
+// what it needs, as the exec cannot close stdin.
 const setupScript = `set -eu
 s=${VKS_TERMINAL_STATE:-` + State + `}
 umask 077
 read -r n
 case $n in ''|*[!0-9]*) echo "bad file count" >&2; exit 1;; esac
 cur=$(kubectl config current-context 2>/dev/null || true)
-rm -f "$s"/supervisor-* "$s"/cluster-*
+given=' '
 i=0
 while [ "$i" -lt "$n" ]; do
   read -r name
   read -r data
   case $name in
+    */*|*..*) echo "unexpected file $name" >&2; exit 1;;
     kubeconfig) f=$KUBECONFIG; mkdir -p "$(dirname "$f")";;
-    supervisor-token|supervisor-ca.crt|cluster-[0-9]*-token|cluster-[0-9]*-ca.crt) f=$s/$name;;
+    supervisor-token|supervisor-ca.crt|cluster-*-token|cluster-*-ca.crt) f=$s/$name;;
     *) echo "unexpected file $name" >&2; exit 1;;
   esac
-  printf '%s' "$data" | base64 -d > "$f.new"
-  mv -f "$f.new" "$f"
+  if [ "$data" != - ]; then
+    printf '%s' "$data" | base64 -d > "$f.new"
+    mv -f "$f.new" "$f"
+  elif [ "$name" = kubeconfig ]; then
+    echo "the kubeconfig cannot be kept" >&2; exit 1
+  fi
+  given="$given$name "
   i=$((i + 1))
+done
+for f in "$s"/supervisor-* "$s"/cluster-*; do
+  [ -e "$f" ] || continue
+  case $given in *" ${f##*/} "*) ;; *) rm -f "$f";; esac
 done
 if [ -n "$cur" ] && kubectl config get-contexts -o name 2>/dev/null | grep -qxF -- "$cur"; then
   kubectl config use-context "$cur" >/dev/null
@@ -255,7 +299,11 @@ func SetupInput(files []File) []byte {
 	for _, f := range files {
 		b.WriteString(f.Name)
 		b.WriteByte('\n')
-		b.WriteString(base64.StdEncoding.EncodeToString(f.Data))
+		if f.Keep {
+			b.WriteString("-")
+		} else {
+			b.WriteString(base64.StdEncoding.EncodeToString(f.Data))
+		}
 		b.WriteByte('\n')
 	}
 	return b.Bytes()
@@ -274,6 +322,10 @@ type Manager struct {
 type PodInfo struct {
 	Name string
 	UID  string
+	// Outdated: the pod runs another image than the Manager's, as it was made before the image
+	// changed (an upgrade). It is kept, with the user's files and shells, until the user deletes
+	// it, but gets no tokens: Setup refuses it.
+	Outdated bool
 }
 
 type pod struct {
@@ -321,15 +373,18 @@ func (m *Manager) get(ctx context.Context, name string) (*pod, error) {
 	return &p, nil
 }
 
-// Ensure returns the user's running toolbox pod, creating it if need be. A pod that has stopped,
-// or runs another image, is replaced. progress receives notes for the user.
+// Ensure returns the user's running toolbox pod, creating it if need be. A pod that has stopped
+// (whose files and shells are gone already) is replaced. A pod that runs another image is not:
+// replacing it would end the user's shells and delete their files without asking, so it is kept,
+// and PodInfo.Outdated says so. progress receives notes for the user.
 func (m *Manager) Ensure(ctx context.Context, user string, progress func(string)) (PodInfo, error) {
 	name := PodName(user)
 	p, err := m.mine(ctx, user)
 	if err != nil {
 		return PodInfo{}, err
 	}
-	if p != nil && (p.Status.Phase == "Failed" || p.Status.Phase == "Succeeded" || !m.runsImage(p)) {
+	if p != nil && (p.Status.Phase == "Failed" || p.Status.Phase == "Succeeded" || len(p.Spec.Containers) != 1 ||
+		(!outdated(p, m.Image) && !m.runsImage(p))) {
 		progress(fmt.Sprintf("Replacing your toolbox pod %s (%s).", name, describe(p)))
 		if err := m.deleteAndWait(ctx, name); err != nil {
 			return PodInfo{}, err
@@ -351,6 +406,13 @@ func (m *Manager) Ensure(ctx context.Context, user string, progress func(string)
 		}
 	}
 	return m.waitReady(ctx, name, progress)
+}
+
+// outdated says whether p was made for another image than image: before an upgrade, or a change
+// of --toolbox-image. Such a pod is kept, with the user's files and shells, but given no tokens
+// (Setup refuses it, as runsImage does): the user deletes it to move to the current image.
+func outdated(p *pod, image string) bool {
+	return len(p.Spec.Containers) == 1 && p.Spec.Containers[0].Image != image
 }
 
 // runsImage says whether p has one container, of the configured image, and, where the pod reports
@@ -383,7 +445,7 @@ func describe(p *pod) string {
 	if p.Status.Phase == "Failed" || p.Status.Phase == "Succeeded" {
 		return "it has stopped"
 	}
-	return "a new toolbox image"
+	return "it is not a toolbox pod this server knows"
 }
 
 func (m *Manager) waitReady(ctx context.Context, name string, progress func(string)) (PodInfo, error) {
@@ -421,6 +483,9 @@ func (m *Manager) waitReady(ctx context.Context, name string, progress func(stri
 				return PodInfo{}, fmt.Errorf("toolbox pod %s did not start: %s", name, lastLines(log, 3))
 			}
 			if err == nil && bytes.Contains(log, []byte(ReadyLine)) {
+				if outdated(p, m.Image) {
+					return PodInfo{Name: name, UID: p.Metadata.UID, Outdated: true}, nil
+				}
 				if !m.runsImage(p) {
 					return PodInfo{}, fmt.Errorf("toolbox pod %s does not run image %s", name, m.Image)
 				}

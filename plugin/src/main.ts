@@ -38,7 +38,7 @@ interface Info {
 
 /** What the server says over the terminal connection, in text frames. */
 interface Message {
-  type: 'progress' | 'open' | 'exit' | 'ping';
+  type: 'progress' | 'notice' | 'open' | 'exit' | 'ping';
   text?: string;
   code?: string;
 }
@@ -113,6 +113,11 @@ class Console {
   private openedAt = 0;
   /** The last progress note, such as the contexts set up: the shell's redraw wipes it from the screen. */
   private note = '';
+  /**
+   * Warnings for this connection (an earlier toolbox image, contexts that could not be set up), kept
+   * on show while it is open.
+   */
+  private notices: string[] = [];
   private keepalive?: ReturnType<typeof setInterval>;
   private resizeTimer?: ReturnType<typeof setTimeout>;
 
@@ -145,6 +150,7 @@ class Console {
     this.close();
     this.el.hidden = false;
     this.fit.fit();
+    this.notices = [];
     this.events.state('Connecting…');
     let ticket: string;
     try {
@@ -173,12 +179,17 @@ class Console {
         case 'progress':
           this.term.write(`\x1b[2m${m.text}\x1b[0m\r\n`);
           this.note = m.text ?? '';
-          this.events.state(this.note);
+          this.events.state(this.shown());
+          break;
+        case 'notice':
+          this.term.write(`\x1b[33m${m.text}\x1b[0m\r\n`);
+          this.notices.push(m.text ?? '');
+          this.events.state(this.shown());
           break;
         case 'open':
           this.connected = true;
           this.openedAt = Date.now();
-          this.events.state(this.note);
+          this.events.state(this.shown());
           this.term.focus();
           this.resized();
           break;
@@ -204,6 +215,11 @@ class Console {
     };
     // Something that types nothing, every 30 seconds, so that no proxy idles the connection out.
     this.keepalive = setInterval(() => ws.readyState === WebSocket.OPEN && ws.send(new Uint8Array(0)), 30_000);
+  }
+
+  /** The status line: the warnings, then the last progress note. */
+  private shown(): string {
+    return [...this.notices, this.note].filter(Boolean).join(' ');
   }
 
   private ended(text: string, code: string): void {
