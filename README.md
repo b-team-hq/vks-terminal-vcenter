@@ -7,6 +7,8 @@ with kubectl, k9s, helm and the other CLIs of
 administrator. It is the vCenter counterpart of VKS Terminal, which does the same for tenants in
 the VCF Automation portal.
 
+![Opening VKS Terminal in the vSphere Client, signing in to the Supervisor, running kubectl and k9s, then signing out](docs/images/demo.gif)
+
 © Broadcom, under the Apache License 2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)). It is not a
 supported Broadcom product: it signs users in through Supervisor APIs that are not documented for
 other clients, which a later vCenter release may change
