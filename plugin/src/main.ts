@@ -59,6 +59,14 @@ const SIGN_OUT = 'Sign out and delete toolbox';
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const encoder = new TextEncoder();
 
+/**
+ * How long after the shell is back the page still drops what is typed. The pod's terminal holds
+ * keys until the shell has attached, so without this the end of a word typed through a
+ * reconnection would reach the shell on its own. It matches the redraw on reconnecting (see
+ * ShellCommand in the server).
+ */
+const SETTLE_MS = 500;
+
 function sessionToken(): Promise<string> {
   return new Promise((resolve, reject) => {
     const sdk = window.htmlClientSdk;
@@ -127,6 +135,11 @@ class Console {
   private retryTimer?: ReturnType<typeof setTimeout>;
   /** Counts connection attempts: each connect, and each close, starts a new one. */
   private attempt = 0;
+  /** Typed input goes to the shell from this time on, while connected. */
+  private readyAt = 0;
+  private readyTimer?: ReturnType<typeof setTimeout>;
+  /** The user has been told that what they type is not sent, until input is taken again. */
+  private told = false;
 
   constructor(
     private readonly el: HTMLElement,
@@ -146,9 +159,18 @@ class Console {
     new ResizeObserver(() => this.resized()).observe(el);
   }
 
+  /**
+   * Sends what was typed or pasted, if the shell takes it now. Otherwise it is dropped, never kept
+   * for later, and the status line says so.
+   */
   private send(b: Uint8Array): void {
-    if (this.connected && this.ws?.readyState === WebSocket.OPEN) {
+    if (this.connected && this.ws?.readyState === WebSocket.OPEN && Date.now() >= this.readyAt) {
       this.ws.send(b);
+      return;
+    }
+    if (!this.told) {
+      this.told = true;
+      this.events.state('Not connected: what you type is not sent until the terminal is back.');
     }
   }
 
@@ -160,6 +182,7 @@ class Console {
     this.el.hidden = false;
     this.fit.fit();
     this.notices = [];
+    this.told = false;
     this.events.state('Connecting…');
     let ticket: string;
     try {
@@ -203,7 +226,16 @@ class Console {
         case 'open':
           this.connected = true;
           this.openedAt = Date.now();
-          this.events.state(this.shown());
+          this.readyAt = this.openedAt + SETTLE_MS;
+          if (!this.told) {
+            this.events.state(this.shown());
+          }
+          this.readyTimer = setTimeout(() => {
+            if (this.told) {
+              this.told = false;
+              this.events.state(this.shown());
+            }
+          }, SETTLE_MS);
           this.term.focus();
           this.resized();
           break;
@@ -241,6 +273,8 @@ class Console {
     this.ws = undefined;
     this.term.write(`\r\n\x1b[31m${text}\x1b[0m\r\n`);
     this.events.state(text);
+    // The reason stays in the status line: it says already that nothing is sent.
+    this.told = true;
     if (code === 'signin') {
       this.events.signin();
     }
@@ -249,6 +283,7 @@ class Console {
   private stop(): void {
     this.connected = false;
     clearInterval(this.keepalive);
+    clearTimeout(this.readyTimer);
   }
 
   /**

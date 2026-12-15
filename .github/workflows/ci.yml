@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # CI: checks and builds every component of VKS Terminal for vCenter on GitHub's runners, with each
-# component's Makefile, shellchecks the installer, and runs the PowerShell installer on Windows. It
-# publishes nothing: its token can only read the repository, and it logs in to no registry.
+# component's Makefile, shellchecks the installer, and runs both installers against a fake vCenter
+# (test/installer/), the PowerShell one on Windows too. It publishes nothing: its token can only read the repository, and it logs in to no registry.
 # "CI result" sums up the run in one check.
 name: CI
 
@@ -117,6 +117,8 @@ jobs:
           pwsh -NoProfile -File install-vks-terminal.ps1 -Help > /dev/null
           q="'"
           grep -qxF "\$ReleaseVersion = '1.2.3'" <(sed "s/^\\\$ReleaseVersion = $q$q\$/\\\$ReleaseVersion = ${q}1.2.3$q/" install-vks-terminal.ps1)
+      - name: Both installers install, upgrade, show and remove, with a fake vCenter
+        run: SHELLS=bash,pwsh python3 test/installer/test_installer.py -v
 
   installer-windows:
     name: installer (Windows)
@@ -155,6 +157,12 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $out = & ([scriptblock]::Create([IO.File]::ReadAllText("$PWD\install-vks-terminal.ps1"))) -Help | Out-String
           if ($out -notmatch 'usage: install-vks-terminal\.ps1') { throw "no usage: $out" }
+      - name: It installs, upgrades, shows and removes, with a fake vCenter
+        shell: pwsh
+        run: |
+          $env:SHELLS = 'powershell,pwsh'
+          python test/installer/test_installer.py -v
+          exit $LASTEXITCODE
       - name: PSScriptAnalyzer
         shell: pwsh
         run: |

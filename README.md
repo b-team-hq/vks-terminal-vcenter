@@ -56,7 +56,9 @@ The installer asks for what it needs, and asks before it changes anything.
 
 [`install-vks-terminal`](install-vks-terminal), or on Windows
 [`install-vks-terminal.ps1`](install-vks-terminal.ps1), asks for vCenter's address, a vSphere user and
-their password, and the Supervisor if vCenter has more than one. If this machine does not trust
+their password, and the Supervisor if vCenter has more than one. VKS Terminal for vCenter runs on
+one Supervisor per vCenter: its plugin is one per vCenter, so the installer refuses a second
+Supervisor ([why, and what could change that](docs/architecture.md#more-than-one-supervisor)). If this machine does not trust
 vCenter's certificate, it finds the root CA in vCenter's own CA list and shows its fingerprint to
 check before trusting it. Then, once you say yes, it:
 
@@ -77,7 +79,8 @@ An upgrade keeps the settings given at the last install or upgrade that it is no
 repository than the release's (a private one, say). It says which it keeps. A toolbox image from
 the release's own repository may be the last release's default, so the installer asks whether to
 move it to the new release's (with `--yes`, it does). Pass an option again to change it, or
-`--reset-settings` to start from the new release's defaults.
+`--reset-settings` to start from the new release's defaults. If it cannot read a setting vCenter
+keeps for the installed service, it stops before it changes anything and says which option to pass.
 
 Piped from curl, options go after `bash -s --`, for example `bash -s -- --status`; `--help` lists
 them. In PowerShell they are the same, spelled `-Status`, `-VCenter HOST` and so on, and passed to
@@ -91,9 +94,9 @@ PowerShell has no `-Resolve`: if Windows cannot resolve vCenter's name, add it t
 
 | Option | When |
 | --- | --- |
-| `--status` | Show the service, its address and the plugin's registration |
+| `--status` | Show everything VKS Terminal has: the service on each Supervisor, the service and its versions in vCenter, the plugin's registration, and every object in the service's vSphere Namespace, VKS Terminal's and not ([what it checks](docs/architecture.md#what-the-installer-makes-and-removes)) |
 | `--register` | Register the plugin again, for example after the service's address changed |
-| `--remove` | Unregister the plugin, delete the toolbox pods, uninstall the service and delete the server's certificate; then delete the service from vCenter, unless `--keep-service`. The Supervisor keeps the service's empty vSphere Namespace |
+| `--remove` | Unregister the plugin, delete the toolbox pods, uninstall the service, delete what is left of VKS Terminal's in its vSphere Namespace (of any type), then delete the service from vCenter, unless `--keep-service`. Then it checks all of that again, and says "Removed" only once nothing is left; otherwise it lists what is, and why, and exits 1: run it again once the cause is fixed. The Supervisor keeps the service's vSphere Namespace, and what in it is not VKS Terminal's |
 | `--vcenter HOST`, `--user USER`, `--supervisor NAME` | Instead of the questions. The password comes from `VSPHERE_PASSWORD`, if set, and the user from `VSPHERE_USER` |
 | `--ca FILE` | The CA that signs vCenter's certificate, instead of finding and asking |
 | `--resolve HOST:443:IP` | This machine cannot resolve vCenter's name (passed to curl) |
@@ -133,6 +136,7 @@ an idle hour or when your sign-in expires does the same, so a long job you leave
 Every sign-out also clears the page's terminal, scrollback included, so the next person at the
 browser cannot scroll back through your session.
 Resizing the page reconnects to the same shell, which redraws.
+What you type while the terminal reconnects is not sent: the status line says so until it is back.
 
 ## Components
 
@@ -148,7 +152,8 @@ and builds them.
 
 The installer, [`install-vks-terminal`](#what-the-installer-does), is the one shell script: bash,
 checked with `shellcheck install-vks-terminal`. `install-vks-terminal.ps1` is the same installer in
-PowerShell, for Windows.
+PowerShell, for Windows. `python3 test/installer/test_installer.py` runs both, whole, against a fake
+vCenter on this machine (Python and openssl; it reaches nothing else).
 
 To build and run your own: `make -C server image` (it builds the page too), push the image to a
 registry the Supervisor pulls from, build the Supervisor Service file for its digest with
