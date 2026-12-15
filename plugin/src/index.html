@@ -20,6 +20,10 @@
       <span id="expires"></span>
       <span id="status" role="status"></span>
       <span class="actions">
+        <input id="upload-input" type="file" multiple hidden />
+        <button id="upload" type="button" hidden title="Put files from this computer into your toolbox's home folder (or drop them on the terminal). They last as long as the toolbox pod">
+          Upload files
+        </button>
         <button id="reconnect" type="button" hidden>Reconnect</button>
         <button id="signout" type="button" hidden title="Ends your sign-in on the server and deletes your toolbox pod, with its files, shell and running programs">
           Sign out and delete toolbox
@@ -44,6 +48,18 @@
           as you, with your own tokens, held in memory only.
         </p>
       </form>
+      <div id="upload-bar" role="status" hidden>
+        <span id="upload-text"></span>
+        <span id="upload-where" hidden>
+          to ~/<input id="upload-dir" type="text" placeholder="(your home folder)" aria-label="Folder in your home folder" />
+        </span>
+        <progress id="upload-progress" hidden></progress>
+        <span class="actions">
+          <button id="upload-go" type="button" hidden>Upload</button>
+          <button id="upload-replace" type="button" hidden>Replace</button>
+          <button id="upload-cancel" type="button">Cancel</button>
+        </span>
+      </div>
       <div id="terminal" hidden></div>
     </main>
     <script src="app.js"></script>

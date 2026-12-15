@@ -137,6 +137,38 @@ main {
   font-size: 0.9rem;
 }
 
+#upload-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  padding: 0.4rem 1rem;
+  border-bottom: 1px solid var(--line);
+}
+
+#upload-bar.failed #upload-text {
+  color: var(--error);
+}
+
+#upload-dir {
+  font: inherit;
+  width: 14rem;
+  padding: 0.15rem 0.3rem;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--fg);
+}
+
+#upload-progress {
+  width: 12rem;
+}
+
+/* Files dragged over the terminal: it takes them. */
+#terminal.drop {
+  outline: 3px dashed var(--accent);
+  outline-offset: -3px;
+}
+
 #terminal {
   flex: 1;
   min-height: 0;

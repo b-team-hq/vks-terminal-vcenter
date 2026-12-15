@@ -186,6 +186,30 @@ dropped, never kept for later, and the status line says so. For half a second af
 back, input is still dropped: the pod's terminal holds keys until the shell has attached, and would
 otherwise give the shell the end of a word whose start was dropped.
 
+## Uploads
+
+**Upload files**, or files dropped on the terminal, go through the server to
+`vks-terminal-files put` in the user's pod (the toolbox image's, from VKS Terminal's
+`auth/cmd/vks-terminal-files`; [its protocol](https://github.com/b-team-hq/vks-terminal-vcfa/blob/main/docs/architecture.md#uploads)):
+
+1. For each file, the page first asks `POST /api/upload?name=…&dir=…&check=true&size=…` with no
+   body: the pod answers whether it would take the file (its name, a file it would replace, the
+   room left), and reads nothing. A refusal halfway through a large request could reach the browser
+   only as a broken connection, so the page asks before it sends. A file that exists is offered
+   for **Replace**.
+2. Then `POST /api/upload?name=…&dir=…&replace=…`, with the file as the body (the browser streams
+   it from disk, and reports progress). The server execs `vks-terminal-files put` in the user's own
+   pod, by the name it gives that user's pod and only if the pod is the user's (annotation) and
+   running, sends the header line, waits for `ready`, then copies the body in 32 KiB frames. The
+   answer is the pod's last line: 200 when the file is in place, 409 for a file that exists or a
+   pod without the program, 507 when it does not fit, 502 when the connection failed.
+
+The server allows one upload at a time per user, moves the request's read deadline on while bytes
+arrive (two minutes without one ends it), and counts an upload as activity for the idle sign-out.
+In the pod, the program writes only through an `os.Root` on the home folder, checks the room
+(free space and the home folder's 2 GiB) before the first byte, and writes under a temporary name
+before the file gets its own.
+
 ## What the service may do
 
 The service's Role, in its own vSphere Namespace only:
@@ -315,5 +339,5 @@ server also serves next to the page). The server's `make test-image` fails if a 
 
 ## Logs
 
-The server logs requests (method, path, status, duration), sign-ins and terminal connections by
-user name. It never logs passwords, tokens, session tokens, tickets or what the terminal carries.
+The server logs requests (method, path, status, duration), sign-ins, terminal connections and
+uploads (the file's path in the home folder, its size and how the upload ended) by user name. It never logs passwords, tokens, session tokens, tickets or what the terminal carries.
