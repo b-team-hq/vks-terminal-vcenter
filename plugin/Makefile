@@ -7,14 +7,18 @@
 #   make        dist/: index.html, app.js, app.css, icon.png, and THIRD-PARTY.txt with the licences
 #               of the bundled packages. The server's image embeds it (../server, make image).
 #   make check  the TypeScript type check
+#   make test   builds the page and tests it in Chrome, with a made-up server and vSphere Client
 
-.PHONY: build check
+.PHONY: build check test
 
 build: node_modules
 	npm run build
 
 check: node_modules
 	npm run check
+
+test: build
+	npm test
 
 # The packages exactly as package-lock.json pins them, without running their install scripts:
 # esbuild finds its binary in its platform package without one.

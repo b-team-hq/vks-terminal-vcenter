@@ -165,7 +165,7 @@ jobs:
           TOKEN: ${{ github.token }}
         run: |
           toolbox=$(sed -n 's/^toolboxImage: *//p' supervisor-service/config/values.yaml)
-          [[ $toolbox =~ ^[^@\ ]+@sha256:[0-9a-f]{64}$ ]] || { echo "::error::no toolbox image by digest in values.yaml"; exit 1; }
+          [[ $toolbox =~ ^[^@:\ ]+@sha256:[0-9a-f]{64}$ ]] || { echo "::error::no toolbox image by digest, without a tag, in values.yaml"; exit 1; }
           bundle=$RUNNER_TEMP/bundle
           mkdir -p "$bundle/.imgpkg"
           cp "$RUNNER_TEMP/release"/* "$bundle/"
@@ -177,7 +177,7 @@ jobs:
             annotations:
               kbld.carvel.dev/id: $REPOSITORY:$VERSION
               vks-terminal/role: server
-          - image: ${toolbox%%:*}@${toolbox##*@}
+          - image: $toolbox
             annotations:
               kbld.carvel.dev/id: ${toolbox%@*}
               vks-terminal/role: toolbox
@@ -211,6 +211,8 @@ jobs:
           \`\`\`powershell
           irm https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/install-vks-terminal.ps1 | iex
           \`\`\`
+
+          Upgrading from 0.4.1 or earlier: toolboxes made before the upgrade show as outdated, even where their image is the same, and kubectl gets no new tokens there. Each user deletes theirs, with the files in it, and opens a new one.
 
           See the [README](https://github.com/$GITHUB_REPOSITORY/blob/v$VERSION/README.md#quickstart) for what it needs and does.
           EOF

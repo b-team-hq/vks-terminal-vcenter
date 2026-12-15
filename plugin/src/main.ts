@@ -53,8 +53,19 @@ class ApiError extends Error {
   }
 }
 
+/** The sign-out button's label. */
+const SIGN_OUT = 'Sign out and delete toolbox';
+
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const encoder = new TextEncoder();
+
+/**
+ * How long after the shell is back the page still drops what is typed. The pod's terminal holds
+ * keys until the shell has attached, so without this the end of a word typed through a
+ * reconnection would reach the shell on its own. It matches the redraw on reconnecting (see
+ * ShellCommand in the server).
+ */
+const SETTLE_MS = 500;
 
 function sessionToken(): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -124,6 +135,11 @@ class Console {
   private retryTimer?: ReturnType<typeof setTimeout>;
   /** Counts connection attempts: each connect, and each close, starts a new one. */
   private attempt = 0;
+  /** Typed input goes to the shell from this time on, while connected. */
+  private readyAt = 0;
+  private readyTimer?: ReturnType<typeof setTimeout>;
+  /** The user has been told that what they type is not sent, until input is taken again. */
+  private told = false;
 
   constructor(
     private readonly el: HTMLElement,
@@ -143,9 +159,18 @@ class Console {
     new ResizeObserver(() => this.resized()).observe(el);
   }
 
+  /**
+   * Sends what was typed or pasted, if the shell takes it now. Otherwise it is dropped, never kept
+   * for later, and the status line says so.
+   */
   private send(b: Uint8Array): void {
-    if (this.connected && this.ws?.readyState === WebSocket.OPEN) {
+    if (this.connected && this.ws?.readyState === WebSocket.OPEN && Date.now() >= this.readyAt) {
       this.ws.send(b);
+      return;
+    }
+    if (!this.told) {
+      this.told = true;
+      this.events.state('Not connected: what you type is not sent until the terminal is back.');
     }
   }
 
@@ -157,6 +182,7 @@ class Console {
     this.el.hidden = false;
     this.fit.fit();
     this.notices = [];
+    this.told = false;
     this.events.state('Connecting…');
     let ticket: string;
     try {
@@ -200,7 +226,16 @@ class Console {
         case 'open':
           this.connected = true;
           this.openedAt = Date.now();
-          this.events.state(this.shown());
+          this.readyAt = this.openedAt + SETTLE_MS;
+          if (!this.told) {
+            this.events.state(this.shown());
+          }
+          this.readyTimer = setTimeout(() => {
+            if (this.told) {
+              this.told = false;
+              this.events.state(this.shown());
+            }
+          }, SETTLE_MS);
           this.term.focus();
           this.resized();
           break;
@@ -238,6 +273,8 @@ class Console {
     this.ws = undefined;
     this.term.write(`\r\n\x1b[31m${text}\x1b[0m\r\n`);
     this.events.state(text);
+    // The reason stays in the status line: it says already that nothing is sent.
+    this.told = true;
     if (code === 'signin') {
       this.events.signin();
     }
@@ -246,6 +283,7 @@ class Console {
   private stop(): void {
     this.connected = false;
     clearInterval(this.keepalive);
+    clearTimeout(this.readyTimer);
   }
 
   /**
@@ -282,12 +320,23 @@ class Console {
     this.close();
     this.el.hidden = true;
   }
+
+  /**
+   * Clears what the terminal shows, and its scrollback, so that the next person at this browser
+   * cannot scroll back through a session that has ended. After what is still being written.
+   */
+  clear(): void {
+    this.term.write('', () => this.term.reset());
+  }
 }
 
 class Page {
   private info?: Info;
   private readonly console: Console;
-  private deleteArmed?: ReturnType<typeof setTimeout>;
+  /** Set for five seconds after a first click on Sign out and delete toolbox. */
+  private signOutArmed?: ReturnType<typeof setTimeout>;
+  /** The last sign-out could not delete the toolbox pod: the button tries again, unasked. */
+  private deletePending = false;
 
   constructor() {
     this.console = new Console($('terminal'), {
@@ -300,7 +349,6 @@ class Page {
     });
     $('reconnect').addEventListener('click', () => void this.console.connect());
     $('signout').addEventListener('click', () => void this.signOut());
-    $('delete').addEventListener('click', () => void this.deleteToolbox());
   }
 
   async start(): Promise<void> {
@@ -326,9 +374,8 @@ class Page {
     const until = info.expires ? new Date(info.expires) : undefined;
     $('expires').textContent = until ? `signed in until ${until.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : '';
     $<HTMLButtonElement>('reconnect').hidden = !info.signedIn;
-    // Shown signed out too: it removes any tokens a toolbox pod still holds.
+    // Shown signed out too: it deletes a toolbox pod that is still there.
     $<HTMLButtonElement>('signout').hidden = false;
-    $<HTMLButtonElement>('delete').hidden = false;
   }
 
   private status(text: string): void {
@@ -342,8 +389,13 @@ class Page {
     this.console.hide();
   }
 
+  /**
+   * Asks for the password: the user is signed out (by hand, after idle time or at expiry, which all
+   * delete the toolbox pod) or never signed in. The earlier session's output is cleared.
+   */
   private askPassword(): void {
     this.console.hide();
+    this.console.clear();
     if (this.info) {
       this.show({ ...this.info, signedIn: false, expires: undefined });
       $('signin-user').textContent = this.info.user;
@@ -378,41 +430,42 @@ class Page {
     }
   }
 
+  /**
+   * Signs out and deletes the toolbox pod: the server forgets the user's sign-in, so that nobody at
+   * this browser can get a toolbox with the user's access without the password, and the pod, which
+   * holds the tokens kubectl uses, goes with its files, shell and programs. A second click within
+   * five seconds confirms; trying again after a deletion that failed needs no second click.
+   */
   private async signOut(): Promise<void> {
-    try {
-      this.console.hide();
-      this.show(await api<Info>('api/signout'));
-      this.status('Signed out: your tokens are gone from the server and your toolbox pod. Its shell and files stay.');
-      this.askPassword();
-    } catch (e) {
-      this.status(errorText(e));
-    }
-  }
-
-  /** Deletes the toolbox pod: a second click within five seconds confirms. */
-  private async deleteToolbox(): Promise<void> {
-    const button = $<HTMLButtonElement>('delete');
-    if (!this.deleteArmed) {
-      button.textContent = 'Click again to delete';
-      this.deleteArmed = setTimeout(() => {
-        this.deleteArmed = undefined;
-        button.textContent = 'Delete toolbox';
+    const button = $<HTMLButtonElement>('signout');
+    if (!this.deletePending && !this.signOutArmed) {
+      button.textContent = 'Click again: delete pod, files and shell';
+      this.signOutArmed = setTimeout(() => {
+        this.signOutArmed = undefined;
+        button.textContent = SIGN_OUT;
       }, 5000);
       return;
     }
-    clearTimeout(this.deleteArmed);
-    this.deleteArmed = undefined;
-    button.textContent = 'Delete toolbox';
+    clearTimeout(this.signOutArmed);
+    this.signOutArmed = undefined;
+    button.textContent = SIGN_OUT;
     button.disabled = true;
     try {
       this.console.hide();
-      this.show(await api<Info>('api/toolbox/delete'));
-      this.status('Your toolbox pod was deleted, with its files and shell. Reconnect creates a new one.');
-      if (!this.info?.signedIn) {
-        this.askPassword();
-      }
+      this.show(await api<Info>('api/signout'));
+      this.deletePending = false;
+      this.status('Signed out, and your toolbox pod was deleted with its files and shell. Sign in to start a new one.');
+      this.askPassword();
     } catch (e) {
-      this.status(errorText(e));
+      if (e instanceof ApiError && e.code === 'pending') {
+        // Signed out all the same.
+        this.deletePending = true;
+        this.status(e.message);
+        this.askPassword();
+        button.textContent = 'Try deleting again';
+      } else {
+        this.status(errorText(e));
+      }
     } finally {
       button.disabled = false;
     }
