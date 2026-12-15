@@ -125,8 +125,12 @@ kubectl auth whoami
 ```
 
 Leaving the page keeps your shell running in its pod: open the page again to return to it.
-**Sign out** forgets your tokens on the server and removes them from your pod, and ends your open
-terminals; **Delete toolbox** deletes your pod, its files and its shell. Resizing the page reconnects to the same shell, which redraws.
+**Sign out and delete toolbox** ends your session in both places it lives. The server keeps your
+sign-in and could hand fresh tokens to any new toolbox, so it forgets you: nobody at this browser can
+get a toolbox with your access again without your password. Your pod holds the tokens kubectl uses,
+so it is deleted, with its files, its shell and any program still running in it. Signing out after
+an idle hour or when your sign-in expires does the same, so a long job you leave running ends then.
+Resizing the page reconnects to the same shell, which redraws.
 
 ## Components
 

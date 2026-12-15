@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -63,12 +64,12 @@ func (fakeSupervisor) Cluster(context.Context, wcp.Token, string, string) (wcp.C
 
 func (fakeSupervisor) Namespaces(context.Context, wcp.Token) ([]string, error) { return nil, nil }
 
-// fakeToolbox records whose tokens were wiped; wipeErr fails the wipe. users are the owners of
-// its pods.
+// fakeToolbox records whose pods were removed; removeErr fails the removal. users are the owners
+// of its pods.
 type fakeToolbox struct {
-	wiped   []string
-	wipeErr error
-	users   []string
+	removed   []string
+	removeErr error
+	users     []string
 	// usersErr fails listing the pods.
 	usersErr error
 	// writing, if set, is called while a setup writes into the pod.
@@ -89,11 +90,14 @@ func (f *fakeToolbox) Setup(context.Context, toolbox.PodInfo, []toolbox.File) er
 func (*fakeToolbox) Shell(context.Context, string, string, int, int) (*websocket.Conn, error) {
 	return nil, errors.New("no pods in this test")
 }
-func (f *fakeToolbox) Wipe(_ context.Context, user string) error {
-	f.wiped = append(f.wiped, user)
-	return f.wipeErr
+func (f *fakeToolbox) Remove(_ context.Context, user string) error {
+	f.removed = append(f.removed, user)
+	if f.removeErr != nil {
+		return f.removeErr
+	}
+	f.users = slices.DeleteFunc(f.users, func(u string) bool { return u == user })
+	return nil
 }
-func (*fakeToolbox) Delete(context.Context, string) error { return nil }
 
 func newApp(subject string) *App {
 	return &App{
@@ -159,7 +163,10 @@ func TestSignInFlow(t *testing.T) {
 	}
 }
 
-func TestSignOutWipesThePod(t *testing.T) {
+// TestSignOutRemovesThePod: signing out deletes the toolbox pod; a pod that cannot be deleted is
+// reported with the code "pending", says whether it may still hold the tokens, and the user is
+// signed out all the same.
+func TestSignOutRemovesThePod(t *testing.T) {
 	a := newApp("Administrator@vsphere.local")
 	tb := a.Toolbox.(*fakeToolbox)
 	h := a.Handler()
@@ -167,17 +174,35 @@ func TestSignOutWipesThePod(t *testing.T) {
 	if code, out := call(t, h, "/api/signout", session, ""); code != 200 || out["signedIn"] != false {
 		t.Errorf("sign-out: %d %v", code, out)
 	}
-	if len(tb.wiped) != 1 || tb.wiped[0] != "Administrator@vsphere.local" {
-		t.Errorf("wiped %v", tb.wiped)
+	if len(tb.removed) != 1 || tb.removed[0] != "Administrator@vsphere.local" {
+		t.Errorf("removed %v", tb.removed)
 	}
-	// A pod that keeps the tokens is reported, and the server forgets them all the same.
+	// Not deleted, but wiped: the answer does not say it holds the tokens.
 	call(t, h, "/api/signin", session, signinBody(password))
-	tb.wipeErr = errors.New("exec refused")
-	if code, out := call(t, h, "/api/signout", session, ""); code != 502 || !strings.Contains(out["error"].(string), "still holds your tokens") {
-		t.Errorf("failed wipe: %d %v", code, out)
+	tb.removeErr = &toolbox.RemoveError{Err: errors.New("deleting pod p: forbidden"), Wiped: true}
+	code, out := call(t, h, "/api/signout", session, "")
+	if msg, _ := out["error"].(string); code != 502 || out["code"] != "pending" || !strings.Contains(msg, "could not be deleted yet") ||
+		strings.Contains(msg, "may still hold your tokens") {
+		t.Errorf("failed deletion: %d %v", code, out)
+	}
+	// Neither deleted nor wiped: it says so.
+	call(t, h, "/api/signin", session, signinBody(password))
+	tb.removeErr = &toolbox.RemoveError{Err: errors.New("pod p cannot be reached")}
+	if code, out := call(t, h, "/api/signout", session, ""); code != 502 || out["code"] != "pending" ||
+		!strings.Contains(out["error"].(string), "may still hold your tokens") {
+		t.Errorf("failed deletion and wipe: %d %v", code, out)
 	}
 	if code, out := call(t, h, "/api/session", session, ""); code != 200 || out["signedIn"] != false {
-		t.Errorf("still signed in after a failed wipe: %d %v", code, out)
+		t.Errorf("still signed in after a failed deletion: %d %v", code, out)
+	}
+	// Trying again, signed out already, removes the pod.
+	tb.removeErr = nil
+	if code, _ := call(t, h, "/api/signout", session, ""); code != 200 || tb.removed[len(tb.removed)-1] != "Administrator@vsphere.local" {
+		t.Errorf("trying again: %d, removed %v", code, tb.removed)
+	}
+	// There is no longer a way to delete the pod and stay signed in.
+	if code, _ := call(t, h, "/api/toolbox/delete", session, ""); code == 200 {
+		t.Error("/api/toolbox/delete still answers")
 	}
 }
 
@@ -343,7 +368,7 @@ func TestSignOutDuringSetup(t *testing.T) {
 }
 
 // TestSignOutWhileSetupWrites signs out while a setup is writing the pod: the sign-out waits for
-// it, then wipes the pod once, and the server keeps nothing of the setup (V01).
+// it, then removes the pod once, and the server keeps nothing of the setup (V01).
 func TestSignOutWhileSetupWrites(t *testing.T) {
 	a := newApp("Administrator@vsphere.local")
 	tb := a.Toolbox.(*fakeToolbox)
@@ -376,8 +401,8 @@ func TestSignOutWhileSetupWrites(t *testing.T) {
 	if st := a.Store.Setup(user); st.PodUID != "" || st.Session != "" || !st.Written.IsZero() {
 		t.Errorf("the server kept the setup: %+v", st)
 	}
-	if len(tb.wiped) != 1 {
-		t.Errorf("wiped %v, want once", tb.wiped)
+	if len(tb.removed) != 1 {
+		t.Errorf("removed %v, want once", tb.removed)
 	}
 	// A new sign-in's setup is recorded.
 	call(t, h, "/api/signin", session, signinBody(password))
@@ -395,7 +420,7 @@ func TestSignOutWaitsForSetup(t *testing.T) {
 	tb := a.Toolbox.(*fakeToolbox)
 	h := a.Handler()
 	call(t, h, "/api/signin", session, signinBody(password))
-	// A setup under way holds the pod: the sign-out's wipe comes after it.
+	// A setup under way holds the pod: the sign-out's removal comes after it.
 	unlock := a.Store.LockPod("Administrator@vsphere.local")
 	done := make(chan struct{})
 	go func() {
@@ -403,13 +428,13 @@ func TestSignOutWaitsForSetup(t *testing.T) {
 		close(done)
 	}()
 	time.Sleep(50 * time.Millisecond)
-	if len(tb.wiped) != 0 {
-		t.Error("wiped while a setup held the pod")
+	if len(tb.removed) != 0 {
+		t.Error("removed while a setup held the pod")
 	}
 	unlock()
 	<-done
-	if len(tb.wiped) != 1 {
-		t.Errorf("wiped %v", tb.wiped)
+	if len(tb.removed) != 1 {
+		t.Errorf("removed %v", tb.removed)
 	}
 }
 
@@ -447,7 +472,7 @@ func TestIdleSignOut(t *testing.T) {
 	a.Store.Touch("Administrator@vsphere.local") // typed
 	now = now.Add(50 * time.Minute)
 	a.SignOutIdle(context.Background())
-	if _, ok := a.Store.Get("Administrator@vsphere.local"); !ok || len(tb.wiped) != 0 {
+	if _, ok := a.Store.Get("Administrator@vsphere.local"); !ok || len(tb.removed) != 0 {
 		t.Fatal("signed out within an hour of typing")
 	}
 	now = now.Add(11 * time.Minute)
@@ -455,94 +480,74 @@ func TestIdleSignOut(t *testing.T) {
 	if _, ok := a.Store.Get("Administrator@vsphere.local"); ok {
 		t.Error("still signed in after an idle hour")
 	}
-	if why := <-ended; len(tb.wiped) != 1 || !strings.Contains(why, "without use") {
-		t.Errorf("wiped %v, ended: %s", tb.wiped, why)
+	if why := <-ended; len(tb.removed) != 1 || !strings.Contains(why, "without use") {
+		t.Errorf("removed %v, ended: %s", tb.removed, why)
 	}
 }
 
-func TestWipeOrphans(t *testing.T) {
+// TestRemoveOrphans: the pods of users who are not signed in are removed (all of them after a
+// restart); a removal that fails, or a list that fails, is tried again on the next run, and stops
+// once the user has signed in again.
+func TestRemoveOrphans(t *testing.T) {
 	a := newApp("Administrator@vsphere.local")
 	tb := a.Toolbox.(*fakeToolbox)
 	tb.users = []string{"Administrator@vsphere.local", "gone@vsphere.local"}
 	call(t, a.Handler(), "/api/signin", session, signinBody(password))
-	a.WipeOrphans(context.Background())
-	if len(tb.wiped) != 1 || tb.wiped[0] != "gone@vsphere.local" {
-		t.Errorf("wiped %v: only the pods of users who are not signed in", tb.wiped)
+	if !a.RemoveOrphans(context.Background()) {
+		t.Fatal("not listed")
+	}
+	if len(tb.removed) != 1 || tb.removed[0] != "gone@vsphere.local" {
+		t.Errorf("removed %v: only the pods of users who are not signed in", tb.removed)
+	}
+	a.RemoveOrphans(context.Background())
+	if len(tb.removed) != 1 {
+		t.Errorf("removed %v: a pod that is gone was removed again", tb.removed)
 	}
 }
 
-// TestRetryWipes: a wipe that fails at sign-out, or after a pod list that failed, is tried again
-// until it works, a minute later and then less and less often; one whose user signed in again and
-// whose pod has the new sign-in's tokens is dropped (V02).
-func TestRetryWipes(t *testing.T) {
+// TestRemoveOrphansRetries: a pod that could not be deleted at sign-out is tried again on each
+// run until it goes; a failed list is tried again too. A user who signed in again keeps their pod.
+func TestRemoveOrphansRetries(t *testing.T) {
 	a := newApp("Administrator@vsphere.local")
 	tb := a.Toolbox.(*fakeToolbox)
 	h := a.Handler()
 	user := "Administrator@vsphere.local"
+	tb.users = []string{user}
 	call(t, h, "/api/signin", session, signinBody(password))
-	tb.wipeErr = errors.New("the pod's host is not answering")
+	tb.removeErr = &toolbox.RemoveError{Err: errors.New("the pod's host is not answering")}
 	if code, _ := call(t, h, "/api/signout", session, ""); code != http.StatusBadGateway {
-		t.Fatalf("sign-out with a failed wipe: %d", code)
+		t.Fatalf("sign-out with a failed deletion: %d", code)
 	}
-	if p := a.PendingWipes(); len(p) != 1 || p[0] != user {
-		t.Fatalf("pending wipes %v", p)
+	tb.usersErr = errors.New("the Supervisor is not answering")
+	if a.RemoveOrphans(context.Background()) || len(tb.removed) != 1 {
+		t.Fatalf("listed: removed %v", tb.removed)
 	}
-	now := time.Now()
-	a.RetryWipes(context.Background(), now) // not yet due
-	if len(tb.wiped) != 1 {
-		t.Fatalf("wiped %v before the retry was due", tb.wiped)
-	}
-	a.RetryWipes(context.Background(), now.Add(time.Minute)) // fails again: next in two minutes
-	a.RetryWipes(context.Background(), now.Add(2*time.Minute))
-	if len(tb.wiped) != 2 {
-		t.Fatalf("wiped %v: the second retry came before its wait", tb.wiped)
-	}
-	tb.wipeErr = nil
-	a.RetryWipes(context.Background(), now.Add(3*time.Minute))
-	if len(tb.wiped) != 3 || len(a.PendingWipes()) != 0 {
-		t.Fatalf("wiped %v, pending %v", tb.wiped, a.PendingWipes())
+	tb.usersErr = nil
+	a.RemoveOrphans(context.Background()) // fails again
+	tb.removeErr = nil
+	a.RemoveOrphans(context.Background())
+	if len(tb.removed) != 3 || len(tb.users) != 0 {
+		t.Fatalf("removed %v, pods of %v", tb.removed, tb.users)
 	}
 
-	// The user signs in again and a terminal sets the pod up before the retry: it is dropped, and
-	// the new tokens stay.
-	tb.wipeErr = errors.New("not answering")
+	// The deletion fails, then the user signs in again before the next run: their pod is theirs.
+	tb.users = []string{user}
+	tb.removeErr = &toolbox.RemoveError{Err: errors.New("not answering")}
 	call(t, h, "/api/signout", session, "")
-	tb.wipeErr = nil
+	tb.removeErr = nil
 	call(t, h, "/api/signin", session, signinBody(password))
-	tok, _ := a.Store.Get(user)
-	if err := a.setup(context.Background(), user, tok, toolbox.PodInfo{Name: "p", UID: "u"}, nil, toolbox.Access{}, true); err != nil {
-		t.Fatal(err)
-	}
-	wiped := len(tb.wiped)
-	a.RetryWipes(context.Background(), time.Now().Add(time.Hour))
-	if len(tb.wiped) != wiped || len(a.PendingWipes()) != 0 {
-		t.Errorf("wiped the new sign-in's pod: %v, pending %v", tb.wiped, a.PendingWipes())
+	removed := len(tb.removed)
+	a.RemoveOrphans(context.Background())
+	if len(tb.removed) != removed {
+		t.Errorf("removed the pod of a user who signed in again: %v", tb.removed)
 	}
 	if _, ok := a.Store.Get(user); !ok {
 		t.Error("the retry signed the user out")
 	}
 }
 
-// TestWipeOrphansListFails: when the pods cannot be listed at start, WipeOrphans says so (Run
-// tries again a minute later), and a pod it cannot wipe is left for RetryWipes.
-func TestWipeOrphansListFails(t *testing.T) {
-	a := newApp("Administrator@vsphere.local")
-	tb := a.Toolbox.(*fakeToolbox)
-	tb.users, tb.usersErr = []string{"gone@vsphere.local"}, errors.New("the Supervisor is not answering")
-	if a.WipeOrphans(context.Background()) || len(tb.wiped) != 0 {
-		t.Fatalf("listed: wiped %v", tb.wiped)
-	}
-	tb.usersErr, tb.wipeErr = nil, errors.New("not answering")
-	if !a.WipeOrphans(context.Background()) {
-		t.Fatal("not listed")
-	}
-	if p := a.PendingWipes(); len(p) != 1 || p[0] != "gone@vsphere.local" {
-		t.Errorf("pending wipes %v", p)
-	}
-}
-
 // TestExpiredSignOut: once a sign-in runs out, the user is signed out even while typing and with
-// idle sign-out off: their terminals end and their pod is wiped (V05).
+// idle sign-out off: their terminals end and their pod is removed (V05).
 func TestExpiredSignOut(t *testing.T) {
 	now := time.Now()
 	a := newApp("Administrator@vsphere.local")
@@ -556,14 +561,14 @@ func TestExpiredSignOut(t *testing.T) {
 	now = now.Add(9 * time.Hour)
 	a.Store.Touch("Administrator@vsphere.local")
 	a.SignOutExpired(context.Background())
-	if len(tb.wiped) != 0 {
+	if len(tb.removed) != 0 {
 		t.Fatal("signed out an hour before expiry")
 	}
 	now = now.Add(time.Hour)
 	a.Store.Touch("Administrator@vsphere.local") // still typing
 	a.SignOutExpired(context.Background())
-	if why := <-ended; len(tb.wiped) != 1 || !strings.Contains(why, "expired") {
-		t.Errorf("wiped %v, ended: %s", tb.wiped, why)
+	if why := <-ended; len(tb.removed) != 1 || !strings.Contains(why, "expired") {
+		t.Errorf("removed %v, ended: %s", tb.removed, why)
 	}
 	if len(a.Store.Expired()) != 0 {
 		t.Error("still listed as expired after the sign-out")

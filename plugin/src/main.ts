@@ -53,6 +53,9 @@ class ApiError extends Error {
   }
 }
 
+/** The sign-out button's label. */
+const SIGN_OUT = 'Sign out and delete toolbox';
+
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const encoder = new TextEncoder();
 
@@ -287,7 +290,10 @@ class Console {
 class Page {
   private info?: Info;
   private readonly console: Console;
-  private deleteArmed?: ReturnType<typeof setTimeout>;
+  /** Set for five seconds after a first click on Sign out and delete toolbox. */
+  private signOutArmed?: ReturnType<typeof setTimeout>;
+  /** The last sign-out could not delete the toolbox pod: the button tries again, unasked. */
+  private deletePending = false;
 
   constructor() {
     this.console = new Console($('terminal'), {
@@ -300,7 +306,6 @@ class Page {
     });
     $('reconnect').addEventListener('click', () => void this.console.connect());
     $('signout').addEventListener('click', () => void this.signOut());
-    $('delete').addEventListener('click', () => void this.deleteToolbox());
   }
 
   async start(): Promise<void> {
@@ -326,9 +331,8 @@ class Page {
     const until = info.expires ? new Date(info.expires) : undefined;
     $('expires').textContent = until ? `signed in until ${until.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : '';
     $<HTMLButtonElement>('reconnect').hidden = !info.signedIn;
-    // Shown signed out too: it removes any tokens a toolbox pod still holds.
+    // Shown signed out too: it deletes a toolbox pod that is still there.
     $<HTMLButtonElement>('signout').hidden = false;
-    $<HTMLButtonElement>('delete').hidden = false;
   }
 
   private status(text: string): void {
@@ -378,41 +382,42 @@ class Page {
     }
   }
 
+  /**
+   * Signs out and deletes the toolbox pod: the server forgets the user's sign-in, so that nobody at
+   * this browser can get a toolbox with the user's access without the password, and the pod, which
+   * holds the tokens kubectl uses, goes with its files, shell and programs. A second click within
+   * five seconds confirms; trying again after a deletion that failed needs no second click.
+   */
   private async signOut(): Promise<void> {
-    try {
-      this.console.hide();
-      this.show(await api<Info>('api/signout'));
-      this.status('Signed out: your tokens are gone from the server and your toolbox pod. Its shell and files stay.');
-      this.askPassword();
-    } catch (e) {
-      this.status(errorText(e));
-    }
-  }
-
-  /** Deletes the toolbox pod: a second click within five seconds confirms. */
-  private async deleteToolbox(): Promise<void> {
-    const button = $<HTMLButtonElement>('delete');
-    if (!this.deleteArmed) {
-      button.textContent = 'Click again to delete';
-      this.deleteArmed = setTimeout(() => {
-        this.deleteArmed = undefined;
-        button.textContent = 'Delete toolbox';
+    const button = $<HTMLButtonElement>('signout');
+    if (!this.deletePending && !this.signOutArmed) {
+      button.textContent = 'Click again: delete pod, files and shell';
+      this.signOutArmed = setTimeout(() => {
+        this.signOutArmed = undefined;
+        button.textContent = SIGN_OUT;
       }, 5000);
       return;
     }
-    clearTimeout(this.deleteArmed);
-    this.deleteArmed = undefined;
-    button.textContent = 'Delete toolbox';
+    clearTimeout(this.signOutArmed);
+    this.signOutArmed = undefined;
+    button.textContent = SIGN_OUT;
     button.disabled = true;
     try {
       this.console.hide();
-      this.show(await api<Info>('api/toolbox/delete'));
-      this.status('Your toolbox pod was deleted, with its files and shell. Reconnect creates a new one.');
-      if (!this.info?.signedIn) {
-        this.askPassword();
-      }
+      this.show(await api<Info>('api/signout'));
+      this.deletePending = false;
+      this.status('Signed out, and your toolbox pod was deleted with its files and shell. Sign in to start a new one.');
+      this.askPassword();
     } catch (e) {
-      this.status(errorText(e));
+      if (e instanceof ApiError && e.code === 'pending') {
+        // Signed out all the same.
+        this.deletePending = true;
+        this.status(e.message);
+        this.askPassword();
+        button.textContent = 'Try deleting again';
+      } else {
+        this.status(errorText(e));
+      }
     } finally {
       button.disabled = false;
     }
