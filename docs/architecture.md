@@ -110,7 +110,12 @@ token and CA, and a kubeconfig whose users point at those files (`tokenFile`), s
 itself holds no token. The files are mode 600, and each cluster's are named after the cluster
 (`cluster-<hash of its vSphere Namespace and name>`), never after its place in a list. The script
 writes each file whole (a new file, then a rename), the kubeconfig last, then removes the tokens
-of clusters that are gone, and keeps the user's current context. If that context is gone (its
+of clusters that are gone.
+
+The new kubeconfig takes over the user's current context, and the namespace the user chose for each
+context that is still there, before it is renamed into place. A command that runs during a setup,
+or after one that was interrupted, therefore finds the old kubeconfig or the new one, both with the
+user's choices, and never the new one's defaults. If the current context is gone (its
 cluster was deleted, or the user lost access to it), the current context still names it, so
 kubectl refuses to run (`context was not found for specified context`) until the user picks one
 with `kubectl config use-context` or passes `--context`: it never moves the user's next command to

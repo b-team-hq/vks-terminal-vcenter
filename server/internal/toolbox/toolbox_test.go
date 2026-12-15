@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -332,6 +334,228 @@ func TestSetupScriptKeepsLostContext(t *testing.T) {
 	setup(Access{Supervisor: sup, Clusters: []Cluster{cluster("ns", "b")}})
 	if c := current(); c != "ns/b" {
 		t.Errorf("after choosing ns/b: current context %q", c)
+	}
+}
+
+// setupPod is a pod's files, for running the setup script with the real kubectl.
+type setupPod struct {
+	t                 *testing.T
+	kubectl, kubeconf string
+	env               []string
+	supervisor        Endpoint
+	a, b              Cluster
+}
+
+// newSetupPod makes an empty pod; it skips the test without kubectl.
+func newSetupPod(t *testing.T) *setupPod {
+	t.Helper()
+	kubectl, err := exec.LookPath("kubectl")
+	if err != nil {
+		t.Skip("no kubectl")
+	}
+	dir := t.TempDir()
+	state, kc := filepath.Join(dir, "state"), filepath.Join(dir, "home", ".kube", "config")
+	if err := os.Mkdir(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cluster := func(name string) Cluster {
+		return Cluster{Namespace: "ns", Name: name, Endpoint: Endpoint{Server: "https://" + name + ".example:6443", Token: name + "-token"}}
+	}
+	return &setupPod{t: t, kubectl: kubectl, kubeconf: kc, a: cluster("a"), b: cluster("b"),
+		supervisor: Endpoint{Server: "https://sv.example:6443", Token: "sv-token"},
+		env: append(os.Environ(), "VKS_TERMINAL_STATE="+state, "KUBECONFIG="+kc,
+			"PATH="+filepath.Dir(kubectl)+":/usr/bin:/bin")}
+}
+
+// setup runs the setup script for the clusters, with more environment variables if given.
+func (p *setupPod) setup(clusters []Cluster, env ...string) (string, error) {
+	p.t.Helper()
+	files, err := Files(Access{Supervisor: p.supervisor, Namespaces: []string{"ns"}, Clusters: clusters})
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	// The script runs as process $SETUP_PID, for a shim to kill.
+	cmd := exec.Command("sh", "-c", `SETUP_PID=$$ exec sh -c "$0"`, setupScript)
+	cmd.Env = append(append([]string(nil), p.env...), env...)
+	cmd.Stdin = bytes.NewReader(SetupInput(files))
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+func (p *setupPod) mustSetup(clusters ...Cluster) {
+	p.t.Helper()
+	if out, err := p.setup(clusters); err != nil || out != "done" {
+		p.t.Fatalf("setup: %v %s", err, out)
+	}
+}
+
+// kube runs kubectl as the user's shell does.
+func (p *setupPod) kube(args ...string) (string, error) {
+	cmd := exec.Command(p.kubectl, args...)
+	cmd.Env = p.env
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+func (p *setupPod) mustKube(args ...string) string {
+	p.t.Helper()
+	out, err := p.kube(args...)
+	if err != nil {
+		p.t.Fatalf("kubectl %v: %v %s", args, err, out)
+	}
+	return out
+}
+
+// shim puts a kubectl in front of the real one: the script body runs with $real set. It returns
+// the PATH that finds it.
+func (p *setupPod) shim(body string) string {
+	p.t.Helper()
+	dir := p.t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "kubectl"), []byte("#!/bin/sh\nreal='"+p.kubectl+"'\n"+body), 0o755); err != nil {
+		p.t.Fatal(err)
+	}
+	return "PATH=" + dir + ":" + filepath.Dir(p.kubectl) + ":/usr/bin:/bin"
+}
+
+var (
+	currentLine   = regexp.MustCompile(`(?m)^\s*"?current-context"?: *"?([^",\n]*)`)
+	namespaceOfNS = `jsonpath={.contexts[?(@.name=="ns")].context.namespace}`
+)
+
+// TestSetupScriptConcurrentReads reads the kubeconfig without pause, as kubectl commands running
+// beside the setup do, while clusters come and go: every read finds a whole file with the context
+// the user chose, also when that context has gone.
+func TestSetupScriptConcurrentReads(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		chosen string
+		steps  func(p *setupPod) [][]Cluster
+	}{
+		// Files alone would choose supervisor for two clusters, and the only cluster for one.
+		{"expansion", "ns/a", func(p *setupPod) [][]Cluster { return [][]Cluster{{p.a, p.b}, {p.a}} }},
+		{"contraction", "ns/a", func(p *setupPod) [][]Cluster { return [][]Cluster{{p.a, p.b}, {p.b}} }},
+		{"all clusters gone", "ns/a", func(p *setupPod) [][]Cluster { return [][]Cluster{{p.a}, {}} }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := newSetupPod(t)
+			p.mustSetup(p.a)
+			p.mustKube("config", "use-context", c.chosen)
+			stop, read := make(chan struct{}), make(chan map[string]int)
+			go func() {
+				seen := map[string]int{}
+				for {
+					select {
+					case <-stop:
+						read <- seen
+						return
+					default:
+					}
+					b, err := os.ReadFile(p.kubeconf)
+					if err != nil {
+						seen["error: "+err.Error()]++
+					} else if m := currentLine.FindSubmatch(b); m == nil {
+						seen["no current context"]++
+					} else {
+						seen[string(m[1])]++
+					}
+				}
+			}()
+			for range 5 {
+				for _, clusters := range c.steps(p) {
+					p.mustSetup(clusters...)
+				}
+			}
+			close(stop)
+			seen := <-read
+			if len(seen) != 1 || seen[c.chosen] == 0 {
+				t.Errorf("reads during the setups found %v, want only %s", seen, c.chosen)
+			}
+		})
+	}
+}
+
+// TestSetupScriptInterrupted stops the setup at each kubectl command it runs, and makes each fail:
+// the kubeconfig in place keeps the user's choices every time, and the next setup completes. Only
+// when kubectl cannot read the old kubeconfig (command 1) are they lost, to no current context.
+func TestSetupScriptInterrupted(t *testing.T) {
+	for _, how := range []struct{ name, stop string }{
+		{"killed", "kill -9 $SETUP_PID; exit 1"},
+		{"kubectl fails", "echo no >&2; exit 1"},
+	} {
+		// More commands than the script runs: the last rounds are not interrupted.
+		for at := 1; at <= 6; at++ {
+			context, namespace := "ns/a", "apps"
+			if at == 1 && how.name != "killed" {
+				context, namespace = "", "ns"
+			}
+			p := newSetupPod(t)
+			p.mustSetup(p.a, p.b)
+			p.mustKube("config", "use-context", "ns/a")
+			p.mustKube("config", "set-context", "ns", "--namespace=apps")
+			count := filepath.Join(t.TempDir(), "count")
+			path := p.shim(`c=$(($(cat "$COUNT" 2>/dev/null || echo 0) + 1)); echo $c > "$COUNT"
+if [ $c = ` + strconv.Itoa(at) + ` ]; then ` + how.stop + `; fi
+exec "$real" "$@"
+`)
+			out, err := p.setup([]Cluster{p.b}, "COUNT="+count, path)
+			if got := p.mustKube("config", "view", "-o", "jsonpath={.current-context}"); got != context {
+				t.Errorf("%s at command %d (%v %s): current context %q", how.name, at, err, out, got)
+			}
+			p.mustSetup(p.b)
+			if got := p.mustKube("config", "view", "-o", "jsonpath={.current-context}"); got != context {
+				t.Errorf("%s at command %d, then a setup: current context %q", how.name, at, got)
+			}
+			if got := p.mustKube("config", "view", "-o", namespaceOfNS); got != namespace {
+				t.Errorf("%s at command %d, then a setup: namespace %q", how.name, at, got)
+			}
+			if left, _ := filepath.Glob(p.kubeconf + ".*"); len(left) != 0 {
+				t.Errorf("%s at command %d, then a setup: left %v", how.name, at, left)
+			}
+		}
+	}
+}
+
+// TestSetupScriptKeepsChoices: the namespace chosen for a context is in the new kubeconfig from the
+// start, and a kubeconfig without a current context does not get one.
+func TestSetupScriptKeepsChoices(t *testing.T) {
+	p := newSetupPod(t)
+	p.mustSetup(p.a, p.b)
+	p.mustKube("config", "use-context", "ns")
+	p.mustKube("config", "set-context", "ns", "--namespace=apps")
+	p.mustKube("config", "set-context", "ns/b", "--namespace=gone")
+	// What each kubectl command of the setup would find in the kubeconfig in place.
+	log := filepath.Join(t.TempDir(), "log")
+	path := p.shim(`"$real" config view --minify -o 'jsonpath={.current-context} {.contexts[0].context.namespace}{"\n"}' >> "$LOG" 2>&1
+exec "$real" "$@"
+`)
+	if out, err := p.setup([]Cluster{p.a}, "LOG="+log, path); err != nil || out != "done" {
+		t.Fatalf("setup: %v %s", err, out)
+	}
+	b, _ := os.ReadFile(log)
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	for _, l := range append(lines, p.mustKube("config", "view", "--minify", "-o", "jsonpath={.current-context} {.contexts[0].context.namespace}")) {
+		if l != "ns apps" {
+			t.Errorf("a command during or after the setup would use %q, want ns apps", l)
+		}
+	}
+	if contexts := p.mustKube("config", "get-contexts", "-o", "name"); strings.Contains(contexts, "ns/b") {
+		t.Errorf("the namespace of a context that is gone brought it back: %s", contexts)
+	}
+
+	// Nor does a kubeconfig the user broke, which the setup replaces.
+	if err := os.WriteFile(p.kubeconf, []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.mustSetup(p.b)
+	if out, err := p.kube("config", "current-context"); err == nil {
+		t.Errorf("after a broken kubeconfig, the current context is %q", out)
+	}
+
+	p.mustKube("config", "use-context", "ns/b")
+	p.mustKube("config", "unset", "current-context")
+	p.mustSetup(p.b)
+	if out, err := p.kube("config", "current-context"); err == nil {
+		t.Errorf("no current context became %q", out)
 	}
 }
 

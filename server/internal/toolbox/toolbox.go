@@ -254,21 +254,52 @@ func Files(a Access) ([]File, error) {
 // line for each, the data in base64, or "-" to keep the pod's file of that name. It writes each
 // file whole (a new file, then a rename) in the order given, the kubeconfig last, and only then
 // removes the tokens and CAs it was not given, so the kubeconfig never names a file that is not
-// there. It keeps the user's current context, even when the new kubeconfig no longer has it: kubectl
-// then refuses to run without --context ("context was not found") rather than send the user's next
-// command to whichever cluster the new kubeconfig would pick. It also keeps the namespace the user
-// chose for each context that is still there (kubens, or kubectl config set-context --namespace),
-// so a later setup does not move them back to the default one. It reads exactly what it needs, as
-// the exec cannot close stdin.
+// there. It reads exactly what it needs, as the exec cannot close stdin.
+//
+// The new kubeconfig takes over the user's choices from the one it replaces before it is renamed
+// into place, so that a kubectl that runs meanwhile, or after a setup that was interrupted, finds
+// either kubeconfig with those choices and never the new one with its defaults:
+//   - the current context, even when the new kubeconfig no longer has it: kubectl then refuses to
+//     run without --context ("context was not found") rather than send the user's next command to
+//     whichever cluster the new kubeconfig would pick. No current context stays none. Only a pod
+//     with no kubeconfig yet gets the new one's own current context.
+//   - the namespace of each context that is still there.
+//
+// If a choice cannot be carried over, the setup fails and the old kubeconfig stays. If kubectl cannot
+// read the old one at all (the user broke it), the new one takes its place with no current context.
 const setupScript = `set -eu
 s=${VKS_TERMINAL_STATE:-` + State + `}
 umask 077
+tab=$(printf '\t')
+nl='
+'
 read -r n
 case $n in ''|*[!0-9]*) echo "bad file count" >&2; exit 1;; esac
-cur=$(kubectl config current-context 2>/dev/null || true)
-tab=$(printf '\t')
-contexts='{range .contexts[*]}{.name}{"\t"}{.context.namespace}{"\n"}{end}'
-chosen=$(kubectl config view -o jsonpath="$contexts" 2>/dev/null || true)
+# choices FILE: kubeconfig FILE's current context, then each context and its namespace.
+choices() {
+  kubectl --kubeconfig "$1" config view 2>/dev/null \
+    -o jsonpath='{.current-context}{"\n"}{range .contexts[*]}{.name}{"\t"}{.context.namespace}{"\n"}{end}'
+}
+# keep_choices OLD NEW: gives kubeconfig NEW the current context and the namespaces of OLD.
+keep_choices() {
+  old=$(choices "$1") || old=
+  now=$(choices "$2")
+  cur=${old%%"$nl"*}
+  if [ -n "$cur" ]; then
+    kubectl --kubeconfig "$2" config set -- current-context "$cur" >/dev/null
+  else
+    kubectl --kubeconfig "$2" config unset current-context >/dev/null
+  fi
+  while IFS=$tab read -r name ns; do
+    [ -n "$name" ] && [ -n "$ns" ] || continue
+    case $nl$now$nl in
+      *"$nl$name$tab$ns$nl"*) ;;
+      *"$nl$name$tab"*) kubectl --kubeconfig "$2" config set-context --namespace="$ns" -- "$name" >/dev/null;;
+    esac
+  done <<EOF
+$old
+EOF
+}
 given=' '
 i=0
 while [ "$i" -lt "$n" ]; do
@@ -281,8 +312,17 @@ while [ "$i" -lt "$n" ]; do
     *) echo "unexpected file $name" >&2; exit 1;;
   esac
   if [ "$data" != - ]; then
-    printf '%s' "$data" | base64 -d > "$f.new"
-    mv -f "$f.new" "$f"
+    new=$f.new
+    if [ "$name" = kubeconfig ]; then
+      # A name of this setup's own: what an interrupted one left behind is never built upon.
+      rm -f "$f.new" "$f.new."*
+      new=$f.new.$$
+    fi
+    printf '%s' "$data" | base64 -d > "$new"
+    if [ "$name" = kubeconfig ] && [ -s "$f" ] && command -v kubectl >/dev/null; then
+      keep_choices "$f" "$new"
+    fi
+    mv -f "$new" "$f"
   elif [ "$name" = kubeconfig ]; then
     echo "the kubeconfig cannot be kept" >&2; exit 1
   fi
@@ -293,23 +333,6 @@ for f in "$s"/supervisor-* "$s"/cluster-*; do
   [ -e "$f" ] || continue
   case $given in *" ${f##*/} "*) ;; *) rm -f "$f";; esac
 done
-case $given in
-  *" kubeconfig "*)
-    now=$(kubectl config view -o jsonpath="$contexts" 2>/dev/null || true)
-    printf '%s\n' "$chosen" | while IFS=$tab read -r name ns; do
-      [ -n "$name" ] && [ -n "$ns" ] || continue
-      printf '%s\n' "$now" | grep -qxF -- "$name$tab$ns" && continue
-      printf '%s\n' "$now" | cut -f1 | grep -qxF -- "$name" || continue
-      kubectl config set-context "$name" --namespace="$ns" >/dev/null || true
-    done;;
-esac
-if [ -n "$cur" ]; then
-  if kubectl config get-contexts -o name 2>/dev/null | grep -qxF -- "$cur"; then
-    kubectl config use-context "$cur" >/dev/null
-  else
-    kubectl config set current-context "$cur" >/dev/null
-  fi
-fi
 echo done
 `
 
