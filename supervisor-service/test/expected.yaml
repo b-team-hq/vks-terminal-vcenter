@@ -2,11 +2,15 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: vks-terminal-vcenter
+  labels:
+    app.kubernetes.io/part-of: vks-terminal-vcenter
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: vks-terminal-vcenter
+  labels:
+    app.kubernetes.io/part-of: vks-terminal-vcenter
 rules:
 - apiGroups:
   - ""
@@ -59,6 +63,8 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: vks-terminal-vcenter
+  labels:
+    app.kubernetes.io/part-of: vks-terminal-vcenter
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
@@ -72,6 +78,8 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: vks-terminal-vcenter-settings
+  labels:
+    app.kubernetes.io/part-of: vks-terminal-vcenter
 data:
   settings.json: '{"idleSignOutMinutes":60,"namespace":"svc-vks-terminal-vcenter-abcde","requiredPrivilege":"Namespaces.Manage","supervisor":{"endpoint":"192.0.2.10"},"toolboxImage":"ghcr.io/b-team-hq/vks-terminal/vks-terminal@sha256:56ff5453fed935f41bdb03ff3016273dfbb74d86b920c2bae137a683af7acddd","vcenter":{"address":"","caBundle":"-----BEGIN CERTIFICATE-----\nnot a certificate: the templates only pass it on\n-----END CERTIFICATE-----\n","host":"vcenter.example.com"}}'
 ---
@@ -81,6 +89,7 @@ metadata:
   name: vks-terminal-vcenter
   labels:
     app.kubernetes.io/name: vks-terminal-vcenter
+    app.kubernetes.io/part-of: vks-terminal-vcenter
 spec:
   replicas: 1
   strategy:
@@ -92,6 +101,7 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: vks-terminal-vcenter
+        app.kubernetes.io/part-of: vks-terminal-vcenter
       annotations:
         vks-terminal-vcenter.b-team-hq.github.io/settings: 11b51b03ad9f563e04a8064897d4446a6a8b7a606bf4f3814368bc621b0f1b1f
     spec:
@@ -143,6 +153,8 @@ apiVersion: v1
 kind: Service
 metadata:
   name: vks-terminal-vcenter
+  labels:
+    app.kubernetes.io/part-of: vks-terminal-vcenter
 spec:
   type: LoadBalancer
   selector:

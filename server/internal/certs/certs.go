@@ -32,6 +32,10 @@ const (
 	ConfigMapName = "vks-terminal-vcenter-certificate"
 )
 
+// Labels mark the Secret and the ConfigMap as VKS Terminal's, as the service's other objects are,
+// so that the installer finds them all.
+var Labels = map[string]string{"app.kubernetes.io/part-of": "vks-terminal-vcenter"}
+
 // Load returns the server's certificate, making and keeping it the first time.
 func Load(ctx context.Context, k *kube.Client, namespace string) (tls.Certificate, error) {
 	ns := url.PathEscape(namespace)
@@ -47,7 +51,7 @@ func Load(ctx context.Context, k *kube.Client, namespace string) (tls.Certificat
 		}
 		err = k.Do(ctx, "POST", "/api/v1/namespaces/"+ns+"/secrets", map[string]any{
 			"apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/tls",
-			"metadata": map[string]any{"name": SecretName},
+			"metadata": map[string]any{"name": SecretName, "labels": Labels},
 			"data": map[string]string{
 				"tls.crt": base64.StdEncoding.EncodeToString(certPEM),
 				"tls.key": base64.StdEncoding.EncodeToString(keyPEM),
@@ -81,7 +85,7 @@ func publish(ctx context.Context, k *kube.Client, ns, certPEM string) error {
 	path := "/api/v1/namespaces/" + ns + "/configmaps"
 	cm := map[string]any{
 		"apiVersion": "v1", "kind": "ConfigMap",
-		"metadata": map[string]any{"name": ConfigMapName},
+		"metadata": map[string]any{"name": ConfigMapName, "labels": Labels},
 		"data":     map[string]string{"tls.crt": certPEM},
 	}
 	var have struct {
