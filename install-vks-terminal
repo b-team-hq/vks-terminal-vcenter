@@ -507,7 +507,10 @@ PRODUCT_TYPES+='endpointslices.discovery.k8s.io roles.rbac.authorization.k8s.io 
 sweep() {
   local ns=$1 gv base group res
   : >"$work/ours"; : >"$work/theirs"; : >"$work/unchecked"; : >"$work/types"
-  k /apis >"$work/groups" && [ -s "$work/groups" ] || { echo "the Supervisor's API groups: $(kwhy)"; return 1; }
+  if ! k /apis >"$work/groups" || ! [ -s "$work/groups" ]; then
+    echo "the Supervisor's API groups: $(kwhy)"
+    return 1
+  fi
   for gv in v1 $(jq -r '.groups[]?.preferredVersion.groupVersion // empty' "$work/groups"); do
     if [ "$gv" = v1 ]; then base=/api/v1; group=''; else base=/apis/$gv; group=.${gv%/*}; fi
     kcall GET "$base"
@@ -518,7 +521,7 @@ sweep() {
     esac
     for res in $(jq -r '.resources[]? | select(.namespaced == true and (.name | contains("/") | not)
         and ((.verbs // []) | index("list"))) | .name' "$work/kbody"); do
-      [ "$res$group" != events ] && [ "$res$group" != events.events.k8s.io ] || continue
+      case $res$group in events | events.events.k8s.io) continue ;; esac
       echo "$res$group $base" >>"$work/types"
       kcall GET "$base/namespaces/$ns/$res"
       case $(cat "$work/kcode") in
@@ -714,9 +717,10 @@ installed_setting() {
 # kept KEY OPTION: the installed service's KEY, in $v. If it cannot be read, the run ends here, with
 # nothing changed, rather than reset it without a word.
 kept() {
-  v=$(installed_setting "$1") && [[ $v != *[[:cntrl:]]* ]] ||
+  if ! v=$(installed_setting "$1") || [[ $v == *[[:cntrl:]]* ]]; then
     die "cannot read $1 in the settings vCenter keeps for the installed service, so an upgrade could lose it." \
       "Nothing changed. Pass $2 to set it, or --reset-settings, with every option you need, to start from this version's defaults."
+  fi
 }
 
 # keep_settings: on an upgrade, the settings given at the last install or upgrade that this run does
