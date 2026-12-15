@@ -29,6 +29,9 @@ With podman, on macOS or Linux. Go runs in a container pinned by digest, without
 make check        # gofmt, go vet and the tests
 make image        # vks-terminal-vcenter:<version>, with the page built in (it builds ../plugin first)
 make test-image   # its version, and a licence for everything in it
+make check-shell SHELL_PROGRAM=/path/to/vks-terminal-shell DTACH=/usr/bin/dtach
+                  # the shell's command with a build of the toolbox image's vks-terminal-shell, which
+                  # make check skips (the Go image has neither it nor dtach)
 ```
 
 `build/Containerfile` builds the image: a static binary on `scratch`, running as user 1000, with
