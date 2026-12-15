@@ -3,3 +3,4 @@
 /supervisor-service/dist/
 /server/internal/webui/dist/*
 !/server/internal/webui/dist/placeholder.txt
+__pycache__/

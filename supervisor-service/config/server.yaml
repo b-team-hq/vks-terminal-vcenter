@@ -5,6 +5,8 @@
 #! The server of VKS Terminal for vCenter, in the service's own vSphere Namespace. It creates the
 #! users' toolbox pods there with its service account, which may manage only pods, its TLS Secret and
 #! the ConfigMap that publishes its certificate.
+#! Everything here, and what the server makes, is labelled app.kubernetes.io/part-of:
+#! vks-terminal-vcenter, by which the installer's --status and --remove find it.
 #@ load("@ytt:data", "data")
 #@ load("@ytt:json", "json")
 #@ load("@ytt:sha256", "sha256")
@@ -18,16 +20,20 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: vks-terminal-vcenter
+  labels:
+    app.kubernetes.io/part-of: vks-terminal-vcenter
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: vks-terminal-vcenter
+  labels:
+    app.kubernetes.io/part-of: vks-terminal-vcenter
 rules:
   - apiGroups: [""]
     resources: [pods]
-    #! list: at start, the server finds the toolbox pods whose users a restart signed out, to
-    #! remove their tokens.
+    #! list: every minute, the server finds the toolbox pods of users who are not signed in (all of
+    #! them after a restart), to delete them.
     verbs: [get, list, create, delete]
   - apiGroups: [""]
     resources: [pods/log]
@@ -51,6 +57,8 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: vks-terminal-vcenter
+  labels:
+    app.kubernetes.io/part-of: vks-terminal-vcenter
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
@@ -64,6 +72,8 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: vks-terminal-vcenter-settings
+  labels:
+    app.kubernetes.io/part-of: vks-terminal-vcenter
 data:
   settings.json: #@ settings
 ---
@@ -73,6 +83,7 @@ metadata:
   name: vks-terminal-vcenter
   labels:
     app.kubernetes.io/name: vks-terminal-vcenter
+    app.kubernetes.io/part-of: vks-terminal-vcenter
 spec:
   #! One replica: the signed-in users' tokens are in its memory.
   replicas: 1
@@ -85,6 +96,7 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: vks-terminal-vcenter
+        app.kubernetes.io/part-of: vks-terminal-vcenter
       annotations:
         vks-terminal-vcenter.b-team-hq.github.io/settings: #@ sha256.sum(settings)
     spec:
@@ -137,6 +149,8 @@ apiVersion: v1
 kind: Service
 metadata:
   name: vks-terminal-vcenter
+  labels:
+    app.kubernetes.io/part-of: vks-terminal-vcenter
 spec:
   type: LoadBalancer
   selector:

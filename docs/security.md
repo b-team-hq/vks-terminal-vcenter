@@ -21,16 +21,19 @@ parts work together is in [architecture.md](architecture.md).
 | --- | --- | --- | --- |
 | The user's vSphere password | The server's memory, during one sign-in request | Until the request ends (cleared, best effort) | Sign in as the user anywhere |
 | The vSphere Client session token | Each API request's header | One request; the clone made from it is logged out | Whatever the user can in vCenter, until the vSphere Client session ends |
-| The user's Supervisor token | The server's memory, and the user's toolbox pod | Ten hours from sign-in at most; until sign-out, or an idle hour (`idleSignOutMinutes`) | Whatever the user can on the Supervisor |
+| The user's Supervisor token | The server's memory, and the user's toolbox pod | Ten hours from sign-in at most; until sign-out (which deletes the pod), or an idle hour (`idleSignOutMinutes`) | Whatever the user can on the Supervisor |
 | A token for each VKS cluster | The server's memory, and the user's toolbox pod | As the Supervisor token | Whatever the user can in that cluster |
 | A terminal ticket | The server's memory, and the websocket URL | One minute, used once | Open the user's terminal |
 | The server's TLS key | The Secret `vks-terminal-vcenter-tls` | Until `--remove` | Answer as the server to vCenter's plugin proxy |
 
-The pods keep tokens on a memory-backed volume, never on a disk. Signing out, by hand or after the
-idle time, removes them from the pod as well as from the server and ends the user's open
-terminals. A server restart forgets every sign-in, and the server then removes the tokens from
-every pod whose user is not signed in. A pod whose host stops answering (state Unknown) cannot be
-reached: signing out says so, and deleting the toolbox is the way to be sure.
+The pods keep tokens on a memory-backed volume, never on a disk. Credentials live in two places,
+the server (the sign-in, which can supply new tokens) and the pod (the tokens kubectl uses), so
+signing out ends both: by hand (**Sign out and delete toolbox**), after the idle time or at expiry,
+the server forgets the sign-in, ends the user's open terminals, removes the tokens from the pod and
+deletes the pod, which ends any program that had read them. A toolbox pod exists only while its
+user is signed in: a server restart forgets every sign-in, and the server then deletes every pod
+whose user is not signed in. A pod whose host stops answering (state Unknown) cannot be reached or
+wiped: signing out says the pod may still hold the tokens, and the server keeps trying to delete it.
 
 Signing out does not revoke the tokens at the Supervisor, which offers no way to: a copy taken
 before then (by a program in the pod, or by someone who could exec into it) still works until it
@@ -47,7 +50,7 @@ Within it, the server checks the pods it uses: a pod with the user's pod name th
 for that user is refused for the terminal, sign-out and deletion, so the server writes no tokens
 into it. The setup script writes only the files it knows, into its own folder and the kubeconfig.
 
-Programs still running in a pod keep what they read before the user signed out, until they exit.
+Signing out deletes the pod, so no program in it outlives the sign-out with the tokens it read.
 
 ## The page
 
