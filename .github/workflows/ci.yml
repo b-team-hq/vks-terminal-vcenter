@@ -3,10 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # CI: checks and builds every component of VKS Terminal for vCenter on GitHub's runners, with each
-# component's Makefile, shellchecks the bash installer, and runs the installers (the Go one, and the
-# bash and PowerShell ones it replaces) against a fake vCenter (test/installer/): the Go one on
-# every system a release has it for, the PowerShell one on Windows too. It publishes nothing: its
-# token can only read the repository, and it logs in to no registry.
+# component's Makefile, and runs the installer against a fake vCenter (test/installer/) on every
+# system a release has it for: Linux, macOS and Windows. It publishes nothing: its token can only
+# read the repository, and it logs in to no registry.
 # "CI result" sums up the run in one check.
 name: CI
 
@@ -140,13 +139,12 @@ jobs:
       - name: Render the templates as the Supervisor would, and build the Supervisor Service file
         run: make -C supervisor-service test
 
-  # The Go installer (installer/), built for every system, and the two script installers it
-  # replaces: the same scenarios run on all three, and what the Go one says and does in them is
-  # compared with what the bash one does (test/installer/compare_installers.py).
+  # The installer (installer/): checked, built for every system a release has it for, twice to
+  # the same bytes, and run, whole, against a fake vCenter (test/installer/).
   installer:
     name: installer
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -159,21 +157,8 @@ jobs:
           (cd installer/dist && sha256sum install-vks-terminal_* test/*) | tee "$RUNNER_TEMP/first"
           make -C installer build
           (cd installer/dist && sha256sum install-vks-terminal_* test/*) | diff "$RUNNER_TEMP/first" -
-      - name: Shellcheck, and the script installers' usage
-        run: |
-          shellcheck install-vks-terminal
-          bash install-vks-terminal --help > /dev/null
-          out=$(bash install-vks-terminal --status --reset-settings </dev/null 2>&1) && exit 1
-          grep -q -- '--reset-settings goes with --install' <<<"$out"
-          # The release can stamp its version in (release.yml).
-          grep -qx 'release_version=1.2.3' <(sed 's/^release_version=$/release_version=1.2.3/' install-vks-terminal)
-          pwsh -NoProfile -File install-vks-terminal.ps1 -Help > /dev/null
-          q="'"
-          grep -qxF "\$ReleaseVersion = '1.2.3'" <(sed "s/^\\\$ReleaseVersion = $q$q\$/\\\$ReleaseVersion = ${q}1.2.3$q/" install-vks-terminal.ps1)
-      - name: The three installers install, upgrade, show and remove, with a fake vCenter, and the Go one says and does what the bash one does
-        run: |
-          SHELLS=bash,pwsh,go INSTALL_VKS_TERMINAL="$GITHUB_WORKSPACE/installer/dist/test/install-vks-terminal_Linux_x86_64" \
-            python3 test/installer/compare_installers.py
+      - name: It installs, upgrades, shows and removes, with a fake vCenter
+        run: make -C installer test
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: installer
@@ -215,72 +200,7 @@ jobs:
           usage=$("installer/dist/$FILE" --help)
           grep -q '^usage: install-vks-terminal ' <<<"$usage"
       - name: It installs, upgrades, shows and removes, with a fake vCenter
-        run: SHELLS=go INSTALL_VKS_TERMINAL="$GITHUB_WORKSPACE/installer/dist/test/$FILE" "$PYTHON" test/installer/test_installer.py -v
-      # For the record only: the bash installer has never run on macOS in CI. This says whether it
-      # passes the scenarios there, and whether the Go one says and does the same.
-      - name: The bash installer here, and the Go one beside it (does not fail the job)
-        if: runner.os == 'macOS'
-        continue-on-error: true
-        run: SHELLS=bash,go INSTALL_VKS_TERMINAL="$GITHUB_WORKSPACE/installer/dist/test/$FILE" "$PYTHON" test/installer/compare_installers.py -v
-
-  installer-windows:
-    name: installer (Windows)
-    runs-on: windows-2025
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Windows PowerShell 5.1 and PowerShell 7 run it, up to its first connection
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          # expect PS EXIT PATTERN ARGS...: running the installer with ARGS exits EXIT, and says PATTERN
-          function expect([string]$ps, [int]$exit, [string]$pattern) {
-            $out = & $ps -NoProfile -NonInteractive -File install-vks-terminal.ps1 @args 2>&1 | Out-String
-            if ($LASTEXITCODE -ne $exit -or $out -notmatch $pattern) {
-              throw "${ps} install-vks-terminal.ps1 $args exited $LASTEXITCODE, not $exit, or did not say '$pattern':`n$out"
-            }
-          }
-          foreach ($ps in 'powershell', 'pwsh') {
-            expect $ps 0 '^usage: install-vks-terminal\.ps1' -Help
-            expect $ps 1 "parameter name 'Bogus'" -Bogus
-            expect $ps 1 'one of -Install, -Register' -Status -Remove
-            expect $ps 1 '-ResetSettings goes with -Install' -Status -ResetSettings
-            # Without a console it asks nothing: it says what to pass instead.
-            expect $ps 1 'pass -VCenter HOST, or run this in a console' -Status
-            # Nothing listens there, so it gets no certificate to check.
-            expect $ps 1 'could not connect to https://127\.0\.0\.1:9/' -Status -VCenter 127.0.0.1:9 -User u
-          }
-          # GitHub ends a pwsh step with exit $LASTEXITCODE: the last run above exits 1 on purpose.
-          exit 0
-      - name: Its text runs as irm gives it, in Windows PowerShell 5.1
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $out = & ([scriptblock]::Create([IO.File]::ReadAllText("$PWD\install-vks-terminal.ps1"))) -Help | Out-String
-          if ($out -notmatch 'usage: install-vks-terminal\.ps1') { throw "no usage: $out" }
-      - name: It installs, upgrades, shows and removes, with a fake vCenter
-        shell: pwsh
-        run: |
-          $env:SHELLS = 'powershell,pwsh'
-          python test/installer/test_installer.py -v
-          exit $LASTEXITCODE
-      - name: PSScriptAnalyzer
-        shell: pwsh
-        run: |
-          if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) {
-            Install-Module PSScriptAnalyzer -RequiredVersion 1.24.0 -Scope CurrentUser -Force
-          }
-          # Excluded: it writes to the console on purpose; its Remove- and New- functions are
-          # internal, asked about as a whole; plural nouns read better here; its one non-ASCII
-          # character is the copyright sign, in a comment (a BOM would break irm | iex); and its
-          # functions read the options from the script block, which the unused-parameter rule misses.
-          $found = Invoke-ScriptAnalyzer -Path install-vks-terminal.ps1 -Severity Warning, Error -ExcludeRule `
-            PSAvoidUsingWriteHost, PSUseShouldProcessForStateChangingFunctions, PSUseSingularNouns, `
-            PSUseBOMForUnicodeEncodedFile, PSReviewUnusedParameter
-          $found | Format-Table -AutoSize -Wrap RuleName, Line, Message
-          if ($found) { exit 1 }
+        run: INSTALL_VKS_TERMINAL="$GITHUB_WORKSPACE/installer/dist/test/$FILE" "$PYTHON" test/installer/test_installer.py -v
 
   image:
     name: image
@@ -308,7 +228,7 @@ jobs:
 
   result:
     name: CI result
-    needs: [server, setup, shell, plugin, supervisor-service, installer, installer-systems, installer-windows, image]
+    needs: [server, setup, shell, plugin, supervisor-service, installer, installer-systems, image]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 2

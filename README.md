@@ -26,13 +26,16 @@ Needs vCenter 9 with a Supervisor that gives out load balancer addresses and pul
 1. A vCenter administrator installs it, from macOS or Linux:
 
    ```bash
-   curl -fsSL https://github.com/b-team-hq/vks-terminal-vcenter/releases/latest/download/install-vks-terminal | bash
+   curl -fsSLo install-vks-terminal "https://github.com/b-team-hq/vks-terminal-vcenter/releases/latest/download/install-vks-terminal_$(uname -s)_$(uname -m)"
+   chmod +x install-vks-terminal
+   ./install-vks-terminal
    ```
 
    or from Windows, in PowerShell:
 
    ```powershell
-   irm https://github.com/b-team-hq/vks-terminal-vcenter/releases/latest/download/install-vks-terminal.ps1 | iex
+   curl.exe -fsSLo install-vks-terminal.exe https://github.com/b-team-hq/vks-terminal-vcenter/releases/latest/download/install-vks-terminal_Windows_x86_64.exe
+   .\install-vks-terminal.exe
    ```
 
 2. Users reload the vSphere Client and [open a terminal](#open-a-terminal).
@@ -46,17 +49,18 @@ The installer asks for what it needs, and asks before it changes anything.
   Client reaches the page through vCenter.
 - The Supervisor must reach vCenter by the name its certificate gives, and pull from `ghcr.io`, or
   from a registry the images are mirrored to.
-- A vCenter administrator to install it: from macOS or Linux, with bash, curl, jq, openssl and
-  unzip; or from Windows, with PowerShell 5.1 or 7. The machine must reach vCenter, the
-  Supervisor's API endpoint, the service's load balancer address on port 443, and GitHub. To open a
-  terminal, a user needs the **Namespaces.Manage** privilege on vCenter's root folder, and their
-  password, typed once in the page.
+- A vCenter administrator to install it: from macOS 13 or later, Linux, or Windows 10 or Windows
+  Server 2019 or later. The installer is one file, with nothing to install first: one for x86-64
+  and one for Arm on macOS and on Linux, and one for x86-64 on Windows. The machine must reach
+  vCenter, the Supervisor's API endpoint, the service's load balancer address on port 443, and
+  GitHub. To open a terminal, a user needs the **Namespaces.Manage** privilege on vCenter's root
+  folder, and their password, typed once in the page.
 
 ## What the installer does
 
-[`install-vks-terminal`](install-vks-terminal), or on Windows
-[`install-vks-terminal.ps1`](install-vks-terminal.ps1), asks for vCenter's address, a vSphere user and
-their password, and the Supervisor if vCenter has more than one. VKS Terminal for vCenter runs on
+`install-vks-terminal` (its source is in [installer](installer/README.md)) asks for vCenter's
+address, a vSphere user and their password, and the Supervisor if vCenter has more than one. VKS
+Terminal for vCenter runs on
 one Supervisor per vCenter: its plugin is one per vCenter, so the installer refuses a second
 Supervisor ([why, and what could change that](docs/architecture.md#more-than-one-supervisor)). If this machine does not trust
 vCenter's certificate, it finds the root CA in vCenter's own CA list and shows its fingerprint to
@@ -82,15 +86,8 @@ move it to the new release's (with `--yes`, it does). Pass an option again to ch
 `--reset-settings` to start from the new release's defaults. If it cannot read a setting vCenter
 keeps for the installed service, it stops before it changes anything and says which option to pass.
 
-Piped from curl, options go after `bash -s --`, for example `bash -s -- --status`; `--help` lists
-them. In PowerShell they are the same, spelled `-Status`, `-VCenter HOST` and so on, and passed to
-the downloaded script this way:
-
-```powershell
-& ([scriptblock]::Create((irm https://github.com/b-team-hq/vks-terminal-vcenter/releases/latest/download/install-vks-terminal.ps1))) -Status
-```
-
-PowerShell has no `-Resolve`: if Windows cannot resolve vCenter's name, add it to the hosts file.
+Options go after its name, for example `./install-vks-terminal --status`, and are the same on
+every system; `--help` lists them.
 
 | Option | When |
 | --- | --- |
@@ -99,13 +96,21 @@ PowerShell has no `-Resolve`: if Windows cannot resolve vCenter's name, add it t
 | `--remove` | Unregister the plugin, delete the toolbox pods, uninstall the service, delete what is left of VKS Terminal's in its vSphere Namespace (of any type), then delete the service from vCenter, unless `--keep-service`. Then it checks all of that again, and says "Removed" only once nothing is left; otherwise it lists what is, and why, and exits 1: run it again once the cause is fixed. The Supervisor keeps the service's vSphere Namespace, and what in it is not VKS Terminal's |
 | `--vcenter HOST`, `--user USER`, `--supervisor NAME` | Instead of the questions. The password comes from `VSPHERE_PASSWORD`, if set, and the user from `VSPHERE_USER` |
 | `--ca FILE` | The CA that signs vCenter's certificate, instead of finding and asking |
-| `--resolve HOST:443:IP` | This machine cannot resolve vCenter's name (passed to curl) |
+| `--resolve HOST:443:IP` | This machine cannot resolve vCenter's name: the address to connect to for it |
 | `--files DIR` | Install the `supervisor-service.yaml` in DIR instead of downloading it, for example one you built |
 | `--vcenter-address ADDR` | The Supervisor cannot resolve vCenter's name: an address to reach it at |
 | `--privilege PRIVILEGE` | Users need another vCenter privilege than `Namespaces.Manage` |
 | `--toolbox-image IMAGE` | The users' toolbox pods should run another [VKS Terminal](https://github.com/b-team-hq/vks-terminal-vcfa) toolbox image, pinned by digest |
 | `--idle-sign-out MINUTES` | Sign users out after another idle time than 60 minutes; `0` never does |
 | `--yes` | Answer yes to every question, except whether to trust a CA |
+| `--version`, `--licenses` | The installer's version, which is the release it installs; the licences of what is in it |
+
+The installer is not signed with an Apple or a Microsoft certificate. Downloaded with `curl`, as
+above, it runs. A browser marks what it downloads, and macOS and Windows may then refuse to run
+it: download it with `curl` instead. Windows with Smart App Control on is reported to refuse a
+program that is not signed however it arrived: there, run the Linux one in WSL. To check that a
+file is the one this repository's release workflow built, see
+[the security notes](docs/security.md#building-and-releasing).
 
 What it does with the password, and how it verifies every connection, is in
 [the security notes](docs/security.md#the-installer).
@@ -157,24 +162,22 @@ and builds them.
 | [server](server/README.md) | The Go server: the page's API, who the user is, their tokens and toolbox pods, the terminal; and its image | podman (Go in a pinned container) |
 | [plugin](plugin/README.md) | The vSphere Client page: a terminal, with xterm.js | npm, esbuild |
 | [supervisor-service](supervisor-service/README.md) | The Supervisor Service that runs the server: its Kubernetes objects and its definition for vCenter | ytt |
+| [installer](installer/README.md) | [`install-vks-terminal`](#what-the-installer-does), in Go: one file for each system. `make -C installer build test` builds it and runs it, whole, against a fake vCenter on this machine ([test/installer](test/installer): Python and openssl; it reaches nothing else) | podman (Go in a pinned container) |
 | [docs](docs) | The [architecture](docs/architecture.md), the [security model](docs/security.md), and [installing from a private registry](docs/air-gap.md) | |
 
-The installer, [`install-vks-terminal`](#what-the-installer-does), is the one shell script: bash,
-checked with `shellcheck install-vks-terminal`. `install-vks-terminal.ps1` is the same installer in
-PowerShell, for Windows. `python3 test/installer/test_installer.py` runs both, whole, against a fake
-vCenter on this machine (Python and openssl; it reaches nothing else).
 
 To build and run your own: `make -C server image` (it builds the page too), push the image to a
 registry the Supervisor pulls from, build the Supervisor Service file for its digest with
 `make -C supervisor-service release IMAGE=<repository>@sha256:<digest>`, and install that file
-with `install-vks-terminal --files supervisor-service/dist`.
+with `install-vks-terminal --files supervisor-service/dist` (a release's installer, or yours:
+`make -C installer build`).
 
 ## Versions and releases
 
 [VERSION](VERSION) is the version of every component. A release is one tag, `v<version>`, on a
 commit in `main`: GitHub Actions checks every component, publishes the image to
 `ghcr.io/b-team-hq/vks-terminal-vcenter/vks-terminal-vcenter:<version>`, builds the Supervisor
-Service file for it by digest, and makes the GitHub release with that file, the two installers (set
-to download that file) and `SHA256SUMS`. It also pushes those files as an imgpkg bundle,
-`ghcr.io/b-team-hq/vks-terminal-vcenter/release:<version>`, which lists both images by digest, for
-[a private registry](docs/air-gap.md). A version is released once.
+Service file for it by digest, and makes the GitHub release with that file, the installer for each
+system (each of that version, so that it downloads that file) and `SHA256SUMS`. It also pushes
+those files as an imgpkg bundle, `ghcr.io/b-team-hq/vks-terminal-vcenter/release:<version>`, which
+lists both images by digest, for [a private registry](docs/air-gap.md). A version is released once.

@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """A vCenter, a Supervisor and a plugin server on one port of this machine, for testing the
-installers: just the calls they make, with the state those change, and faults on demand. Every
+installer: just the calls it makes, with the state those change, and faults on demand. Every
 name and secret in it is made up."""
 
 import base64
@@ -89,7 +89,7 @@ class FakeVCenter:
                 pass
 
         class Server(http.server.ThreadingHTTPServer):
-            # The installers look at the certificate first, and drop that connection.
+            # The installer looks at the certificate first, and drops that connection.
             def handle_error(self, request, client_address):
                 pass
 

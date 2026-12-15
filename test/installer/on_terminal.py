@@ -5,10 +5,10 @@
 """Runs a command on a terminal of its own, with nothing on its standard input, and types answers
 to its questions: for the installer's tests (test_installer.py), on Linux and macOS.
 
-    python3 on_terminal.py ANSWERS PAUSE COMMAND...
+    python3 on_terminal.py ANSWERS COMMAND...
 
 ANSWERS is JSON, [[question, answer], ...]: each answer is typed, with Enter, once its question
-shows, PAUSE seconds later. It prints everything the terminal showed (what the command said, and
+shows. It prints everything the terminal showed (what the command said, and
 what was typed, where the terminal echoed it), and exits as the command did; 124 if the command
 did not end in two minutes, 125 if it ended before it asked everything.
 """
@@ -23,7 +23,7 @@ import time
 
 
 def main():
-    answers, pause, command = json.loads(sys.argv[1]), float(sys.argv[2]), sys.argv[3:]
+    answers, command = json.loads(sys.argv[1]), sys.argv[2:]
     pid, terminal = pty.fork()
     if pid == 0:
         os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
@@ -46,7 +46,6 @@ def main():
         shown += more
         while answers and answers[0][0].encode() in shown[read:]:
             read = len(shown)
-            time.sleep(pause)
             os.write(terminal, answers.pop(0)[1].encode() + b"\n")
     code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
     sys.stdout.buffer.write(shown)

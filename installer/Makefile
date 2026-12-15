@@ -60,4 +60,4 @@ test-build:
 	@echo "test-build: ok ($(THIS) $(VERSION), with this project's licence and Go's)"
 
 test:
-	INSTALL_VKS_TERMINAL="$(CURDIR)/dist/test/$(THIS)" SHELLS=go python3 ../test/installer/test_installer.py
+	INSTALL_VKS_TERMINAL="$(CURDIR)/dist/test/$(THIS)" python3 ../test/installer/test_installer.py

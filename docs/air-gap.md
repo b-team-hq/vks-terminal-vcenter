@@ -2,10 +2,10 @@
 
 Every release from the next one on is also an imgpkg bundle,
 `ghcr.io/b-team-hq/vks-terminal-vcenter/release:<version>`. It holds the GitHub release's files
-(`supervisor-service.yaml`, both installers and `SHA256SUMS`). Its ImagesLock lists, by digest, the
-two images the service pulls: the server's, and the users' toolbox image. Both images are pinned by
-digest in `supervisor-service.yaml`, so the copies on your registry are the images the release
-tested.
+(`supervisor-service.yaml`, the installer for each system and `SHA256SUMS`). Its ImagesLock lists,
+by digest, the two images the service pulls: the server's, and the users' toolbox image. Both
+images are pinned by digest in `supervisor-service.yaml`, so the copies on your registry are the
+images the release tested.
 
 ## What you need
 
@@ -50,18 +50,23 @@ imgpkg copy -i REGISTRY/vks-terminal-vcenter/vks-terminal-vcenter@$toolbox --to-
 
 ## 3. Install
 
-From the pulled folder (imgpkg does not keep the installer's execute bit, so run it with bash):
+From the pulled folder, with the installer for this machine. On macOS or Linux (imgpkg does not
+keep the installer's execute bit, so set it):
 
 ```bash
 cd vks-terminal-vcenter-VERSION
-bash install-vks-terminal --files . --registry REGISTRY
+installer=./install-vks-terminal_$(uname -s)_$(uname -m)
+chmod +x "$installer"
+"$installer" --files . --registry REGISTRY
 ```
 
-In PowerShell, from the same folder:
+On Windows, in PowerShell, from the same folder:
 
 ```powershell
-.\install-vks-terminal.ps1 -Files . -Registry REGISTRY
+.\install-vks-terminal_Windows_x86_64.exe --files . --registry REGISTRY
 ```
+
+Below, `install-vks-terminal` stands for that file.
 
 `--registry` changes where the images are pulled from, and nothing else. Every
 `ghcr.io/<owner>/<path>` in `supervisor-service.yaml` becomes `REGISTRY/<path>`, and a digest stays
