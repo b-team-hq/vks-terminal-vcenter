@@ -268,10 +268,16 @@ func Files(a Access) ([]File, error) {
 // If a choice cannot be carried over, the setup fails and the old kubeconfig stays. If kubectl cannot
 // read the old one at all (the user broke it), the new one takes its place with no current context.
 //
-// The toolbox image's vks-terminal-kubeconfig does this (docs/toolbox.md in vks-terminal-vcfa). An
-// image from before it has none: there, and only there, choices and keep_choices below do the same
-// with kubectl. They can go once no supported toolbox image is that old.
+// The toolbox image's vks-terminal-kubeconfig does this, and the rename (docs/toolbox.md in
+// vks-terminal-vcfa): it holds kubectl's lock on the old kubeconfig meanwhile, so that a kubectl
+// config command never writes the old one over the new, and reads the old one again if kubectx or
+// kubens changed it. An image from before it has none, and a later one could drop its replace (exit
+// status 2): there, and only there, choices and keep_choices below do the same with kubectl, without
+// the lock. They can go once no supported toolbox image is that old.
+//
+// kubectl reads no kuberc here: its defaults (config view --minify) could hide the user's choices.
 const setupScript = `set -eu
+export KUBECTL_KUBERC=false
 s=${VKS_TERMINAL_STATE:-` + State + `}
 umask 077
 tab=$(printf '\t')
@@ -282,7 +288,7 @@ case $n in ''|*[!0-9]*) echo "bad file count" >&2; exit 1;; esac
 # For a toolbox image without vks-terminal-kubeconfig.
 # choices FILE: kubeconfig FILE's current context, then each context and its namespace.
 choices() {
-  kubectl --kubeconfig "$1" config view 2>/dev/null \
+  kubectl --kubeconfig "$1" config view --minify=false 2>/dev/null \
     -o jsonpath='{.current-context}{"\n"}{range .contexts[*]}{.name}{"\t"}{.context.namespace}{"\n"}{end}'
 }
 # keep_choices OLD NEW: gives kubeconfig NEW the current context and the namespaces of OLD.
@@ -305,6 +311,16 @@ keep_choices() {
 $old
 EOF
 }
+# replace_kubeconfig OLD NEW: puts kubeconfig NEW in place of OLD, with the user's choices.
+replace_kubeconfig() {
+  if command -v vks-terminal-kubeconfig >/dev/null; then
+    st=0
+    vks-terminal-kubeconfig replace "$1" "$2" || st=$?
+    if [ "$st" != 2 ]; then return "$st"; fi
+  fi
+  if command -v kubectl >/dev/null; then keep_choices "$1" "$2"; fi
+  mv -f "$2" "$1"
+}
 given=' '
 i=0
 while [ "$i" -lt "$n" ]; do
@@ -325,13 +341,10 @@ while [ "$i" -lt "$n" ]; do
     fi
     printf '%s' "$data" | base64 -d > "$new"
     if [ "$name" = kubeconfig ] && [ -s "$f" ]; then
-      if command -v vks-terminal-kubeconfig >/dev/null; then
-        vks-terminal-kubeconfig keep-choices "$f" "$new"
-      elif command -v kubectl >/dev/null; then
-        keep_choices "$f" "$new"
-      fi
+      replace_kubeconfig "$f" "$new"
+    else
+      mv -f "$new" "$f"
     fi
-    mv -f "$new" "$f"
   elif [ "$name" = kubeconfig ]; then
     echo "the kubeconfig cannot be kept" >&2; exit 1
   fi

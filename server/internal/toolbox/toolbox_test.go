@@ -283,13 +283,14 @@ func podPath(kubectl string) string {
 }
 
 // TestSetupScriptHelper: what the setup script asks of the toolbox image's vks-terminal-kubeconfig,
-// and that it puts no kubeconfig in place that the program failed on.
+// that it puts no kubeconfig in place that the program failed on, and that it does the job itself
+// when the program has no replace (exit status 2).
 func TestSetupScriptHelper(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no sh")
 	}
 	dir := t.TempDir()
-	state, bin, kc := filepath.Join(dir, "state"), filepath.Join(dir, "bin"), filepath.Join(dir, "config")
+	state, bin, kc, log := filepath.Join(dir, "state"), filepath.Join(dir, "bin"), filepath.Join(dir, "config"), filepath.Join(dir, "log")
 	os.Mkdir(state, 0o700)
 	os.Mkdir(bin, 0o700)
 	program := func(name, body string) {
@@ -300,12 +301,12 @@ func TestSetupScriptHelper(t *testing.T) {
 	}
 	// With the program in the image, the script itself runs no kubectl.
 	program("kubectl", "echo ran kubectl >&2; exit 1\n")
-	program("vks-terminal-kubeconfig", `[ $# = 3 ] && [ "$1" = keep-choices ] && [ "$2" = "$KUBECONFIG" ] || exit 2
-echo "$(cat "$2") kept" > "$3"
+	program("vks-terminal-kubeconfig", `[ $# = 3 ] && [ "$1" = replace ] && [ "$2" = "$KUBECONFIG" ] || exit 2
+echo "$(cat "$2") kept" > "$3" && mv "$3" "$2"
 `)
 	setup := func() (string, error) {
 		cmd := exec.Command("sh", "-c", setupScript)
-		cmd.Env = append(os.Environ(), "VKS_TERMINAL_STATE="+state, "KUBECONFIG="+kc, "PATH="+bin+":/usr/bin:/bin")
+		cmd.Env = append(os.Environ(), "VKS_TERMINAL_STATE="+state, "KUBECONFIG="+kc, "PATH="+bin+":/usr/bin:/bin", "LOG="+log)
 		cmd.Stdin = bytes.NewReader(SetupInput([]File{{Name: "kubeconfig", Data: []byte("new\n")}}))
 		out, err := cmd.CombinedOutput()
 		return strings.TrimSpace(string(out)), err
@@ -325,6 +326,30 @@ echo "$(cat "$2") kept" > "$3"
 	}
 	if b, _ := os.ReadFile(kc); string(b) != "new kept kept\n" {
 		t.Errorf("after a failure, the kubeconfig is %q", b)
+	}
+
+	// A program without replace: the script does the job with kubectl, which reads no kuberc.
+	program("vks-terminal-kubeconfig", "echo usage >&2; exit 2\n")
+	program("kubectl", `echo "KUBECTL_KUBERC=$KUBECTL_KUBERC $*" | tr '\n' ' ' >> "$LOG"; echo >> "$LOG"
+case "$*" in
+  *"config view --minify=false "*) printf 'chosen\n';;
+  *"config view "*) echo "config view without --minify=false" >&2; exit 1;;
+esac
+`)
+	if out, err := setup(); err != nil || !strings.HasSuffix(out, "done") {
+		t.Fatalf("setup without replace: %v %s", err, out)
+	}
+	if b, _ := os.ReadFile(kc); string(b) != "new\n" {
+		t.Errorf("without replace, the kubeconfig is %q", b)
+	}
+	b, _ := os.ReadFile(log)
+	if !strings.Contains(string(b), "config set -- current-context chosen") {
+		t.Errorf("without replace, kubectl ran:\n%s", b)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if !strings.HasPrefix(line, "KUBECTL_KUBERC=false ") {
+			t.Errorf("kubectl with a kuberc: %s", line)
+		}
 	}
 }
 
@@ -534,7 +559,8 @@ func TestSetupScriptConcurrentReads(t *testing.T) {
 
 // TestSetupScriptInterrupted stops the setup at each kubectl command it runs, and makes each fail:
 // the kubeconfig in place keeps the user's choices every time, and the next setup completes. Only
-// when kubectl cannot read the old kubeconfig (command 1) are they lost, to no current context.
+// when kubectl cannot read the old kubeconfig (command 1) are they lost, to no current context, and
+// not with vks-terminal-kubeconfig, which reads it again.
 func TestSetupScriptInterrupted(t *testing.T) {
 	for _, how := range []struct{ name, stop string }{
 		{"killed", "kill -9 $SETUP_PID; exit 1"},
@@ -543,7 +569,7 @@ func TestSetupScriptInterrupted(t *testing.T) {
 		// More commands than the script runs: the last rounds are not interrupted.
 		for at := 1; at <= 6; at++ {
 			context, namespace := "ns/a", "apps"
-			if at == 1 && how.name != "killed" {
+			if at == 1 && how.name != "killed" && os.Getenv("VKS_TERMINAL_KUBECONFIG") == "" {
 				context, namespace = "", "ns"
 			}
 			p := newSetupPod(t)
