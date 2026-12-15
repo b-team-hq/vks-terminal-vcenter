@@ -165,7 +165,7 @@ jobs:
           TOKEN: ${{ github.token }}
         run: |
           toolbox=$(sed -n 's/^toolboxImage: *//p' supervisor-service/config/values.yaml)
-          [[ $toolbox =~ ^[^@\ ]+@sha256:[0-9a-f]{64}$ ]] || { echo "::error::no toolbox image by digest in values.yaml"; exit 1; }
+          [[ $toolbox =~ ^[^@:\ ]+@sha256:[0-9a-f]{64}$ ]] || { echo "::error::no toolbox image by digest, without a tag, in values.yaml"; exit 1; }
           bundle=$RUNNER_TEMP/bundle
           mkdir -p "$bundle/.imgpkg"
           cp "$RUNNER_TEMP/release"/* "$bundle/"
@@ -177,7 +177,7 @@ jobs:
             annotations:
               kbld.carvel.dev/id: $REPOSITORY:$VERSION
               vks-terminal/role: server
-          - image: ${toolbox%%:*}@${toolbox##*@}
+          - image: $toolbox
             annotations:
               kbld.carvel.dev/id: ${toolbox%@*}
               vks-terminal/role: toolbox
