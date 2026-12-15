@@ -114,7 +114,9 @@ of clusters that are gone, and keeps the user's current context. If that context
 cluster was deleted, or the user lost access to it), the current context still names it, so
 kubectl refuses to run (`context was not found for specified context`) until the user picks one
 with `kubectl config use-context` or passes `--context`: it never moves the user's next command to
-another cluster on its own.
+another cluster on its own. It also keeps the namespace the user chose for each context that is
+still there (with `kubens`, or `kubectl config set-context --namespace`). Other changes to the
+kubeconfig, such as a context renamed with `kubectx new=old`, do not survive the next setup.
 
 Only an answer takes a context away: a vSphere Namespace the Supervisor no longer lists, or one
 whose clusters the user may not list (403) or that has none (404). What cannot be read this time (an

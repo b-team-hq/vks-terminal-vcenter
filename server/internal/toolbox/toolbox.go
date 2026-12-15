@@ -256,7 +256,9 @@ func Files(a Access) ([]File, error) {
 // removes the tokens and CAs it was not given, so the kubeconfig never names a file that is not
 // there. It keeps the user's current context, even when the new kubeconfig no longer has it: kubectl
 // then refuses to run without --context ("context was not found") rather than send the user's next
-// command to whichever cluster the new kubeconfig would pick. It reads exactly what it needs, as
+// command to whichever cluster the new kubeconfig would pick. It also keeps the namespace the user
+// chose for each context that is still there (kubens, or kubectl config set-context --namespace),
+// so a later setup does not move them back to the default one. It reads exactly what it needs, as
 // the exec cannot close stdin.
 const setupScript = `set -eu
 s=${VKS_TERMINAL_STATE:-` + State + `}
@@ -264,6 +266,9 @@ umask 077
 read -r n
 case $n in ''|*[!0-9]*) echo "bad file count" >&2; exit 1;; esac
 cur=$(kubectl config current-context 2>/dev/null || true)
+tab=$(printf '\t')
+contexts='{range .contexts[*]}{.name}{"\t"}{.context.namespace}{"\n"}{end}'
+chosen=$(kubectl config view -o jsonpath="$contexts" 2>/dev/null || true)
 given=' '
 i=0
 while [ "$i" -lt "$n" ]; do
@@ -288,6 +293,16 @@ for f in "$s"/supervisor-* "$s"/cluster-*; do
   [ -e "$f" ] || continue
   case $given in *" ${f##*/} "*) ;; *) rm -f "$f";; esac
 done
+case $given in
+  *" kubeconfig "*)
+    now=$(kubectl config view -o jsonpath="$contexts" 2>/dev/null || true)
+    printf '%s\n' "$chosen" | while IFS=$tab read -r name ns; do
+      [ -n "$name" ] && [ -n "$ns" ] || continue
+      printf '%s\n' "$now" | grep -qxF -- "$name$tab$ns" && continue
+      printf '%s\n' "$now" | cut -f1 | grep -qxF -- "$name" || continue
+      kubectl config set-context "$name" --namespace="$ns" >/dev/null || true
+    done;;
+esac
 if [ -n "$cur" ]; then
   if kubectl config get-contexts -o name 2>/dev/null | grep -qxF -- "$cur"; then
     kubectl config use-context "$cur" >/dev/null
