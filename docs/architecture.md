@@ -123,6 +123,12 @@ another cluster on its own. It also keeps the namespace the user chose for each 
 still there (with `kubens`, or `kubectl config set-context --namespace`). Other changes to the
 kubeconfig, such as a context renamed with `kubectx new=old`, do not survive the next setup.
 
+The script has the toolbox image's `vks-terminal-kubeconfig` carry these choices over
+([what it does](https://github.com/b-team-hq/vks-terminal-vcfa/blob/main/docs/toolbox.md#vks-terminal-kubeconfig)).
+A toolbox image from before that program (the default one still is, and a `--toolbox-image` can be)
+works the same: the script then does it itself, with kubectl. If the program is there and fails, the
+setup fails and the old kubeconfig stays.
+
 Only an answer takes a context away: a vSphere Namespace the Supervisor no longer lists, or one
 whose clusters the user may not list (403) or that has none (404). What cannot be read this time (an
 error or a timeout, listing the vSphere Namespaces, a vSphere Namespace's clusters or a cluster's

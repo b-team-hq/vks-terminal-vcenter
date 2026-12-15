@@ -270,6 +270,64 @@ func TestSetupScript(t *testing.T) {
 	}
 }
 
+// podPath is the PATH of a pod, as far as the setup script needs it, with kubectl. The tests run the
+// script as in a toolbox image without vks-terminal-kubeconfig, or, with the path of that program (a
+// build of image/vks-terminal-kubeconfig in vks-terminal-vcfa) in $VKS_TERMINAL_KUBECONFIG, as in an
+// image with it.
+func podPath(kubectl string) string {
+	path := filepath.Dir(kubectl) + ":/usr/bin:/bin"
+	if helper := os.Getenv("VKS_TERMINAL_KUBECONFIG"); helper != "" {
+		path = filepath.Dir(helper) + ":" + path
+	}
+	return path
+}
+
+// TestSetupScriptHelper: what the setup script asks of the toolbox image's vks-terminal-kubeconfig,
+// and that it puts no kubeconfig in place that the program failed on.
+func TestSetupScriptHelper(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	dir := t.TempDir()
+	state, bin, kc := filepath.Join(dir, "state"), filepath.Join(dir, "bin"), filepath.Join(dir, "config")
+	os.Mkdir(state, 0o700)
+	os.Mkdir(bin, 0o700)
+	program := func(name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// With the program in the image, the script itself runs no kubectl.
+	program("kubectl", "echo ran kubectl >&2; exit 1\n")
+	program("vks-terminal-kubeconfig", `[ $# = 3 ] && [ "$1" = keep-choices ] && [ "$2" = "$KUBECONFIG" ] || exit 2
+echo "$(cat "$2") kept" > "$3"
+`)
+	setup := func() (string, error) {
+		cmd := exec.Command("sh", "-c", setupScript)
+		cmd.Env = append(os.Environ(), "VKS_TERMINAL_STATE="+state, "KUBECONFIG="+kc, "PATH="+bin+":/usr/bin:/bin")
+		cmd.Stdin = bytes.NewReader(SetupInput([]File{{Name: "kubeconfig", Data: []byte("new\n")}}))
+		out, err := cmd.CombinedOutput()
+		return strings.TrimSpace(string(out)), err
+	}
+	// The pod's first kubeconfig is as it was sent; each later one goes through the program.
+	for _, want := range []string{"new\n", "new kept\n", "new kept kept\n"} {
+		if out, err := setup(); err != nil || out != "done" {
+			t.Fatalf("setup: %v %s", err, out)
+		}
+		if b, _ := os.ReadFile(kc); string(b) != want {
+			t.Errorf("kubeconfig %q, want %q", b, want)
+		}
+	}
+	program("vks-terminal-kubeconfig", "echo broken > \"$3\"; echo out of order >&2; exit 1\n")
+	if out, err := setup(); err == nil || out != "out of order" {
+		t.Errorf("the program failed, the setup did not: %v %s", err, out)
+	}
+	if b, _ := os.ReadFile(kc); string(b) != "new kept kept\n" {
+		t.Errorf("after a failure, the kubeconfig is %q", b)
+	}
+}
+
 // TestSetupScriptKeepsLostContext runs the setup script with kubectl: when the user's current
 // context is gone from the new kubeconfig, kubectl must not move to the one cluster that is left.
 func TestSetupScriptKeepsLostContext(t *testing.T) {
@@ -288,7 +346,7 @@ func TestSetupScriptKeepsLostContext(t *testing.T) {
 		}
 		cmd := exec.Command("sh", "-c", setupScript)
 		cmd.Env = append(os.Environ(), "VKS_TERMINAL_STATE="+state, "KUBECONFIG="+kc,
-			"PATH="+filepath.Dir(kubectl)+":/usr/bin:/bin")
+			"PATH="+podPath(kubectl))
 		cmd.Stdin = bytes.NewReader(SetupInput(files))
 		if out, err := cmd.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "done" {
 			t.Fatalf("setup: %v %s", err, out)
@@ -364,7 +422,7 @@ func newSetupPod(t *testing.T) *setupPod {
 	return &setupPod{t: t, kubectl: kubectl, kubeconf: kc, a: cluster("a"), b: cluster("b"),
 		supervisor: Endpoint{Server: "https://sv.example:6443", Token: "sv-token"},
 		env: append(os.Environ(), "VKS_TERMINAL_STATE="+state, "KUBECONFIG="+kc,
-			"PATH="+filepath.Dir(kubectl)+":/usr/bin:/bin")}
+			"PATH="+podPath(kubectl))}
 }
 
 // setup runs the setup script for the clusters, with more environment variables if given.
@@ -414,7 +472,7 @@ func (p *setupPod) shim(body string) string {
 	if err := os.WriteFile(filepath.Join(dir, "kubectl"), []byte("#!/bin/sh\nreal='"+p.kubectl+"'\n"+body), 0o755); err != nil {
 		p.t.Fatal(err)
 	}
-	return "PATH=" + dir + ":" + filepath.Dir(p.kubectl) + ":/usr/bin:/bin"
+	return "PATH=" + dir + ":" + podPath(p.kubectl)
 }
 
 var (
@@ -571,7 +629,7 @@ func TestSetupScriptKeepsNamespaces(t *testing.T) {
 	state, kc := filepath.Join(dir, "state"), filepath.Join(dir, "home", ".kube", "config")
 	os.Mkdir(state, 0o700)
 	env := append(os.Environ(), "VKS_TERMINAL_STATE="+state, "KUBECONFIG="+kc,
-		"PATH="+filepath.Dir(kubectl)+":/usr/bin:/bin")
+		"PATH="+podPath(kubectl))
 	setup := func(a Access) {
 		t.Helper()
 		files, err := Files(a)

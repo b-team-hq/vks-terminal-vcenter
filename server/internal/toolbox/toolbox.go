@@ -267,6 +267,10 @@ func Files(a Access) ([]File, error) {
 //
 // If a choice cannot be carried over, the setup fails and the old kubeconfig stays. If kubectl cannot
 // read the old one at all (the user broke it), the new one takes its place with no current context.
+//
+// The toolbox image's vks-terminal-kubeconfig does this (docs/toolbox.md in vks-terminal-vcfa). An
+// image from before it has none: there, and only there, choices and keep_choices below do the same
+// with kubectl. They can go once no supported toolbox image is that old.
 const setupScript = `set -eu
 s=${VKS_TERMINAL_STATE:-` + State + `}
 umask 077
@@ -275,6 +279,7 @@ nl='
 '
 read -r n
 case $n in ''|*[!0-9]*) echo "bad file count" >&2; exit 1;; esac
+# For a toolbox image without vks-terminal-kubeconfig.
 # choices FILE: kubeconfig FILE's current context, then each context and its namespace.
 choices() {
   kubectl --kubeconfig "$1" config view 2>/dev/null \
@@ -319,8 +324,12 @@ while [ "$i" -lt "$n" ]; do
       new=$f.new.$$
     fi
     printf '%s' "$data" | base64 -d > "$new"
-    if [ "$name" = kubeconfig ] && [ -s "$f" ] && command -v kubectl >/dev/null; then
-      keep_choices "$f" "$new"
+    if [ "$name" = kubeconfig ] && [ -s "$f" ]; then
+      if command -v vks-terminal-kubeconfig >/dev/null; then
+        vks-terminal-kubeconfig keep-choices "$f" "$new"
+      elif command -v kubectl >/dev/null; then
+        keep_choices "$f" "$new"
+      fi
     fi
     mv -f "$new" "$f"
   elif [ "$name" = kubeconfig ]; then
