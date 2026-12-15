@@ -13,6 +13,10 @@
 #                    the setup script's tests (internal/toolbox), with that kubectl, and with that
 #                    build of the toolbox image's vks-terminal-kubeconfig (vks-terminal-vcfa) if given:
 #                    make check skips the ones that need kubectl, as the Go image has none
+#   make check-shell SHELL_PROGRAM=... DTACH=...
+#                    runs the shell's command (internal/toolbox) with that build of the toolbox image's
+#                    vks-terminal-shell (vks-terminal-vcfa) and that dtach, on a pseudo-terminal: make
+#                    check skips it, as the Go image has neither
 #
 # The version is the project's, in ../VERSION.
 
@@ -29,7 +33,7 @@ HELPER_RUN := $(if $(HELPER),-v "$(abspath $(HELPER)):/pod/helper/vks-terminal-k
 MODULES := $(shell sed -n 's/^# \([^ ]*\) .*/\1/p' vendor/modules.txt)
 LICENSES := LICENSE NOTICE go/LICENSE page/THIRD-PARTY.txt $(addsuffix /LICENSE,$(MODULES))
 
-.PHONY: check check-setup image test-image
+.PHONY: check check-setup check-shell image test-image
 
 check:
 	$(GO) sh -euc 'files=$$(gofmt -l cmd internal); [ -z "$$files" ] || { echo "gofmt: format $$files" >&2; exit 1; }; go vet ./...; go test -count=1 ./...'
@@ -38,6 +42,12 @@ check-setup:
 	test -x "$(KUBECTL)"
 	$(GO_RUN) -v "$(abspath $(KUBECTL)):/pod/bin/kubectl:ro,z" $(HELPER_RUN) \
 	  $(GO_IMAGE) sh -euc 'PATH=/pod/bin:$$PATH go test -count=1 -v -run "^TestSetupScript" ./internal/toolbox'
+
+check-shell:
+	test -x "$(SHELL_PROGRAM)" && test -x "$(DTACH)"
+	$(GO_RUN) -v "$(abspath $(SHELL_PROGRAM)):/pod/bin/vks-terminal-shell:ro,z" -v "$(abspath $(DTACH)):/pod/bin/dtach:ro,z" \
+	  -e VKS_TERMINAL_SHELL=/pod/bin/vks-terminal-shell $(GO_IMAGE) \
+	  sh -euc 'PATH=/pod/bin:$$PATH go test -race -count=1 -v -run "^TestShellProgram" ./internal/toolbox'
 
 image:
 	$(MAKE) -C ../plugin

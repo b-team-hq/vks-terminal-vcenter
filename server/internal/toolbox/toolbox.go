@@ -15,11 +15,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/net/websocket"
@@ -118,11 +120,21 @@ func Pod(name, user, image string) map[string]any {
 	}
 }
 
-// ShellCommand is the command for the user's shell, ROWS by COLS characters: VKS Terminal's (see
-// its portal/src/app/pod-commands.ts). The shell runs under dtach, one per user, so it outlives
-// the connection. It sets its size with stty, because a vSphere Pod's exec size messages do not
-// work; returning to a shell, it ends the shell's earlier clients and redraws.
-func ShellCommand(shell string, rows, cols int) []string {
+// ShellProgram is the toolbox image's command for the user's shell: vks-terminal-shell, from
+// VKS Terminal's auth/cmd/vks-terminal-shell. Toolbox images from before it do not have it.
+const ShellProgram = "/usr/local/bin/vks-terminal-shell"
+
+// ShellCommand is the command for the user's shell, ROWS by COLS characters, as VKS Terminal's
+// page runs it (its portal/src/app/pod-commands.ts). The shell runs under dtach, one per user, so it
+// outlives the connection. The command sets the size itself, because a vSphere Pod's exec size
+// messages do not work; returning to a shell, it ends the shell's earlier clients and redraws.
+//
+// With program (the pod has ShellProgram), the command is that program, with the shell's name and
+// size as its arguments. Without it, it is the script that toolbox images from before it need.
+func ShellCommand(shell string, rows, cols int, program bool) []string {
+	if program {
+		return []string{ShellProgram, shell, size(rows, 2), size(cols, 10)}
+	}
 	const dtach = `dtach -A "$s" -E -z -r winch bash -l`
 	script := `d=/tmp/vks-terminal; s="$d/$1"; mkdir -p "$d"; ` +
 		`if command -v dtach >/dev/null; then ` +
@@ -382,6 +394,9 @@ type Manager struct {
 	Image     string
 	// Ready is how long a new pod may take to start (pulling the image, the first time).
 	Ready time.Duration
+
+	shellsMu sync.Mutex
+	shells   map[string]bool // whether each pod, by UID, has ShellProgram
 }
 
 // PodInfo is a user's toolbox pod.
@@ -750,6 +765,68 @@ func (m *Manager) Setup(ctx context.Context, pi PodInfo, files []File) error {
 }
 
 // Shell opens the user's shell in the pod, ROWS by COLS characters.
-func (m *Manager) Shell(ctx context.Context, user, name string, rows, cols int) (*websocket.Conn, error) {
-	return m.Kube.Exec(ctx, m.Namespace, name, Container, ShellCommand(ShellName(user), rows, cols), true)
+func (m *Manager) Shell(ctx context.Context, user string, pi PodInfo, rows, cols int) (*websocket.Conn, error) {
+	return m.Kube.Exec(ctx, m.Namespace, pi.Name, Container, ShellCommand(ShellName(user), rows, cols, m.hasShell(ctx, pi)), true)
+}
+
+// hasShell says whether the pod has ShellProgram, asking it once (by UID): the program prints
+// "vks-terminal-shell VERSION" for --version, and the exec fails in a pod without it. If the
+// question gets no answer, the answer is no, this time only: the script works in every pod.
+func (m *Manager) hasShell(ctx context.Context, pi PodInfo) bool {
+	if pi.UID == "" {
+		return false
+	}
+	m.shellsMu.Lock()
+	has, known := m.shells[pi.UID]
+	m.shellsMu.Unlock()
+	if known {
+		return has
+	}
+	has, err := m.checkShell(ctx, pi.Name)
+	if err != nil {
+		log.Printf("pod %s: whether it has %s: %v", pi.Name, ShellProgram, err)
+		return false
+	}
+	m.shellsMu.Lock()
+	defer m.shellsMu.Unlock()
+	if m.shells == nil || len(m.shells) >= 10000 {
+		m.shells = map[string]bool{}
+	}
+	m.shells[pi.UID] = has
+	return has
+}
+
+func (m *Manager) checkShell(ctx context.Context, name string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	conn, err := m.Kube.Exec(ctx, m.Namespace, name, Container, []string{ShellProgram, "--version"}, false)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	var out bytes.Buffer
+	for {
+		var msg []byte
+		if err := websocket.Message.Receive(conn, &msg); err != nil {
+			return false, fmt.Errorf("the connection ended without an answer: %w", err)
+		}
+		if len(msg) == 0 {
+			continue
+		}
+		switch msg[0] {
+		case kube.Stdout:
+			if out.Len() < 4096 {
+				out.Write(msg[1:])
+			}
+		case kube.Status:
+			// The program failed, or is not there: the exec's status says which, in words that
+			// depend on the container runtime, so either is a no.
+			if kube.ExecStatus(msg[1:]) != nil {
+				return false, nil
+			}
+			return strings.HasPrefix(out.String(), "vks-terminal-shell "), nil
+		}
+	}
 }

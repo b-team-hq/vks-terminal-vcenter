@@ -87,7 +87,7 @@ func (f *fakeToolbox) Setup(context.Context, toolbox.PodInfo, []toolbox.File) er
 	}
 	return nil
 }
-func (*fakeToolbox) Shell(context.Context, string, string, int, int) (*websocket.Conn, error) {
+func (*fakeToolbox) Shell(context.Context, string, toolbox.PodInfo, int, int) (*websocket.Conn, error) {
 	return nil, errors.New("no pods in this test")
 }
 func (f *fakeToolbox) Remove(_ context.Context, user string) error {

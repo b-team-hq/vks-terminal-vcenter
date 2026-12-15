@@ -32,6 +32,9 @@ make test-image   # its version, and a licence for everything in it
 make check-setup KUBECTL=/path/to/kubectl [HELPER=/path/to/vks-terminal-kubeconfig]
                   # the setup script's tests with kubectl, which make check skips (the Go image has
                   # none), and with a build of the toolbox image's vks-terminal-kubeconfig if given
+make check-shell SHELL_PROGRAM=/path/to/vks-terminal-shell DTACH=/usr/bin/dtach
+                  # the shell's command with a build of the toolbox image's vks-terminal-shell, which
+                  # make check skips (the Go image has neither it nor dtach)
 ```
 
 `build/Containerfile` builds the image: a static binary on `scratch`, running as user 1000, with

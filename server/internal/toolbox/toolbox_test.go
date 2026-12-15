@@ -85,9 +85,13 @@ func TestRunsImage(t *testing.T) {
 }
 
 func TestShellCommand(t *testing.T) {
-	c := ShellCommand("administrator-vsphere.local", 1, 5000)
+	c := ShellCommand("administrator-vsphere.local", 1, 5000, false)
 	if len(c) != 7 || c[0] != "sh" || c[4] != "administrator-vsphere.local" || c[5] != "2" || c[6] != "1000" {
 		t.Errorf("got %q", c[3:])
+	}
+	c = ShellCommand("administrator-vsphere.local", 1, 5000, true)
+	if strings.Join(c, " ") != ShellProgram+" administrator-vsphere.local 2 1000" {
+		t.Errorf("got %q", c)
 	}
 }
 
