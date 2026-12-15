@@ -25,5 +25,6 @@ With npm and Node.js 22.14 or later:
 ```bash
 make check   # the TypeScript type check
 make test    # builds the page and tests it in Google Chrome ($CHROME for another Chromium)
+TRACE_DIR=/tmp/traces make test   # also keeps a Playwright trace and screenshots of each test that fails
 make         # dist/: index.html, app.js, app.css, icon.png, THIRD-PARTY.txt
 ```
