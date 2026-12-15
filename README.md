@@ -127,6 +127,7 @@ kubectl auth whoami
 Leaving the page keeps your shell running in its pod: open the page again to return to it.
 **Sign out** forgets your tokens on the server and removes them from your pod, and ends your open
 terminals; **Delete toolbox** deletes your pod, its files and its shell. Resizing the page reconnects to the same shell, which redraws.
+What you type while the terminal reconnects is not sent: the status line says so until it is back.
 
 ## Components
 
