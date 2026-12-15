@@ -35,14 +35,24 @@ func (in *installer) install(ctx context.Context) error {
 	} else if !yes {
 		return errNothingChanged
 	}
+	// What is there before anything changes, so that the check at the end can say what this run
+	// made: asked of the Supervisor first, which an install that cannot reach it would otherwise
+	// find out with the service installed and the plugin not registered.
+	before, err := in.before(ctx)
+	if err != nil {
+		return err
+	}
 	for _, step := range []func(context.Context) error{
-		in.addService, in.installService, in.waitConfigured, in.supervisorLogin, in.pluginServer, in.checkServer,
+		in.addService, in.installService, in.waitConfigured, in.pluginServer, in.checkServer,
 	} {
 		if err := step(ctx); err != nil {
 			return err
 		}
 	}
-	return in.registerPlugin(ctx, in.serviceVersion)
+	if err := in.registerPlugin(ctx, in.serviceVersion); err != nil {
+		return err
+	}
+	return in.checkInstall(ctx, before)
 }
 
 // register registers the plugin again, at the address the installed service has now.
@@ -71,31 +81,38 @@ func (in *installer) register(ctx context.Context) error {
 	return in.registerPlugin(ctx, installed)
 }
 
-// status shows everything VKS Terminal for vCenter makes, wherever it is: on each Supervisor, in
-// vCenter, the plugin, and every object in the service's vSphere Namespace.
-func (in *installer) status(ctx context.Context) error {
+// inVCenter is what vCenter has of VKS Terminal for vCenter.
+type inVCenter struct {
+	state, current string   // the service on the run's Supervisor, and its version there; both empty if it is not installed
+	versions       []string // the versions of the service that vCenter has; none if it does not have the service
+	plugin         any      // the plugin's registration; nil if there is none
+}
+
+// showVCenter says what vCenter has of VKS Terminal for vCenter: the service on each Supervisor,
+// the service and its versions, and the plugin.
+func (in *installer) showVCenter(ctx context.Context) (*inVCenter, error) {
+	has := &inVCenter{}
 	installed, record, err := in.vc.Exists(ctx, in.servicePath())
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if installed {
 		// The installed service's state and version, from the answer that said it is there.
 		value, _ := doc.Parse(record.Body)
-		state, _ := doc.At(value, "config_status").(string)
-		if state == "" {
-			return fmt.Errorf("vCenter's answer about the service is not one this installer knows: %s", record.Head(300))
+		has.state, _ = doc.At(value, "config_status").(string)
+		if has.state == "" {
+			return nil, fmt.Errorf("vCenter's answer about the service is not one this installer knows: %s", record.Head(300))
 		}
-		current := doc.Text(doc.At(value, "current_version"))
-		if current == "" {
-			current = "?"
+		if has.current = doc.Text(doc.At(value, "current_version")); has.current == "" {
+			has.current = "?"
 		}
-		in.con.Info("Service: %s, version %s, on Supervisor %s", state, current, in.sup.Name)
+		in.con.Info("Service: %s, version %s, on Supervisor %s", has.state, has.current, in.sup.Name)
 	} else {
 		in.con.Info("Service: not installed on Supervisor %s", in.sup.Name)
 	}
 	others, err := in.installedElsewhere(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, other := range others {
 		in.con.Note("also installed on Supervisor %s, which it does not support: one Supervisor per vCenter (--remove --supervisor %s)", other, other)
@@ -106,32 +123,38 @@ func (in *installer) status(ctx context.Context) error {
 
 	inCatalog, _, err := in.vc.Exists(ctx, catalogPath)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if inCatalog {
-		versions, err := in.catalogVersions(ctx)
-		if err != nil {
-			return err
+		if has.versions, err = in.catalogVersions(ctx); err != nil {
+			return nil, err
 		}
 		list := "none"
-		if len(versions) > 0 {
-			list = strings.Join(versions, ", ")
+		if len(has.versions) > 0 {
+			list = strings.Join(has.versions, ", ")
 		}
 		in.con.Info("In vCenter: the service %s, versions %s", serviceID, list)
 	} else {
 		in.con.Info("In vCenter: no service %s", serviceID)
 	}
 
-	registered, err := in.extension(ctx)
-	if err != nil {
-		return err
+	if has.plugin, err = in.extension(ctx); err != nil {
+		return nil, err
 	}
-	if registered == nil {
+	if has.plugin == nil {
 		in.con.Info("Plugin: not registered")
 	} else {
-		in.con.Info("Plugin: registered, version %s, %s", doc.Text(doc.At(registered, "version")), doc.Text(doc.At(registered, "client", 0, "url")))
+		in.con.Info("Plugin: registered, version %s, %s", doc.Text(doc.At(has.plugin, "version")), doc.Text(doc.At(has.plugin, "client", 0, "url")))
 	}
+	return has, nil
+}
 
+// status shows everything VKS Terminal for vCenter makes, wherever it is: on each Supervisor, in
+// vCenter, the plugin, and every object in the service's vSphere Namespace.
+func (in *installer) status(ctx context.Context) error {
+	if _, err := in.showVCenter(ctx); err != nil {
+		return err
+	}
 	if err := in.supervisorLogin(ctx); err != nil {
 		return err
 	}

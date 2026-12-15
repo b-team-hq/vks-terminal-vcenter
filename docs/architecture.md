@@ -272,6 +272,18 @@ can list there (its API discovery), sorted into VKS Terminal's, vCenter's own fo
 the rest. Events are left out: they are a record, and expire. A type that cannot be listed is named,
 never taken to be empty.
 
+An install ends with the same inventory, held against what an install makes: the service
+`CONFIGURED` at the installed version on the Supervisor, that version in vCenter, the plugin
+registered at that version and at the server's address, and in the vSphere Namespace each object of
+the table above that has a name of its own, with a pod of the server. It lists VKS Terminal's objects
+and vCenter's, counts the rest, and says what is new and what is gone since before the run, and
+what is VKS Terminal's by its name or label without being something this version makes (an older
+version's, which `--remove` deletes too). If something an install makes is not there, or a type
+that VKS Terminal makes cannot be listed, the install exits 1, with the service installed and what
+differs listed: what `--remove` later removes is what this inventory finds, so an install that
+cannot be read whole says so at once. An install signs in to the Supervisor before it changes
+anything, for the inventory of what was there before.
+
 `--remove` deletes what is VKS Terminal's, then reads it all again. Once the service is uninstalled,
 the Supervisor deletes the service's vSphere Namespace, with everything in it: it starts a while
 after vCenter says that the service is gone, and takes a minute or more. What is in the vSphere

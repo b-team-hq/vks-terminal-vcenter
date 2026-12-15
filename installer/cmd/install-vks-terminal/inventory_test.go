@@ -4,7 +4,11 @@
 
 package main
 
-import "testing"
+import (
+	"slices"
+	"strings"
+	"testing"
+)
 
 // Whose an object in the service's vSphere Namespace is: VKS Terminal's (to delete), vCenter's own
 // for the service (only vCenter deletes those), or neither.
@@ -43,6 +47,39 @@ func TestWhose(t *testing.T) {
 		}
 		if whose != c.whose {
 			t.Errorf("%s/%s with labels %v is %s, not %s", c.kind, c.name, c.labels, whose, c.whose)
+		}
+	}
+}
+
+// What an install makes: every type of it is one that a sweep must be able to list, and each name
+// is one that --remove takes for VKS Terminal's.
+func TestInstalled(t *testing.T) {
+	for object, want := range map[string]bool{
+		"deployments.apps/vks-terminal-vcenter":                                             true,
+		"configmaps/vks-terminal-vcenter-settings":                                          true,
+		"secrets/vks-terminal-vcenter-tls":                                                  true,
+		"pods/vks-terminal-vcenter-7988666c9b-bvhp9":                                        true,
+		"replicasets.apps/vks-terminal-vcenter-7988666c9b":                                  true,
+		"endpoints/vks-terminal-vcenter":                                                    true,
+		"endpointslices.discovery.k8s.io/vks-terminal-vcenter-mvkw5":                        true,
+		"endpoints/vks-terminal-vcenter-other":                                              false,
+		"configmaps/vks-terminal-vcenter-settings-old":                                      false,
+		"pods/toolbox-someone-1a2b3c4d":                                                     false,
+		"secrets/vks-terminal-vcenter":                                                      false,
+		"deployments.apps/vks-terminal-vcenter-2":                                           false,
+		"packages.data.packaging.carvel.dev/vks-terminal-vcenter.b-team-hq.github.io.0.5.0": false,
+	} {
+		if got := installed(object); got != want {
+			t.Errorf("installed(%q) is %v, not %v", object, got, want)
+		}
+	}
+	for _, object := range append(slices.Clone(installMakes), kubernetesMakes...) {
+		kind, name, _ := strings.Cut(object, "/")
+		if !slices.Contains(productTypes, kind) {
+			t.Errorf("%s: its type is not among the types VKS Terminal makes, so a sweep that cannot list it would not say", object)
+		}
+		if !ours(name, nil) {
+			t.Errorf("%s: --remove would not take it for VKS Terminal's", object)
 		}
 	}
 }

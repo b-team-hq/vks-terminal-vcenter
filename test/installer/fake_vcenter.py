@@ -111,6 +111,9 @@ class FakeVCenter:
         self.config = ""  # yaml_service_config, as vCenter returns it
         self.versions = []
         self.registered = False
+        self.extension = {}  # the plugin's registration, as the installer sent it last
+        self.registration_stale = False  # vCenter takes a registration, and keeps the one it had
+        self.unmade = set()  # objects the package should make, and does not
         self.unregister_ignored = False  # UnregisterExtension answers, but the plugin stays
         self.objects = set()
         self.others = set()  # objects in the vSphere Namespace that are not VKS Terminal's
@@ -140,7 +143,8 @@ class FakeVCenter:
 
     def running(self):
         self.namespace, self.ending, self.refusals = True, None, 0
-        self.objects |= PACKAGE_OBJECTS | {"secrets/vks-terminal-vcenter-tls", "configmaps/vks-terminal-vcenter-certificate"}
+        made = PACKAGE_OBJECTS - {SERVER_POD} if UPGRADE_OBJECTS <= self.objects else PACKAGE_OBJECTS
+        self.objects |= (made | {"secrets/vks-terminal-vcenter-tls", "configmaps/vks-terminal-vcenter-certificate"}) - self.unmade
         self.packages = {f"packages.data.packaging.carvel.dev/{SERVICE}.{v}" for v in self.versions}
         # Every vSphere Namespace shows the Supervisor's own packages too.
         self.others |= {"serviceaccounts/default", "configmaps/kube-root-ca.crt",
@@ -242,9 +246,12 @@ class FakeVCenter:
             if call == "FindExtension":
                 if not self.registered:
                     return 200, None
-                return 200, {"version": "0.4.0", "client": [{"url": f"https://{self.address}/plugin.json"}]}
+                # One that an earlier run left is of the version the fake starts with.
+                return 200, self.extension or {"version": "0.4.0", "client": [{"url": f"https://{self.address}/plugin.json"}]}
             if call in ("RegisterExtension", "UpdateExtension"):
                 self.registered = True
+                if not self.registration_stale:
+                    self.extension = {key: value for key, value in json.loads(body)["extension"].items() if key in ("version", "client")}
             if call == "UnregisterExtension" and not self.unregister_ignored:
                 self.registered = False
             return 200, None, {"vmware-api-session-id": "test-vim-session"} if call == "Login" else {}
@@ -271,6 +278,10 @@ class FakeVCenter:
 
     def route_put(self, _, body):
         request = json.loads(body)
+        if self.installed and self.installed != request["version"]:
+            # An upgrade: a new ReplicaSet, and its pod in place of the old one.
+            self.objects -= {SERVER_POD}
+            self.objects |= UPGRADE_OBJECTS - self.unmade
         self.installed, self.config = request["version"], request["yaml_service_config"]
         self.running()
         return 204, None
@@ -281,7 +292,7 @@ class FakeVCenter:
     def route_delete(self, path, _):
         if path == INSTALLED:
             self.installed = None
-            self.objects -= PACKAGE_OBJECTS
+            self.objects -= PACKAGE_OBJECTS | UPGRADE_OBJECTS
             if not self.keeps_namespace:
                 self.ending = ["there"] * self.lingers + ["going"] * self.goes
         elif path == INSTALLED.replace("sup-1", "sup-2"):
@@ -359,10 +370,12 @@ GROUPS = {
     "example.vmware.com/v1": [("widgets", True)],
 }
 
-# What the service's package makes, which uninstalling it removes.
+# What the service's package makes, which uninstalling it removes; and what an upgrade adds.
+SERVER_POD = "pods/vks-terminal-vcenter-5d8f7-x2x9q"
+UPGRADE_OBJECTS = {"replicasets.apps/vks-terminal-vcenter-7c9d1", "pods/vks-terminal-vcenter-7c9d1-k4m2p"}
 PACKAGE_OBJECTS = {
     "deployments.apps/vks-terminal-vcenter", "replicasets.apps/vks-terminal-vcenter-5d8f7",
-    "pods/vks-terminal-vcenter-5d8f7-x2x9q", "services/vks-terminal-vcenter", "endpoints/vks-terminal-vcenter",
+    SERVER_POD, "services/vks-terminal-vcenter", "endpoints/vks-terminal-vcenter",
     "endpointslices.discovery.k8s.io/vks-terminal-vcenter-abc12", "serviceaccounts/vks-terminal-vcenter",
     "roles.rbac.authorization.k8s.io/vks-terminal-vcenter", "rolebindings.rbac.authorization.k8s.io/vks-terminal-vcenter",
     "configmaps/vks-terminal-vcenter-settings",

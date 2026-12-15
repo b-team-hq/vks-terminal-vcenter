@@ -130,11 +130,76 @@ class Installer(unittest.TestCase):
     # --- Install ---
 
     def test_first_install(self):
-        self.assertRun(self.run_installer("install"), 0, "registered: reload the vSphere Client")
+        result = self.run_installer("install")
+        self.assertRun(result, 0, "registered: reload the vSphere Client",
+                       # Then everything --status shows, held against what an install makes.
+                       "==> Checking what is there against what an install makes", "Service: CONFIGURED, version 0.5.0",
+                       "versions 0.5.0", "Plugin: registered, version 0.5.0", "deployments.apps/vks-terminal-vcenter",
+                       "vCenter's own objects for the service in", "github.io.0.5.0",
+                       f"Left out here, as not VKS Terminal for vCenter's (--status lists them): 3 other objects in {NAMESPACE}",
+                       "Everything an install makes is there, each found the way --remove finds it")
+        self.assertNotIn("kube-root-ca.crt", result[1])
         self.assertEqual(self.fake.installed, "0.5.0")
         sent = self.fake.sent_settings()
         self.assertNotIn("toolboxImage", sent)
         self.assertIn("BEGIN CERTIFICATE", sent["vcenter"]["caBundle"])
+
+    def test_install_checks_what_it_made(self):
+        """An install ends with the inventory: it fails, installed, if what is there is not what an
+        install makes, or cannot be checked."""
+        roles = OBJECTS.replace("/api/v1", "/apis/rbac.authorization.k8s.io/v1") + "/roles"
+        widgets = OBJECTS.replace("/api/v1", "/apis/example.vmware.com/v1") + "/widgets"
+        pods = f"{OBJECTS}/pods"
+        cases = {
+            "an object that is not there": (
+                lambda f: f.unmade.add("serviceaccounts/vks-terminal-vcenter"), 1, ["serviceaccounts/vks-terminal-vcenter: not there"]),
+            "no server pod": (
+                lambda f: f.unmade.update({"pods/vks-terminal-vcenter-5d8f7-x2x9q", "pods/vks-terminal-vcenter-7c9d1-k4m2p"}), 1,
+                ["pods/vks-terminal-vcenter-…, the server's pod: not there"]),
+            "a type of VKS Terminal's that cannot be listed": (
+                lambda f: f.faults.append(("GET", roles, [403])), 1,
+                ["roles.rbac.authorization.k8s.io: HTTP 403 made-up refusal 403 (could not be listed, so it could not be checked)"]),
+            "a plugin that vCenter did not take": (
+                lambda f: setattr(f, "registration_stale", True), 1, ["the plugin: registered at version 0.4.0", "not at version 0.5.0"]),
+            "toolbox pods that cannot be listed": (
+                lambda f: f.faults.append(("GET", pods, [None, None, 403])), 1, ["the toolbox pods, which could not be listed: HTTP 403"]),
+            "a type VKS Terminal does not make that cannot be listed": (
+                lambda f: f.faults.append(("GET", widgets, [403])), 0,
+                ["1 types that could not be listed, none of them one that VKS Terminal for vCenter makes", "Everything an install makes is there"]),
+        }
+        for name, (arrange, code, says) in cases.items():
+            with self.subTest(case=name):
+                self.fake.reset()
+                arrange(self.fake)
+                self.fake.install(settings())
+                result = self.run_installer("install")
+                self.assertRun(result, code, "registered: reload the vSphere Client", *says)
+                self.assertEqual(self.fake.installed, "0.5.0")
+                if code:
+                    self.assertIn("==> Installed, but not everything is as an install leaves it:", result[1])
+                    self.assertIn("installed, but what is there differs from what an install makes, or could not be checked", result[1])
+                    self.assertNotIn("Everything an install makes is there", result[1])
+                # What cannot be listed is said once, not again as missing.
+                self.assertNotIn("roles.rbac.authorization.k8s.io/vks-terminal-vcenter: not there", result[1])
+
+    def test_upgrade_says_what_changed(self):
+        """An upgrade says what is new and what is gone since before it, and what an older version left."""
+        self.fake.install(settings())
+        self.fake.objects |= {"pods/toolbox-a", "configmaps/vks-terminal-vcenter-settings-old"}
+        result = self.run_installer("install")
+        self.assertRun(result, 0, "Of those, not what this version's install makes", "configmaps/vks-terminal-vcenter-settings-old",
+                       "New since before this run: pods/vks-terminal-vcenter-7c9d1-k4m2p, replicasets.apps/vks-terminal-vcenter-7c9d1",
+                       "Gone since before this run: pods/vks-terminal-vcenter-5d8f7-x2x9q",
+                       "Everything an install makes is there")
+        # A toolbox pod is VKS Terminal's, and what an install leaves alone.
+        self.assertIn("pods/toolbox-a", self.fake.objects)
+        self.assertNotIn("pods/toolbox-a,", result[1].split("Of those")[1].split("vCenter's own")[0])
+
+    def test_install_reaches_the_supervisor_first(self):
+        """An install that cannot sign in to the Supervisor ends before it changes anything."""
+        self.fake.faults = [("POST", "/wcp/login", [503])]
+        self.assertRun(self.run_installer("install"), 1, "Supervisor")
+        self.assertEqual((self.fake.changes, self.fake.installed), ([], None))
 
     # --- Upgrade: the installed service's settings (V06) ---
 

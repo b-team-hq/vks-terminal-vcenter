@@ -72,7 +72,10 @@ check before trusting it. Then, once you say yes, it:
    certificates and the Supervisor's API endpoint as the service's settings. It is not signed by
    Broadcom, so vCenter installs it as an unverified service;
 3. waits for the server, finds its load balancer address and the certificate it generated, and
-   registers the vSphere Client plugin with that certificate pinned.
+   registers the vSphere Client plugin with that certificate pinned;
+4. reads everything `--status` shows and checks it against what an install makes. If something is
+   missing, or cannot be checked, it says what and exits 1, with the service installed
+   ([what it checks](docs/architecture.md#what-the-installer-makes-and-removes)).
 
 **VKS Terminal** is then in the vSphere Client's main menu and under Shortcuts > Plugins. To
 upgrade, run the new release's installer. vCenter upgrades a service only to a newer version: to go

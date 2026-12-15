@@ -111,15 +111,21 @@ func (in *installer) extension(ctx context.Context) (any, error) {
 
 var numericVersion = regexp.MustCompile(`^[0-9].*[.][0-9].*[.][0-9]`)
 
-// registerPlugin registers (or updates) the vSphere Client plugin, at the plugin server.
-func (in *installer) registerPlugin(ctx context.Context, serviceVersion string) error {
-	// The vSphere Client deploys only plugins with a numeric version: a pre-release, such as
-	// 1.2.0-rc.1, registers as 1.2.0.
-	v := serviceVersion
+// pluginVersion is the version that the plugin of a version of the service registers with. The
+// vSphere Client deploys only plugins with a numeric version: a pre-release, such as 1.2.0-rc.1,
+// registers as 1.2.0. ok is false if the service's version gives none.
+func pluginVersion(serviceVersion string) (v string, ok bool) {
+	v = serviceVersion
 	if at := strings.IndexAny(v, "-+"); at >= 0 {
 		v = v[:at]
 	}
-	if !numericVersion.MatchString(v) {
+	return v, numericVersion.MatchString(v)
+}
+
+// registerPlugin registers (or updates) the vSphere Client plugin, at the plugin server.
+func (in *installer) registerPlugin(ctx context.Context, serviceVersion string) error {
+	v, ok := pluginVersion(serviceVersion)
+	if !ok {
 		return fmt.Errorf("cannot make a plugin version of %s", serviceVersion)
 	}
 	address := in.manifestAddress()
