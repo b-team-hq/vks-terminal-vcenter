@@ -334,3 +334,74 @@ func TestSetupScriptKeepsLostContext(t *testing.T) {
 		t.Errorf("after choosing ns/b: current context %q", c)
 	}
 }
+
+// TestSetupScriptKeepsNamespaces runs the setup script with kubectl: a namespace the user chose for
+// a context (kubens, or kubectl config set-context --namespace) survives a later setup, while that
+// context is still there.
+func TestSetupScriptKeepsNamespaces(t *testing.T) {
+	kubectl, err := exec.LookPath("kubectl")
+	if err != nil {
+		t.Skip("no kubectl")
+	}
+	dir := t.TempDir()
+	state, kc := filepath.Join(dir, "state"), filepath.Join(dir, "home", ".kube", "config")
+	os.Mkdir(state, 0o700)
+	env := append(os.Environ(), "VKS_TERMINAL_STATE="+state, "KUBECONFIG="+kc,
+		"PATH="+filepath.Dir(kubectl)+":/usr/bin:/bin")
+	setup := func(a Access) {
+		t.Helper()
+		files, err := Files(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("sh", "-c", setupScript)
+		cmd.Env = env
+		cmd.Stdin = bytes.NewReader(SetupInput(files))
+		if out, err := cmd.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "done" {
+			t.Fatalf("setup: %v %s", err, out)
+		}
+	}
+	kube := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command(kubectl, args...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("kubectl %v: %v %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	namespace := func(context string) string {
+		t.Helper()
+		return kube("config", "view", "-o", `jsonpath={.contexts[?(@.name=="`+context+`")].context.namespace}`)
+	}
+	cluster := func(ns, name string) Cluster {
+		return Cluster{Namespace: ns, Name: name, Endpoint: Endpoint{Server: "https://" + name + ".example:6443", Token: name + "-token"}}
+	}
+	sup := Endpoint{Server: "https://sv.example:6443", Token: "sv-token"}
+	access := Access{Supervisor: sup, Namespaces: []string{"ns"}, Clusters: []Cluster{cluster("ns", "a"), cluster("ns", "b")}}
+	setup(access)
+	// The user picks namespaces, as kubens does: one for cluster ns/a, another for the vSphere
+	// Namespace's context. ns/b keeps none.
+	kube("config", "use-context", "ns/a")
+	kube("config", "set-context", "ns/a", "--namespace=apps")
+	kube("config", "set-context", "ns", "--namespace=other")
+	setup(access)
+	if c := kube("config", "current-context"); c != "ns/a" {
+		t.Errorf("current context %q", c)
+	}
+	for context, want := range map[string]string{"ns/a": "apps", "ns": "other", "ns/b": "", "supervisor": ""} {
+		if got := namespace(context); got != want {
+			t.Errorf("%s: namespace %q, want %q", context, got, want)
+		}
+	}
+	// ns/a goes and comes back: its context is new, with no namespace chosen.
+	setup(Access{Supervisor: sup, Namespaces: []string{"ns"}, Clusters: []Cluster{cluster("ns", "b")}})
+	setup(access)
+	if got := namespace("ns/a"); got != "" {
+		t.Errorf("ns/a after it came back: namespace %q", got)
+	}
+	if got := namespace("ns"); got != "other" {
+		t.Errorf("ns after two setups: namespace %q", got)
+	}
+}
