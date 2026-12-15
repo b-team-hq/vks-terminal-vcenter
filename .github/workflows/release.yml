@@ -212,6 +212,8 @@ jobs:
           irm https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/install-vks-terminal.ps1 | iex
           \`\`\`
 
+          Upgrading from 0.4.1 or earlier: toolboxes made before the upgrade show as outdated, even where their image is the same, and kubectl gets no new tokens there. Each user deletes theirs, with the files in it, and opens a new one.
+
           See the [README](https://github.com/$GITHUB_REPOSITORY/blob/v$VERSION/README.md#quickstart) for what it needs and does.
           EOF
           cd "$RUNNER_TEMP/release"
