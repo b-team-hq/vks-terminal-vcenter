@@ -70,9 +70,32 @@ as it is:
 | Image | From ghcr.io | From your registry |
 | --- | --- | --- |
 | The server | `ghcr.io/b-team-hq/vks-terminal-vcenter/vks-terminal-vcenter@sha256:...` | `REGISTRY/vks-terminal-vcenter/vks-terminal-vcenter@sha256:...` |
-| Users' toolbox pods | `ghcr.io/b-team-hq/vks-terminal/vks-terminal:...@sha256:...` | `REGISTRY/vks-terminal/vks-terminal:...@sha256:...` |
+| Users' toolbox pods | `ghcr.io/b-team-hq/vks-terminal/vks-terminal@sha256:...` | `REGISTRY/vks-terminal/vks-terminal@sha256:...` |
 
 `--toolbox-image` still overrides the toolbox image, as given; `--registry` does not rewrite it.
+
+## 4. Open a terminal
+
+Sign in to the vSphere Client, open VKS Terminal and wait for a prompt. `install-vks-terminal
+--status` shows that the server runs, which needs only the server's image. The first terminal is
+what pulls the toolbox image; if that fails, the page shows the image and the registry's error.
+
+### 0.4.1 and earlier: the toolbox image is not found
+
+Up to 0.4.1 the service names the toolbox image by a tag and a digest. The Supervisor asks the
+registry for the tag, which a copy by digest does not have, so the page shows
+`cannot pull image ...:1.36-0.8.1@sha256:...`. Upgrade, or give your copy that tag, from a machine
+that reaches your registry, with [skopeo](https://github.com/containers/skopeo):
+
+```bash
+image=REGISTRY/vks-terminal/vks-terminal
+tag=1.36-0.8.1     # the tag and the digest in the error
+digest=sha256:...
+skopeo copy --preserve-digests docker://$image@$digest docker://$image:$tag
+imgpkg tag resolve -i $image:$tag    # must print the same digest
+```
+
+Then press **Reconnect**. The digest still decides which image runs.
 
 ## Upgrade
 
