@@ -50,8 +50,8 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: plugin/package-lock.json
-      - name: Type-check and build the page
-        run: make -C plugin check build
+      - name: Type-check, build and test the page (in the runner's Chrome)
+        run: make -C plugin check test
       - name: Summary
         run: |
           { echo '### Page'; echo '```'; ls -l plugin/dist; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
