@@ -285,6 +285,14 @@ class Console {
     this.close();
     this.el.hidden = true;
   }
+
+  /**
+   * Clears what the terminal shows, and its scrollback, so that the next person at this browser
+   * cannot scroll back through a session that has ended. After what is still being written.
+   */
+  clear(): void {
+    this.term.write('', () => this.term.reset());
+  }
 }
 
 class Page {
@@ -346,8 +354,13 @@ class Page {
     this.console.hide();
   }
 
+  /**
+   * Asks for the password: the user is signed out (by hand, after idle time or at expiry, which all
+   * delete the toolbox pod) or never signed in. The earlier session's output is cleared.
+   */
   private askPassword(): void {
     this.console.hide();
+    this.console.clear();
     if (this.info) {
       this.show({ ...this.info, signedIn: false, expires: undefined });
       $('signin-user').textContent = this.info.user;

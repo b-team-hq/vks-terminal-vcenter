@@ -130,6 +130,8 @@ sign-in and could hand fresh tokens to any new toolbox, so it forgets you: nobod
 get a toolbox with your access again without your password. Your pod holds the tokens kubectl uses,
 so it is deleted, with its files, its shell and any program still running in it. Signing out after
 an idle hour or when your sign-in expires does the same, so a long job you leave running ends then.
+Every sign-out also clears the page's terminal, scrollback included, so the next person at the
+browser cannot scroll back through your session.
 Resizing the page reconnects to the same shell, which redraws.
 
 ## Components

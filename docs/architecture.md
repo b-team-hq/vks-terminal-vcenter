@@ -71,7 +71,8 @@ button, and every automatic sign-out below, does both, in this order:
 3. The server deletes the pod with a precondition on its UID, so it can delete only the pod it read,
    never one made since under the same name. Its files, shell and programs go with it.
 
-A toolbox pod therefore exists only while its user is signed in. A setup and a sign-out of the same
+The page clears its terminal, scrollback included, whenever it asks for the password again, so
+the output of a session that ended stays with it. A toolbox pod therefore exists only while its user is signed in. A setup and a sign-out of the same
 user take turns: a terminal that read the token before the sign-out finds it gone when its turn
 comes, and writes nothing, so a sign-out cannot be undone by a connection that was opening at the
 time. A setup that was already writing when the user signed out finishes first, records nothing, and
