@@ -9,6 +9,10 @@
 #   make image       the image vks-terminal-vcenter:<version>, with the page built in (it builds the
 #                    page first, with ../plugin's Makefile)
 #   make test-image  checks the image: its version, and a licence for everything in it
+#   make check-setup KUBECTL=... [HELPER=...]
+#                    the setup script's tests (internal/toolbox), with that kubectl, and with that
+#                    build of the toolbox image's vks-terminal-kubeconfig (vks-terminal-vcfa) if given:
+#                    make check skips the ones that need kubectl, as the Go image has none
 #   make check-shell SHELL_PROGRAM=... DTACH=...
 #                    runs the shell's command (internal/toolbox) with that build of the toolbox image's
 #                    vks-terminal-shell (vks-terminal-vcfa) and that dtach, on a pseudo-terminal: make
@@ -22,14 +26,22 @@ GO_IMAGE := docker.io/library/golang:1.27.5@sha256:6db9523eb7ed8157357b9730693b4
 # Go in its container, on this folder (read-only), without network access.
 GO_RUN := podman run --rm --network none -e GOTOOLCHAIN=local -e GOFLAGS=-mod=vendor -v "$(CURDIR):/src:ro,z" -w /src
 GO := $(GO_RUN) $(GO_IMAGE)
+# check-setup's vks-terminal-kubeconfig, if HELPER names one.
+comma := ,
+HELPER_RUN := $(if $(HELPER),-v "$(abspath $(HELPER)):/pod/helper/vks-terminal-kubeconfig:ro$(comma)z" -e VKS_TERMINAL_KUBECONFIG=/pod/helper/vks-terminal-kubeconfig)
 # The vendored modules: the image must carry each one's licence.
 MODULES := $(shell sed -n 's/^# \([^ ]*\) .*/\1/p' vendor/modules.txt)
 LICENSES := LICENSE NOTICE go/LICENSE page/THIRD-PARTY.txt $(addsuffix /LICENSE,$(MODULES))
 
-.PHONY: check check-shell image test-image
+.PHONY: check check-setup check-shell image test-image
 
 check:
 	$(GO) sh -euc 'files=$$(gofmt -l cmd internal); [ -z "$$files" ] || { echo "gofmt: format $$files" >&2; exit 1; }; go vet ./...; go test -count=1 ./...'
+
+check-setup:
+	test -x "$(KUBECTL)"
+	$(GO_RUN) -v "$(abspath $(KUBECTL)):/pod/bin/kubectl:ro,z" $(HELPER_RUN) \
+	  $(GO_IMAGE) sh -euc 'PATH=/pod/bin:$$PATH go test -count=1 -v -run "^TestSetupScript" ./internal/toolbox'
 
 check-shell:
 	test -x "$(SHELL_PROGRAM)" && test -x "$(DTACH)"

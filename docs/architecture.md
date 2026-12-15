@@ -123,13 +123,31 @@ token and CA, and a kubeconfig whose users point at those files (`tokenFile`), s
 itself holds no token. The files are mode 600, and each cluster's are named after the cluster
 (`cluster-<hash of its vSphere Namespace and name>`), never after its place in a list. The script
 writes each file whole (a new file, then a rename), the kubeconfig last, then removes the tokens
-of clusters that are gone, and keeps the user's current context. If that context is gone (its
+of clusters that are gone.
+
+The new kubeconfig takes over the user's current context, and the namespace the user chose for each
+context that is still there, before it is renamed into place. A command that runs during a setup,
+or after one that was interrupted, therefore finds the old kubeconfig or the new one, both with the
+user's choices, and never the new one's defaults. If the current context is gone (its
 cluster was deleted, or the user lost access to it), the current context still names it, so
 kubectl refuses to run (`context was not found for specified context`) until the user picks one
 with `kubectl config use-context` or passes `--context`: it never moves the user's next command to
 another cluster on its own. It also keeps the namespace the user chose for each context that is
 still there (with `kubens`, or `kubectl config set-context --namespace`). Other changes to the
 kubeconfig, such as a context renamed with `kubectx new=old`, do not survive the next setup.
+
+The script has the toolbox image's `vks-terminal-kubeconfig replace` carry these choices over and
+rename the new kubeconfig into place
+([what it does](https://github.com/b-team-hq/vks-terminal-vcfa/blob/main/docs/toolbox.md#vks-terminal-kubeconfig)).
+It holds kubectl's lock on the kubeconfig meanwhile, so a `kubectl config` command the user runs
+during a setup either fails (`file exists`) or is kept; it never writes the old contexts back over the
+new ones. kubectx and kubens take no lock, so it reads the old kubeconfig again if they changed it. A
+toolbox image from before that program (the default one still is, and a `--toolbox-image` can be),
+or one whose program has no `replace` (exit status 2), works as before: the script then does it
+itself, with kubectl, without the lock. If the program is there and fails, the setup fails and the
+old kubeconfig stays. Neither reads the user's kuberc, whose defaults could hide contexts. CI runs the
+script's tests both ways, with the program built from the vks-terminal-vcfa commit that
+`.github/workflows/ci.yml` names.
 
 Only an answer takes a context away: a vSphere Namespace the Supervisor no longer lists, or one
 whose clusters the user may not list (403) or that has none (404). What cannot be read this time (an

@@ -37,6 +37,46 @@ jobs:
       - name: Check (gofmt, vet, tests), offline with the vendored modules
         run: make -C server check
 
+  # The setup script, with kubectl, as in a toolbox image without vks-terminal-kubeconfig and as in
+  # one with it. The program is built from the release of vks-terminal-vcfa below, and kubectl is the
+  # one its newest toolbox image carries, checked against that release's checksum.
+  setup:
+    name: setup script
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      VCFA_REF: 9951f6581b63171dc40359b92171726ed92670a8 # vks-terminal-vcfa, branch kubeconfig-helper: move to the release that has it
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: b-team-hq/vks-terminal-vcfa
+          ref: ${{ env.VCFA_REF }}
+          path: vcfa
+          persist-credentials: false
+      - name: Build vks-terminal-kubeconfig, offline in the Go image vks-terminal-vcfa pins
+        run: |
+          go_image=$(sed -n 's/^GO_IMAGE := //p' vcfa/auth/Makefile)
+          mkdir -p "$RUNNER_TEMP/helper"
+          podman run --rm --network none -e GOTOOLCHAIN=local -e CGO_ENABLED=0 \
+            -v "$PWD/vcfa/image/vks-terminal-kubeconfig:/src:ro,z" -v "$RUNNER_TEMP/helper:/out:z" -w /src \
+            "$go_image" go build -trimpath -o /out/vks-terminal-kubeconfig .
+      - name: Download kubectl
+        run: |
+          k=$(find vcfa/image/clis -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' -printf '%f\n' | sort -V | tail -1)
+          read -r id sum < <(jq -r '.checksums[] | select(.id | endswith("/kubectl")) | "\(.id) \(.checksum)"' \
+            "vcfa/image/clis/$k/aqua-checksums.json")
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/kubectl" "https://${id#http/}"
+          echo "${sum,,}  $RUNNER_TEMP/kubectl" | sha256sum -c
+          chmod +x "$RUNNER_TEMP/kubectl"
+          "$RUNNER_TEMP/kubectl" version --client
+      - name: The setup script's tests, without vks-terminal-kubeconfig
+        run: make -C server check-setup KUBECTL="$RUNNER_TEMP/kubectl"
+      - name: The setup script's tests, with vks-terminal-kubeconfig
+        run: make -C server check-setup KUBECTL="$RUNNER_TEMP/kubectl" HELPER="$RUNNER_TEMP/helper/vks-terminal-kubeconfig"
+
   # The shell's command, as the server execs it, with the toolbox image's vks-terminal-shell, built
   # from the vks-terminal-vcfa commit below, and Ubuntu 24.04's dtach (the image's).
   shell:
@@ -205,7 +245,7 @@ jobs:
 
   result:
     name: CI result
-    needs: [server, shell, plugin, supervisor-service, installer, installer-windows, image]
+    needs: [server, setup, shell, plugin, supervisor-service, installer, installer-windows, image]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 2
