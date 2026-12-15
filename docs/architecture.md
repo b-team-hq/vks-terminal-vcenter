@@ -264,23 +264,37 @@ whole:
 | The Supervisor | the service's vSphere Namespace | the Supervisor, when it installs the service | the label `appplatform.vmware.com/serviceId` |
 | The vSphere Namespace | the package's objects (Deployment, Service, ServiceAccount, Role, RoleBinding, settings ConfigMap) and what Kubernetes makes for them (ReplicaSet, the server's pod, Endpoints, EndpointSlice) | the Supervisor, from the package | the label `app.kubernetes.io/part-of: vks-terminal-vcenter`, or a name that is or starts with `vks-terminal-vcenter` |
 | The vSphere Namespace | the TLS Secret, the certificate ConfigMap and the users' toolbox pods | the server | the same |
+| The vSphere Namespace | a Package for each version of the service that vCenter has | vCenter | its type, `packages.data.packaging.carvel.dev` (or `packagemetadatas`), and a name that starts with the service's ID |
 
 `--status` shows all of it: whether each Supervisor has the service, the service and its versions in
 vCenter, the plugin, and every object in the vSphere Namespace, of every type the Supervisor's API
-can list there (its API discovery), sorted into VKS Terminal's and the rest. Events are left out:
-they are a record, and expire. A type that cannot be listed is named, never taken to be empty.
+can list there (its API discovery), sorted into VKS Terminal's, vCenter's own for the service, and
+the rest. Events are left out: they are a record, and expire. A type that cannot be listed is named,
+never taken to be empty.
 
-`--remove` deletes what is VKS Terminal's, then reads it all again. It says "Removed" only when:
+`--remove` deletes what is VKS Terminal's, then reads it all again. Once the service is uninstalled,
+the Supervisor deletes the service's vSphere Namespace, with everything in it: it starts a while
+after vCenter says that the service is gone, and takes a minute or more. What is in the vSphere
+Namespace until then says nothing about what will be left, so `--remove` waits: a minute for the
+deletion to start, and ten for it to end. It says "Removed" only when:
 
 - no Supervisor has the service, and vCenter has neither the plugin nor (unless `--keep-service`)
   the service: each read by its ID or key, where only "not found" counts;
-- a sweep of every type in the vSphere Namespace finds nothing of VKS Terminal's, and every type
-  VKS Terminal makes could be listed.
+- the Supervisor no longer has the vSphere Namespace; or, where it keeps it (or does not say), a
+  sweep of every type in it finds nothing of VKS Terminal's, and every type VKS Terminal makes
+  could be listed.
 
 Otherwise it lists what is left, and why, and exits 1; running it again picks up where it stopped.
+A vSphere Namespace that the Supervisor is still deleting after the ten minutes is listed too.
 It never deletes what is not VKS Terminal's: the Supervisor's own objects in the namespace, and
-anything someone else put there, are shown and left alone. The Supervisor keeps the vSphere
-Namespace itself.
+anything someone else put there, are shown and left alone. So are the Packages that vCenter makes
+there for the service: the Supervisor does not let the vSphere administrator delete them, and they
+go with the vSphere Namespace.
+
+vCenter installs the service again only once it has finished with the vSphere Namespace the service
+had before, which is some minutes after `--remove` has ended, and later than the Supervisor stops
+showing it ("The namespace ... is in terminating status"). An install in that time waits, trying
+again every 10 seconds, for ten minutes at most.
 
 Out of its reach, and so not checked: a Supervisor or cluster token a user copied out of their
 toolbox before it was deleted (each lasts at most ten hours, and is otherwise only in the server's

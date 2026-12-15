@@ -153,6 +153,9 @@ func (in *installer) status(ctx context.Context) error {
 		address = "none"
 	}
 	in.con.Info("vSphere Namespace %s, address %s", ns, address)
+	if state, _ := in.namespaceNow(ctx, ns); state == namespaceGoing {
+		in.con.Note("The Supervisor is deleting %s, with everything in it: until that has ended, vCenter refuses to install the service again", ns)
+	}
 	found, err := in.sweep(ctx, ns)
 	if err != nil {
 		return fmt.Errorf("could not list what is in %s: %v", ns, err)
@@ -264,11 +267,17 @@ func (in *installer) remove(ctx context.Context) error {
 		}
 	}
 
+	// What the Supervisor does with the service's vSphere Namespace now decides what can be left in
+	// it: nothing, if it deletes it.
 	var left []string
 	var found *inventory
+	state, why := namespaceGone, ""
 	if ns != "" {
-		// The Supervisor keeps the service's vSphere Namespace; the server's own objects go, and
-		// then anything else of VKS Terminal's that a sweep of every type finds there.
+		state, why = in.namespaceAfterUninstall(ctx, ns, installed)
+	}
+	if ns != "" && state != namespaceGone {
+		// The Supervisor keeps the vSphere Namespace, or has not finished with it: the server's own
+		// objects go, and then anything else of VKS Terminal's that a sweep of every type finds there.
 		in.con.Info("Deleting the server's certificate and key, and any toolbox pod left, from %s", ns)
 		left = in.deleteObjects(ctx, ns, nil, "secrets/"+serviceName+"-tls", "configmaps/"+serviceName+"-certificate")
 		in.con.Info("Checking every object in %s", ns)
@@ -298,6 +307,10 @@ func (in *installer) remove(ctx context.Context) error {
 			if u.product() {
 				left = append(left, u.String()+" (could not be listed, so it could not be checked)")
 			}
+		}
+		if state == namespaceGoing {
+			left = append(left, fmt.Sprintf("the vSphere Namespace %s: the Supervisor is still deleting it, after %d minutes",
+				ns, namespaceEndTries*5/60))
 		}
 	}
 	if last {
@@ -331,8 +344,22 @@ func (in *installer) remove(ctx context.Context) error {
 				"(until then, the plugin and the service in vCenter stay, for it)", other, other))
 		}
 	}
-	if ns != "" {
+	switch {
+	case ns == "":
+	case state == namespaceGone:
+		in.con.Note("The Supervisor has deleted the service's vSphere Namespace, %s, with everything in it", ns)
+	case state == namespaceThere:
 		in.con.Note("The Supervisor keeps the service's vSphere Namespace, %s", ns)
+	case state == namespaceUnknown:
+		in.con.Note("The Supervisor did not say whether it keeps the service's vSphere Namespace, %s: %s", ns, why)
+	}
+	if found != nil {
+		if len(found.vcenters) > 0 {
+			in.con.Note("%s", vcentersHeading(ns))
+			for _, object := range found.vcenters {
+				in.con.Note("  %s", object)
+			}
+		}
 		if len(found.theirs) > 0 {
 			in.con.Note("Left alone in %s, as not VKS Terminal's (the Supervisor's, or someone else's):", ns)
 			for _, object := range found.theirs {
@@ -354,11 +381,17 @@ func (in *installer) remove(ctx context.Context) error {
 		return errors.New("could not remove everything (a toolbox pod can still hold its user's tokens): once the cause is " +
 			"fixed, or the Supervisor answers again, run --remove again")
 	}
-	where := ""
-	if ns != "" {
-		where = fmt.Sprintf(", on Supervisor %s or in %s", in.sup.Name, ns)
+	switch {
+	case ns == "":
+		in.con.Info("Removed: nothing of %s is left in vCenter", product)
+	case found == nil:
+		in.con.Info("Removed: nothing of %s is left in vCenter or on Supervisor %s", product, in.sup.Name)
+	case len(found.vcenters) > 0:
+		in.con.Info("Removed: nothing of %s is left in vCenter or on Supervisor %s, and in %s only what vCenter made for the service",
+			product, in.sup.Name, ns)
+	default:
+		in.con.Info("Removed: nothing of %s is left in vCenter, on Supervisor %s or in %s", product, in.sup.Name, ns)
 	}
-	in.con.Info("Removed: nothing of %s is left in vCenter%s", product, where)
 	return nil
 }
 

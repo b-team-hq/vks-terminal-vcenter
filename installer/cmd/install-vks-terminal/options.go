@@ -27,9 +27,10 @@ const usage = `usage: install-vks-terminal [options] [--install]
   --register              register the plugin again, e.g. after the service's address changed
   --status                show everything it has: the service on each Supervisor and in vCenter,
                           the plugin, and every object in the service's vSphere Namespace
-  --remove                unregister the plugin, delete the toolbox pods, uninstall the service and
-                          delete what else of it is in its vSphere Namespace; then delete the
-                          service from vCenter. It checks it all again, and fails if anything is left
+  --remove                unregister the plugin, delete the toolbox pods, uninstall the service, and
+                          wait until the Supervisor has deleted its vSphere Namespace (where that
+                          stays, delete what else of it is there); then delete the service from
+                          vCenter. It checks it all again, and fails if anything is left
   --keep-service          with --remove: keep the service and its versions in vCenter
 
   --vcenter HOST          vCenter, as its certificate names it, e.g. vcenter.example.com (default:

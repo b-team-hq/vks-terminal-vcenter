@@ -50,7 +50,14 @@ def make_certificate(folder: pathlib.Path) -> None:
 
 class FakeVCenter:
     """State: `installed` is the service on the Supervisor (None if it is not there), `objects` the
-    names of the pods, Secrets and ConfigMaps in its vSphere Namespace.
+    names of the pods, Secrets and ConfigMaps in its vSphere Namespace, `packages` what vCenter made
+    there for the service, which only vCenter deletes.
+
+    Once the service is uninstalled, the Supervisor deletes its vSphere Namespace with everything in
+    it, as a real one does, unless `keeps_namespace`: the vSphere Namespace is there as before for
+    `lingers` looks at it, then being deleted for `goes` looks, then gone; and vCenter refuses to
+    install the service again until then, and `lags` times more. A look is a read of the vSphere
+    Namespace itself, or a try to install: nothing here takes time.
 
     Faults: `faults` holds (method, path pattern, codes): each matching call takes the next code
     from the list, where None is the normal answer and (code, message) a refusal that says why;
@@ -107,7 +114,12 @@ class FakeVCenter:
         self.unregister_ignored = False  # UnregisterExtension answers, but the plugin stays
         self.objects = set()
         self.others = set()  # objects in the vSphere Namespace that are not VKS Terminal's
+        self.packages = set()  # vCenter's own objects for the service in the vSphere Namespace
         self.namespace = False
+        self.keeps_namespace = False
+        self.lingers, self.goes, self.lags = 2, 3, 2
+        self.ending = None  # what the next looks at a vSphere Namespace that is on its way out find
+        self.refusals = 0  # installs vCenter still refuses, with the vSphere Namespace gone
         self.supervisors = {"sup-1": "test"}
         self.elsewhere = set()  # other Supervisors (IDs) that have the service installed
         self.faults = []
@@ -127,9 +139,24 @@ class FakeVCenter:
         self.running()
 
     def running(self):
-        self.namespace = True
+        self.namespace, self.ending, self.refusals = True, None, 0
         self.objects |= PACKAGE_OBJECTS | {"secrets/vks-terminal-vcenter-tls", "configmaps/vks-terminal-vcenter-certificate"}
-        self.others |= {"serviceaccounts/default", "configmaps/kube-root-ca.crt"}
+        self.packages = {f"packages.data.packaging.carvel.dev/{SERVICE}.{v}" for v in self.versions}
+        # Every vSphere Namespace shows the Supervisor's own packages too.
+        self.others |= {"serviceaccounts/default", "configmaps/kube-root-ca.crt",
+                        "packages.data.packaging.carvel.dev/someone-elses.example.com.1.2.3"}
+
+    def look(self):
+        """What a look at the vSphere Namespace finds: "there", "going" or "gone"."""
+        if not self.namespace:
+            return "gone"
+        if self.ending is None:
+            return "there"
+        if self.ending:
+            return self.ending.pop(0)
+        self.namespace, self.ending, self.refusals = False, None, self.lags
+        self.objects, self.others, self.packages = set(), set(), set()
+        return "gone"
 
     def second_supervisor(self, installed=True):
         """A second Supervisor, `other`, which has the service too if installed."""
@@ -227,6 +254,18 @@ class FakeVCenter:
             self.versions.append(re.search(r"^  version: (\S+)", content, re.M)[1].strip("\"'"))
             return 201, None
         if path == INSTALLED.rsplit("/", 1)[0]:
+            # vCenter installs the service again only once it has finished with the vSphere Namespace
+            # the service had before, which is later than the Supervisor stops showing it.
+            self.look()
+            if self.ending is not None or self.refusals > 0:
+                self.refusals = max(self.refusals - 1, 0)
+                why = (f"The namespace ({NAMESPACE}) is in terminating status. Please wait for the namespace to be "
+                       "fully deleted before attempting to install the service again.")
+                version = json.loads(body)["version"]
+                return 400, {"messages": [{
+                    "args": [SERVICE, version, "sup-1", why],
+                    "default_message": f"Failed to create Supervisor Service ({SERVICE}) version ({version}) on cluster (sup-1): {why}",
+                }]}
             return self.route_put(path, body)
         return 404, None
 
@@ -243,6 +282,8 @@ class FakeVCenter:
         if path == INSTALLED:
             self.installed = None
             self.objects -= PACKAGE_OBJECTS
+            if not self.keeps_namespace:
+                self.ending = ["there"] * self.lingers + ["going"] * self.goes
         elif path == INSTALLED.replace("sup-1", "sup-2"):
             self.elsewhere.discard("sup-2")
         elif path == CATALOG:
@@ -263,10 +304,16 @@ class FakeVCenter:
             gv = path.removeprefix("/api/").removeprefix("/apis/")
             return answer(200, {"resources": [{"name": r, "namespaced": n, "verbs": ["get", "list", "delete"]}
                                               for r, n in GROUPS[gv]]})
+        if method == "GET" and path in ("/api/v1/namespaces", OBJECTS):
+            state = self.look()
+            going = {"deletionTimestamp": "2026-01-02T03:04:05Z"} if state == "going" else {}
+            namespace = {"metadata": {"name": NAMESPACE, **going}, "status": {"phase": "Terminating" if going else "Active"}}
         if path == "/api/v1/namespaces":
             assert query == "labelSelector=appplatform.vmware.com/serviceId=vks-terminal-vcenter", query
-            return answer(200, {"items": [{"metadata": {"name": NAMESPACE}}] if self.namespace else []})
-        match = re.fullmatch(r"/(?:api/(v1)|apis/([^/]+)/([^/]+))/namespaces/" + NAMESPACE + r"/([a-z]+)(?:/([a-z0-9.-]+))?", path)
+            return answer(200, {"items": [] if state == "gone" else [namespace]})
+        if method == "GET" and path == OBJECTS:
+            return answer(200, namespace) if state != "gone" else answer(404, {"message": f'namespaces "{NAMESPACE}" not found'})
+        match = re.fullmatch(r"/(?:api/(v1)|apis/([^/]+)/([^/]+))/namespaces/" + NAMESPACE + r"/([a-z]+)(?:/([a-z0-9.+-]+))?", path)
         if not match:
             return answer(500, {"message": f"a call the installer must not make: {method} {path}"})
         core, group, version, resource, name = match.groups()
@@ -274,7 +321,7 @@ class FakeVCenter:
         if (resource, True) not in GROUPS.get(gv, []):
             return answer(404, {"message": f"no type {resource} in {gv}"})
         kind = resource + ("" if core else "." + group)
-        everything = self.objects | self.others
+        everything = self.objects | self.others | self.packages
         if name is None:
             if method != "GET":
                 return answer(500, {"message": f"a call the installer must not make: {method} {path}"})
@@ -289,6 +336,9 @@ class FakeVCenter:
             return answer(200, {"status": {"loadBalancer": {"ingress": [{"ip": self.address}]}}})
         if obj not in everything:
             return answer(404, {"message": f"{obj} not found"})
+        if method == "DELETE" and obj in self.packages:
+            return answer(403, {"message": f'{kind} "{name}" is forbidden: User "sso:Administrator@vsphere.local" cannot delete '
+                                           f'resource "{resource}" in API group "{group}" in the namespace "{NAMESPACE}"'})
         if method == "DELETE":
             assert obj in self.objects, f"the installer deleted {obj}, which is not VKS Terminal's"
             if obj not in self.stuck:
@@ -305,6 +355,7 @@ GROUPS = {
     "rbac.authorization.k8s.io/v1": [("roles", True), ("rolebindings", True), ("clusterroles", False)],
     "discovery.k8s.io/v1": [("endpointslices", True)],
     "events.k8s.io/v1": [("events", True)],
+    "data.packaging.carvel.dev/v1alpha1": [("packages", True), ("packagemetadatas", True)],
     "example.vmware.com/v1": [("widgets", True)],
 }
 

@@ -45,6 +45,16 @@ func ours(name string, labels map[string]any) bool {
 		name == serviceName || strings.HasPrefix(name, serviceName+"-") || strings.HasPrefix(name, serviceName+".")
 }
 
+// The types of the objects vCenter makes in the service's vSphere Namespace, one for each version of
+// the service it has: the package, as the Supervisor reads it. They are vCenter's to delete, and go
+// with the vSphere Namespace; the Supervisor does not let the vSphere administrator delete them.
+var vcenterTypes = []string{"packages.data.packaging.carvel.dev", "packagemetadatas.data.packaging.carvel.dev"}
+
+// vcenters is whether an object of that type and name is one vCenter made for the service.
+func vcenters(kind, name string) bool {
+	return slices.Contains(vcenterTypes, kind) && (name == serviceID || strings.HasPrefix(name, serviceID+"."))
+}
+
 // unchecked is a type that a sweep could not list, or every type of a group, and why.
 type unchecked struct {
 	kind  string // a type, as deployments.apps, or a group, as apps
@@ -71,6 +81,7 @@ func (u unchecked) product() bool {
 // TYPE is a core type (pods), or a type and its API group (deployments.apps).
 type inventory struct {
 	ours      []string          // VKS Terminal for vCenter's: by its labels, or by its name
+	vcenters  []string          // what vCenter made for the service, and deletes itself
 	theirs    []string          // anything else: the Supervisor's own, or someone else's
 	unchecked []unchecked       // what could not be listed
 	types     map[string]string // the API path of each type, for objectPath
@@ -130,9 +141,12 @@ func (in *installer) sweep(ctx context.Context, ns string) (*inventory, error) {
 						continue
 					}
 					labels, _ := doc.At(item, "metadata", "labels").(map[string]any)
-					if ours(object, labels) {
+					switch {
+					case vcenters(kind, object):
+						found.vcenters = append(found.vcenters, kind+"/"+object)
+					case ours(object, labels):
 						found.ours = append(found.ours, kind+"/"+object)
-					} else {
+					default:
 						found.theirs = append(found.theirs, kind+"/"+object)
 					}
 				}
@@ -155,6 +169,12 @@ func (in *installer) show(ns string, found *inventory) {
 	} else {
 		in.con.Note("No object of %s in %s", product, ns)
 	}
+	if len(found.vcenters) > 0 {
+		in.con.Note("%s", vcentersHeading(ns))
+		for _, object := range found.vcenters {
+			in.con.Note("  %s", object)
+		}
+	}
 	if len(found.theirs) > 0 {
 		in.con.Note("Other objects in %s (the Supervisor's, or someone else's; never deleted here):", ns)
 		for _, object := range found.theirs {
@@ -166,6 +186,83 @@ func (in *installer) show(ns string, found *inventory) {
 		for _, u := range found.unchecked {
 			in.con.Note("  %s", u)
 		}
+	}
+}
+
+// vcentersHeading is the line above the objects in ns that vCenter made for the service.
+func vcentersHeading(ns string) string {
+	return fmt.Sprintf("vCenter's own objects for the service in %s (one for each version vCenter has; only vCenter deletes them):", ns)
+}
+
+// What the Supervisor says of a vSphere Namespace.
+type namespaceState int
+
+const (
+	namespaceThere   namespaceState = iota // there, and not being deleted
+	namespaceGoing                         // there, and being deleted
+	namespaceGone                          // not there
+	namespaceUnknown                       // the Supervisor did not say
+)
+
+// namespaceNow is what the Supervisor says of ns now; why is why it did not say. If it does not
+// let this user read the vSphere Namespace by its name, the list that found it says as much.
+func (in *installer) namespaceNow(ctx context.Context, ns string) (state namespaceState, why string) {
+	stateOf := func(namespace any) namespaceState {
+		if doc.Text(doc.At(namespace, "metadata", "deletionTimestamp")) != "" || doc.Text(doc.At(namespace, "status", "phase")) == "Terminating" {
+			return namespaceGoing
+		}
+		return namespaceThere
+	}
+	answer := in.kube.Call(ctx, http.MethodGet, "/api/v1/namespaces/"+ns)
+	value, ok := doc.Parse(answer.Body)
+	switch {
+	case answer.Code == http.StatusNotFound:
+		return namespaceGone, ""
+	case answer.OK() && ok && doc.Text(doc.At(value, "metadata", "name")) == ns:
+		return stateOf(value), ""
+	}
+	labelled := in.kube.Call(ctx, http.MethodGet, labelledNamespaces)
+	list, ok := doc.Parse(labelled.Body)
+	if _, isList := doc.At(list, "items").([]any); !labelled.OK() || !ok || !isList {
+		return namespaceUnknown, answer.Why()
+	}
+	for _, item := range doc.List(doc.At(list, "items")) {
+		if doc.Text(doc.At(item, "metadata", "name")) == ns {
+			return stateOf(item), ""
+		}
+	}
+	return namespaceGone, ""
+}
+
+// How long --remove waits for the Supervisor to start deleting the service's vSphere Namespace
+// once the service is uninstalled, and then to finish: tries, 5 seconds apart.
+const (
+	namespaceStartTries = 12
+	namespaceEndTries   = 120
+)
+
+// namespaceAfterUninstall is what becomes of the service's vSphere Namespace. A Supervisor deletes
+// it, with everything in it, once the service is uninstalled: it starts a while after vCenter says
+// that the service is gone, and takes a minute or more. Until it has finished, what is in the
+// vSphere Namespace says nothing about what will be left. So this waits: a minute for the deletion
+// to start, if uninstalled says that this run uninstalled the service, and ten for it to end.
+func (in *installer) namespaceAfterUninstall(ctx context.Context, ns string, uninstalled bool) (state namespaceState, why string) {
+	said := false
+	for start, end := 0, 0; ; {
+		state, why = in.namespaceNow(ctx, ns)
+		switch {
+		case state == namespaceThere && uninstalled && start < namespaceStartTries:
+			start++
+		case state == namespaceGoing && end < namespaceEndTries:
+			end++
+		default:
+			return state, why
+		}
+		if !said {
+			in.con.Info("Waiting for the Supervisor to delete the service's vSphere Namespace, %s", ns)
+			said = true
+		}
+		in.wait(5 * time.Second)
 	}
 }
 
@@ -238,6 +335,9 @@ func (in *installer) deleteObjects(ctx context.Context, ns string, types map[str
 	}
 }
 
+// The vSphere Namespaces that the Supervisor labels as the service's, with the first part of its ID.
+const labelledNamespaces = "/api/v1/namespaces?labelSelector=appplatform.vmware.com%2FserviceId%3D" + serviceName
+
 var namespaceLine = regexp.MustCompile(`^namespace: *"?([a-z0-9-]*)"? *$`)
 
 // serviceNamespace is the service's vSphere Namespace. vCenter's record of the installed service
@@ -263,8 +363,7 @@ func (in *installer) serviceNamespace(ctx context.Context) (string, error) {
 			}
 		}
 	}
-	id, _, _ := strings.Cut(serviceID, ".")
-	answer, ok := in.kube.Get(ctx, "/api/v1/namespaces?labelSelector=appplatform.vmware.com%2FserviceId%3D"+id)
+	answer, ok := in.kube.Get(ctx, labelledNamespaces)
 	if !ok {
 		return "", fmt.Errorf("could not list the service's vSphere Namespaces on the Supervisor: %s", answer.Why())
 	}

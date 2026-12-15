@@ -349,6 +349,15 @@ func (in *installer) keepSettings(ctx context.Context) error {
 	return nil
 }
 
+// What vCenter says when it refuses an install because the vSphere Namespace the service had before
+// is not deleted yet ("The namespace (svc-...) is in terminating status. Please wait for the
+// namespace to be fully deleted before attempting to install the service again."), and how often
+// the install is tried again then, 10 seconds apart.
+const (
+	namespaceTerminating = "is in terminating status"
+	terminatingTries     = 60
+)
+
 // installService installs the service on the Supervisor, or upgrades it there.
 func (in *installer) installService(ctx context.Context) error {
 	v := in.serviceVersion
@@ -361,23 +370,34 @@ func (in *installer) installService(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// send sends the request until vCenter takes it: a version just added may not have its
-	// signature check recorded yet. It gives the answer that is not that.
+	// send sends the request until vCenter takes it, and gives the answer if vCenter refuses it. Two
+	// refusals pass with time, and are tried again: a version just added may not have its signature
+	// check recorded yet; and vCenter installs the service again only once the vSphere Namespace it
+	// had before is deleted, which takes minutes after an uninstall, and longer than the Supervisor
+	// takes to stop showing it.
 	send := func(method, path string, body any, what string) ([]byte, error) {
-		for try := 1; ; try++ {
+		for checking, deleting := 0, 0; ; {
 			answer, err := in.vc.API(ctx, method, path, body)
 			if err != nil {
 				return nil, err
 			}
-			if answer.OK() {
+			switch {
+			case answer.OK():
 				return nil, nil
-			}
-			if !bytes.Contains(answer.Body, []byte("signature verification")) {
-				return answer.Body, nil
-			}
-			in.con.Note("vCenter is still checking the %s (try %d); waiting 20 s", what, try)
-			in.wait(20 * time.Second)
-			if try == 9 {
+			case bytes.Contains(answer.Body, []byte("signature verification")):
+				checking++
+				in.con.Note("vCenter is still checking the %s (try %d); waiting 20 s", what, checking)
+				in.wait(20 * time.Second)
+				if checking == 9 {
+					return answer.Body, nil
+				}
+			case bytes.Contains(answer.Body, []byte(namespaceTerminating)) && deleting < terminatingTries:
+				if deleting++; deleting == 1 {
+					in.con.Note("vCenter is still deleting the vSphere Namespace the service had before: trying again every 10 s, for %d minutes at most",
+						terminatingTries*10/60)
+				}
+				in.wait(10 * time.Second)
+			default:
 				return answer.Body, nil
 			}
 		}

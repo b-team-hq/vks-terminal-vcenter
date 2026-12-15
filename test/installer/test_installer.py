@@ -244,17 +244,99 @@ class Installer(unittest.TestCase):
 
     # --- Remove (V04) ---
 
-    def installed_with_pods(self):
+    def installed_with_pods(self, keeps_namespace=False):
+        """The service installed, with two users' toolbox pods. keeps_namespace is a Supervisor that
+        keeps the service's vSphere Namespace once the service is uninstalled; a real one deletes it."""
         self.fake.install(settings())
         self.fake.objects |= {"pods/toolbox-a", "pods/toolbox-b"}
+        self.fake.keeps_namespace = keeps_namespace
+
+    def assertPackagesLeftAlone(self):
+        """vCenter's own objects for the service are vCenter's to delete: the installer does not try."""
+        self.assertEqual([c for c in self.fake.changes if "/packages/" in c], [])
 
     def test_remove(self):
+        """The Supervisor deletes the service's vSphere Namespace a while after the uninstall: the
+        installer waits for that, and then nothing can be left in it."""
         self.installed_with_pods()
         result = self.run_installer("remove")
-        self.assertRun(result, 0, "Removed", f"keeps the service's vSphere Namespace, {NAMESPACE}")
-        self.assertEqual((self.fake.objects, self.fake.installed, self.fake.versions, self.fake.registered), (set(), None, [], False))
-        # Again, with nothing left but the vSphere Namespace.
+        self.assertRun(result, 0, f"Waiting for the Supervisor to delete the service's vSphere Namespace, {NAMESPACE}",
+                       f"The Supervisor has deleted the service's vSphere Namespace, {NAMESPACE}, with everything in it",
+                       "==> Removed: nothing of VKS Terminal for vCenter is left in vCenter or on Supervisor test")
+        self.assertNotIn("Checking every object", result[1])
+        self.assertEqual((self.fake.namespace, self.fake.objects, self.fake.installed, self.fake.versions, self.fake.registered),
+                         (False, set(), None, [], False))
+        self.assertPackagesLeftAlone()
+        # Again, with nothing left.
+        self.assertRun(self.run_installer("remove"), 0, "==> Removed: nothing of VKS Terminal for vCenter is left in vCenter")
+
+    def test_remove_where_the_namespace_stays(self):
+        """A Supervisor that keeps the vSphere Namespace: every object in it is checked, and what
+        vCenter made there for the service is shown, left alone, and not counted as left."""
+        self.installed_with_pods(keeps_namespace=True)
+        package = "packages.data.packaging.carvel.dev/vks-terminal-vcenter.b-team-hq.github.io.0.4.0"
+        result = self.run_installer("remove")
+        self.assertRun(result, 0, f"The Supervisor keeps the service's vSphere Namespace, {NAMESPACE}",
+                       "vCenter's own objects for the service in", package,
+                       "Left alone in", "packages.data.packaging.carvel.dev/someone-elses.example.com.1.2.3",
+                       f"==> Removed: nothing of VKS Terminal for vCenter is left in vCenter or on Supervisor test, and in {NAMESPACE} "
+                       "only what vCenter made for the service")
+        self.assertEqual((self.fake.namespace, self.fake.objects, self.fake.packages), (True, set(), {package}))
+        self.assertPackagesLeftAlone()
+        # Again, with nothing left but the vSphere Namespace: no waiting for what was not uninstalled now.
+        result = self.run_installer("remove")
+        self.assertRun(result, 0, "Removed", "keeps the service's vSphere Namespace")
+        self.assertNotIn("Waiting for the Supervisor to delete", result[1])
+
+    def test_remove_where_the_namespace_does_not_go(self):
+        """A vSphere Namespace that the Supervisor is still deleting after ten minutes is left, and said."""
+        self.installed_with_pods()
+        self.fake.goes = 10**6
+        result = self.run_installer("remove")
+        self.assertRun(result, 1, "Not everything is removed", f"the vSphere Namespace {NAMESPACE}: the Supervisor is still deleting it, after 10 minutes")
+        self.assertNotIn("github.io.0.4.0:", result[1])
+        self.assertPackagesLeftAlone()
+        # Once it has gone, another run finds nothing.
+        self.fake.ending = []
+        self.assertRun(self.run_installer("remove"), 0, "==> Removed: nothing of VKS Terminal for vCenter is left in vCenter")
+
+    def test_remove_where_the_namespace_cannot_be_read(self):
+        """A Supervisor that does not let the vSphere Namespace be read by its name: the list that
+        found it says as much. One that does not say at all: what is in it now is checked, as where
+        it stays."""
+        self.installed_with_pods()
+        self.fake.faults = [("GET", OBJECTS, [403])]
+        self.assertRun(self.run_installer("remove"), 0, "The Supervisor has deleted the service's vSphere Namespace", "Removed")
+        self.assertEqual(self.fake.namespace, False)
+        self.fake.reset()
+        self.installed_with_pods()
+        self.fake.faults = [("GET", OBJECTS, [403]), ("GET", "/api/v1/namespaces", [None, 403])]
+        result = self.run_installer("remove")
+        self.assertRun(result, 0, f"The Supervisor did not say whether it keeps the service's vSphere Namespace, {NAMESPACE}: HTTP 403",
+                       "Checking every object", "vCenter's own objects for the service in", "Removed")
+        self.assertEqual(self.fake.objects, set())
+        self.assertPackagesLeftAlone()
+
+    def test_install_after_remove(self):
+        """vCenter refuses to install the service again until it has finished deleting the vSphere
+        Namespace the service had: the install waits for that, ten minutes at most."""
+        self.installed_with_pods()
         self.assertRun(self.run_installer("remove"), 0, "Removed")
+        result = self.run_installer("install")
+        self.assertRun(result, 0, "vCenter is still deleting the vSphere Namespace the service had before: trying again every 10 s, "
+                       "for 10 minutes at most", "registered: reload the vSphere Client")
+        self.assertEqual(result[1].count("still deleting"), 1)
+        self.assertEqual(self.fake.installed, "0.5.0")
+        self.assertRun(self.run_installer("remove"), 0, "Removed")
+        self.fake.refusals = 10**6
+        self.assertRun(self.run_installer("install"), 1, "vCenter refused the install:", "is in terminating status")
+        self.assertEqual(self.fake.installed, None)
+        # In the middle of it: the Supervisor still shows the vSphere Namespace, and says that it is going.
+        self.fake.reset()
+        self.installed_with_pods()
+        self.fake.installed, self.fake.ending = None, ["going"] * 4
+        self.assertRun(self.run_installer("status"), 0, "Service: not installed", f"The Supervisor is deleting {NAMESPACE}")
+        self.assertRun(self.run_installer("install"), 0, "still deleting the vSphere Namespace", "registered: reload the vSphere Client")
 
     def test_remove_reports_what_is_left(self):
         pods, pod, secret = f"{OBJECTS}/pods", f"{OBJECTS}/pods/toolbox-a", f"{OBJECTS}/secrets/vks-terminal-vcenter-tls"
@@ -268,7 +350,7 @@ class Installer(unittest.TestCase):
         for name, (faults, stuck, left) in cases.items():
             with self.subTest(case=name):
                 self.fake.reset()
-                self.installed_with_pods()
+                self.installed_with_pods(keeps_namespace=True)
                 self.fake.faults, self.fake.stuck = faults, stuck
                 result = self.run_installer("remove")
                 self.assertRun(result, 1, "Not everything is removed", NAMESPACE, *left)
@@ -282,7 +364,7 @@ class Installer(unittest.TestCase):
 
     def test_remove_waits(self):
         """A DELETE that fails for a moment, and a pod that takes a while, are not left behind."""
-        self.installed_with_pods()
+        self.installed_with_pods(keeps_namespace=True)
         self.fake.faults = [("DELETE", f"{OBJECTS}/pods/toolbox-a", [503, 503, 200, 200, None])]
         self.assertRun(self.run_installer("remove"), 0, "Removed")
         self.assertEqual(self.fake.objects, set())
@@ -302,7 +384,9 @@ class Installer(unittest.TestCase):
         self.assertRun(self.run_installer("status"), 0, "In vCenter: the service", "versions 0.4.0",
                        "pods/toolbox-a", "deployments.apps/vks-terminal-vcenter", "secrets/vks-terminal-vcenter-tls",
                        "rolebindings.rbac.authorization.k8s.io/vks-terminal-vcenter",
+                       "vCenter's own objects for the service in", "packages.data.packaging.carvel.dev/vks-terminal-vcenter.b-team-hq.github.io.0.4.0",
                        "Other objects in", "serviceaccounts/default", "widgets.example.vmware.com/someone-elses",
+                       "packages.data.packaging.carvel.dev/someone-elses.example.com.1.2.3",
                        "could not be listed", "roles.rbac.authorization.k8s.io: HTTP 403")
         self.fake.reset()
         self.fake.namespace = True
@@ -312,7 +396,7 @@ class Installer(unittest.TestCase):
 
     def test_remove_sweeps_what_else_is_left(self):
         """What the uninstall leaves, of any type, goes too, by name or label; nothing else does."""
-        self.installed_with_pods()
+        self.installed_with_pods(keeps_namespace=True)
         left = {"replicasets.apps/vks-terminal-vcenter-0ld12", "configmaps/vks-terminal-vcenter-settings-old",
                 "widgets.example.vmware.com/labelled-x"}
         self.fake.objects |= left
@@ -339,7 +423,7 @@ class Installer(unittest.TestCase):
         for name, (arrange, left) in cases.items():
             with self.subTest(case=name):
                 self.fake.reset()
-                self.installed_with_pods()
+                self.installed_with_pods(keeps_namespace=True)
                 arrange(self.fake)
                 result = self.run_installer("remove")
                 self.assertRun(result, 1, "Not everything is removed", *left)
@@ -348,7 +432,7 @@ class Installer(unittest.TestCase):
                 self.assertRun(self.run_installer("remove"), 0, "Removed")
         with self.subTest(case="a type VKS Terminal does not make that cannot be listed"):
             self.fake.reset()
-            self.installed_with_pods()
+            self.installed_with_pods(keeps_namespace=True)
             self.fake.faults = [("GET", widgets, [403])]
             self.assertRun(self.run_installer("remove"), 0, "Removed", "which VKS Terminal does not make", "widgets.example.vmware.com: HTTP 403")
 
