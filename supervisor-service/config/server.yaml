@@ -32,8 +32,8 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: [pods]
-    #! list: at start, the server finds the toolbox pods whose users a restart signed out, to
-    #! remove their tokens.
+    #! list: every minute, the server finds the toolbox pods of users who are not signed in (all of
+    #! them after a restart), to delete them.
     verbs: [get, list, create, delete]
   - apiGroups: [""]
     resources: [pods/log]

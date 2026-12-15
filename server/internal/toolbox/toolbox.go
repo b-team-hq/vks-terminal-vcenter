@@ -548,34 +548,69 @@ func (m *Manager) mine(ctx context.Context, user string) (*pod, error) {
 	return p, nil
 }
 
-// Delete deletes the user's toolbox pod, if there is one.
-func (m *Manager) Delete(ctx context.Context, user string) error {
-	p, err := m.mine(ctx, user)
-	if p == nil {
-		return err
-	}
-	err = m.Kube.Do(ctx, "DELETE", m.path(PodName(user)), nil, nil)
-	if kube.IsNotFound(err) {
-		return nil
-	}
-	return err
+// stuckAfter is how long a pod may take to go once deleted before Remove says it is stuck.
+const stuckAfter = 5 * time.Minute
+
+// wipeTimeout bounds Remove's wipe, so that a pod that does not answer holds up its deletion only
+// briefly.
+const wipeTimeout = 10 * time.Second
+
+// RemoveError says the user's toolbox pod could not be deleted, or is taking too long to go.
+// Wiped says whether its tokens were removed all the same.
+type RemoveError struct {
+	Err   error
+	Wiped bool
 }
 
-// Wipe removes the user's tokens from their toolbox pod: the setup with no files. A pod that has
-// not started yet, has ended or is being deleted holds none. One whose state is Unknown (its host
-// is not answering) may hold them, and cannot be reached, so that is an error.
-func (m *Manager) Wipe(ctx context.Context, user string) error {
+func (e *RemoveError) Error() string { return e.Err.Error() }
+func (e *RemoveError) Unwrap() error { return e.Err }
+
+// Remove deletes the user's toolbox pod, if there is one, with its files, shell and programs.
+// If the pod runs, it first removes the tokens from it (the setup with no files), so that a pod
+// slow to go holds none; that is best-effort, and the deletion follows whatever it gives. The
+// deletion names the pod's UID, so it can only delete the pod that was read, never one made again
+// under the same name since. A pod already being deleted is left to go, unless it has been going
+// for longer than stuckAfter. Errors are *RemoveError.
+func (m *Manager) Remove(ctx context.Context, user string) error {
+	name := PodName(user)
 	p, err := m.mine(ctx, user)
-	if p == nil || p.Metadata.DeletionTimestamp != nil {
-		return err
+	if err != nil {
+		return &RemoveError{Err: err}
 	}
+	if p == nil {
+		return nil
+	}
+	if dt := p.Metadata.DeletionTimestamp; dt != nil {
+		if t, err := time.Parse(time.RFC3339, *dt); err == nil && time.Since(t) > stuckAfter {
+			return &RemoveError{Err: fmt.Errorf("pod %s has been deleting since %s", name, *dt)}
+		}
+		return nil
+	}
+	wiped, wipeErr := true, error(nil)
 	switch p.Status.Phase {
 	case "Running":
-		return m.Setup(ctx, PodInfo{Name: PodName(user)}, nil)
+		wctx, cancel := context.WithTimeout(ctx, wipeTimeout)
+		wipeErr = m.Setup(wctx, PodInfo{Name: name}, nil)
+		cancel()
+		wiped = wipeErr == nil
 	case "Unknown":
-		return fmt.Errorf("pod %s cannot be reached (its state is Unknown)", PodName(user))
+		wiped = false // its host is not answering: it may hold them
 	}
-	return nil
+	opts := map[string]any{"apiVersion": "v1", "kind": "DeleteOptions",
+		"preconditions": map[string]string{"uid": p.Metadata.UID}}
+	err = m.Kube.Do(ctx, "DELETE", m.path(name), opts, nil)
+	switch {
+	case err == nil || kube.IsNotFound(err):
+		return nil
+	case kube.IsConflict(err):
+		err = fmt.Errorf("pod %s was replaced while it was being deleted", name)
+	default:
+		err = fmt.Errorf("deleting pod %s: %w", name, err)
+	}
+	if wipeErr != nil {
+		err = fmt.Errorf("%w (removing its tokens failed too: %v)", err, wipeErr)
+	}
+	return &RemoveError{Err: err, Wiped: wiped}
 }
 
 // Users are the users who have a toolbox pod, by its annotation.
@@ -622,7 +657,7 @@ func (m *Manager) waitGone(ctx context.Context, name string) error {
 
 // Setup writes files into the pod. With the pod's UID, as Ensure returned it, it first checks the
 // pod of that name is still that pod and runs the configured image, so a pod made again under the
-// same name in the meantime gets no tokens. (Wipe, which writes none, passes no UID.)
+// same name in the meantime gets no tokens. (Remove's wipe, which writes none, passes no UID.)
 func (m *Manager) Setup(ctx context.Context, pi PodInfo, files []File) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()

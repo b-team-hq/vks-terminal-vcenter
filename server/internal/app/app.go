@@ -54,8 +54,7 @@ type Toolboxes interface {
 	Ensure(ctx context.Context, user string, progress func(string)) (toolbox.PodInfo, error)
 	Setup(ctx context.Context, pod toolbox.PodInfo, files []toolbox.File) error
 	Shell(ctx context.Context, user, name string, rows, cols int) (*websocket.Conn, error)
-	Wipe(ctx context.Context, user string) error
-	Delete(ctx context.Context, user string) error
+	Remove(ctx context.Context, user string) error
 	Users(ctx context.Context) ([]string, error)
 }
 
@@ -74,32 +73,20 @@ type App struct {
 	// clusters).
 	Refresh time.Duration
 	// IdleSignOut signs out a user who has neither opened a terminal nor typed in one for this
-	// long (Run checks every minute). Zero never does.
+	// long (Run checks every minute), which deletes their toolbox pod. Zero never does.
 	IdleSignOut time.Duration
-
-	// wipes are the users whose tokens could not be removed from their toolbox pod, for Run to
-	// try again.
-	wipesMu sync.Mutex
-	wipes   map[string]*retry
 }
 
-// retry is when to try removing a user's tokens from their pod again, and how long to wait after
-// that attempt if it fails too.
-type retry struct {
-	next time.Time
-	wait time.Duration
-}
+// Every sign-out deletes the user's toolbox pod: a toolbox pod exists only while its user is
+// signed in here. That ends the programs in it too, which could otherwise keep using tokens they
+// had read until those expire.
 
-// Wipe retries start a minute apart and double, up to maxWipeWait.
-const maxWipeWait = 30 * time.Minute
-
-// Run does the server's background work until ctx ends: first it removes the tokens from every
-// toolbox pod whose user is not signed in here (a restart forgot them all, but the pods kept
-// theirs), then, every minute, it tries again what could not be removed (listing the pods
-// included), and signs out the users whose sign-in has expired or who have been idle for
-// IdleSignOut.
+// Run does the server's background work until ctx ends. Every minute (and at once) it signs out
+// the users whose sign-in has expired or who have been idle for IdleSignOut, and removes every
+// toolbox pod whose user is not signed in: after a restart (the tokens were in memory) that is
+// all of them, and later the pods whose removal at sign-out failed.
 func (a *App) Run(ctx context.Context) {
-	listed := a.WipeOrphans(ctx)
+	a.RemoveOrphans(ctx)
 	tick := time.NewTicker(time.Minute)
 	defer tick.Stop()
 	for {
@@ -107,24 +94,21 @@ func (a *App) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			if !listed {
-				listed = a.WipeOrphans(ctx)
-			}
-			a.RetryWipes(ctx, time.Now())
 			a.SignOutExpired(ctx)
 			if a.IdleSignOut > 0 {
 				a.SignOutIdle(ctx)
 			}
+			a.RemoveOrphans(ctx)
 		}
 	}
 }
 
-// WipeOrphans removes the tokens from the toolbox pods of users who are not signed in. A pod it
-// cannot wipe is left to RetryWipes. It reports whether it could list the pods.
-func (a *App) WipeOrphans(ctx context.Context) bool {
+// RemoveOrphans removes the toolbox pods of users who are not signed in. What it cannot remove,
+// it tries again on the next run. It reports whether it could list the pods.
+func (a *App) RemoveOrphans(ctx context.Context) bool {
 	users, err := a.Toolbox.Users(ctx)
 	if err != nil {
-		log.Printf("removing tokens from toolbox pods (trying again in a minute): %v", err)
+		log.Printf("removing toolbox pods of users who are not signed in (trying again in a minute): %v", err)
 		return false
 	}
 	for _, name := range users {
@@ -134,119 +118,51 @@ func (a *App) WipeOrphans(ctx context.Context) bool {
 			if _, ok := a.Store.Get(name); ok {
 				return
 			}
-			if err := a.Toolbox.Wipe(ctx, name); err != nil {
-				log.Printf("removing the tokens of %s from their toolbox pod (will try again): %v", name, err)
-				a.wipeLater(name)
+			if err := a.Toolbox.Remove(ctx, name); err != nil {
+				log.Printf("could not remove the toolbox pod of %s, who is not signed in (trying again in a minute): %v", name, err)
 			}
 		}()
 	}
 	return true
 }
 
-// wipeLater has RetryWipes try again to remove the user's tokens from their pod.
-func (a *App) wipeLater(name string) {
-	a.wipesMu.Lock()
-	defer a.wipesMu.Unlock()
-	if a.wipes == nil {
-		a.wipes = map[string]*retry{}
-	}
-	if _, ok := a.wipes[name]; !ok {
-		a.wipes[name] = &retry{next: time.Now().Add(time.Minute), wait: time.Minute}
-	}
-}
-
-// PendingWipes are the users whose tokens are still to be removed from their toolbox pod.
-func (a *App) PendingWipes() []string {
-	a.wipesMu.Lock()
-	defer a.wipesMu.Unlock()
-	names := make([]string, 0, len(a.wipes))
-	for name := range a.wipes {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	return names
-}
-
-// RetryWipes tries again, for each user whose turn has come by now, to remove their tokens from
-// their toolbox pod. It holds the pod against a setup while it does, and drops the retry if the
-// user has signed in again and their pod already has the new sign-in's tokens.
-func (a *App) RetryWipes(ctx context.Context, now time.Time) {
-	a.wipesMu.Lock()
-	var due []string
-	for name, r := range a.wipes {
-		if !now.Before(r.next) {
-			due = append(due, name)
-		}
-	}
-	a.wipesMu.Unlock()
-	sort.Strings(due)
-	for _, name := range due {
-		err := func() error {
-			unlock := a.Store.LockPod(name)
-			defer unlock()
-			if tok, ok := a.Store.Get(name); ok && a.Store.Setup(name).Session == tokens.Digest(tok.Value) {
-				return nil // the setup since replaced the old tokens
-			}
-			return a.Toolbox.Wipe(ctx, name)
-		}()
-		var wait time.Duration
-		a.wipesMu.Lock()
-		if r := a.wipes[name]; r != nil {
-			if err == nil {
-				delete(a.wipes, name)
-			} else {
-				r.wait = min(2*r.wait, maxWipeWait)
-				r.next, wait = now.Add(r.wait), r.wait
-			}
-		}
-		a.wipesMu.Unlock()
-		if err != nil {
-			log.Printf("still could not remove the tokens of %s from their toolbox pod (trying again in %s): %v", name, wait, err)
-		} else {
-			log.Printf("removed the tokens of %s from their toolbox pod", name)
-		}
-	}
-}
-
 // SignOutExpired signs out every user whose sign-in has run out, idle or not: it ends their open
-// terminals, which could no longer reach the Supervisor or the clusters, and removes the expired
-// tokens from their pod.
+// terminals, which could no longer reach the Supervisor or the clusters, and deletes their pod.
 func (a *App) SignOutExpired(ctx context.Context) {
 	for _, name := range a.Store.Expired() {
-		if err := a.signOut(ctx, name, "Your sign-in has expired: sign in again."); err != nil {
-			log.Printf("signed out %s (sign-in expired), but could not remove the tokens from the toolbox pod: %v", name, err)
-		} else {
-			log.Printf("signed out %s (sign-in expired)", name)
-		}
+		a.signOutLogged(ctx, name, "sign-in expired",
+			"Your sign-in has expired, and your toolbox pod is deleted with its files: sign in again to start a new one.")
 	}
 }
 
-// SignOutIdle signs out every user who has been idle for IdleSignOut.
+// SignOutIdle signs out every user who has been idle for IdleSignOut, and deletes their pod.
 func (a *App) SignOutIdle(ctx context.Context) {
 	for _, name := range a.Store.Idle(a.IdleSignOut) {
-		why := fmt.Sprintf("Signed out after %s without use: sign in again.", a.IdleSignOut)
-		if err := a.signOut(ctx, name, why); err != nil {
-			log.Printf("signed out %s (idle), but could not remove the tokens from the toolbox pod: %v", name, err)
-		} else {
-			log.Printf("signed out %s (idle)", name)
-		}
+		a.signOutLogged(ctx, name, "idle", fmt.Sprintf("Signed out after %s without use, and your toolbox pod is "+
+			"deleted with its files: sign in again to start a new one.", a.IdleSignOut))
+	}
+}
+
+func (a *App) signOutLogged(ctx context.Context, name, cause, why string) {
+	if err := a.signOut(ctx, name, why); err != nil {
+		log.Printf("signed out %s (%s), but could not delete their toolbox pod (trying again in a minute): %v", name, cause, err)
+	} else {
+		log.Printf("signed out %s (%s) and deleted their toolbox pod", name, cause)
 	}
 }
 
 // signOut forgets the user's tokens here, ends their open terminals with reason why, and removes
-// the tokens from their toolbox pod. It waits for a setup under way to finish first, so that the
-// setup cannot write the tokens back afterwards.
+// their toolbox pod (see toolbox.Manager.Remove). It waits for a setup under way to finish first,
+// so that the setup cannot write the tokens back afterwards. If the pod cannot be removed,
+// RemoveOrphans tries again.
 func (a *App) signOut(ctx context.Context, name, why string) error {
 	for _, end := range a.Store.Delete(name) {
 		go end(why) // a stalled connection must not hold up the sign-out
 	}
 	unlock := a.Store.LockPod(name)
 	defer unlock()
-	err := a.Toolbox.Wipe(ctx, name)
-	if err != nil {
-		a.wipeLater(name)
-	}
-	return err
+	a.Store.SetSetup(name, tokens.Setup{})
+	return a.Toolbox.Remove(ctx, name)
 }
 
 // Handler serves everything.
@@ -261,7 +177,6 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("POST /api/signin", a.signin)
 	mux.HandleFunc("POST /api/signout", a.signout)
 	mux.HandleFunc("POST /api/ticket", a.ticket)
-	mux.HandleFunc("POST /api/toolbox/delete", a.deleteToolbox)
 	mux.Handle("GET /api/terminal", websocket.Server{
 		// The ticket, not the origin, says who may connect: it is single-use and was issued to a
 		// user vCenter vouched for.
@@ -332,7 +247,8 @@ func (r *recorder) Flush() {
 type apiError struct {
 	Error string `json:"error"`
 	// Code tells the page what to do: "session" (reload), "privilege", "signin" (ask for the
-	// password) or "" (show it).
+	// password), "pending" (signed out, but the toolbox pod is not deleted yet: offer to try
+	// again) or "" (show it).
 	Code string `json:"code,omitempty"`
 }
 
@@ -427,21 +343,28 @@ func (a *App) signin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, a.info(u))
 }
 
-// signout forgets the user's tokens, here and in their toolbox pod, and ends their open terminals.
-// Programs still running in the pod keep what they read already, until they exit; the shell cannot
-// open a new terminal connection without a new sign-in.
+// signout signs the user out and deletes their toolbox pod, with its files, shell and programs.
+// If the pod cannot be deleted, the user is signed out all the same, and the answer has the code
+// "pending": the server keeps trying, and the page offers to try again now.
 func (a *App) signout(w http.ResponseWriter, r *http.Request) {
 	u, ok := a.user(w, r)
 	if !ok {
 		return
 	}
-	if err := a.signOut(r.Context(), u.Name, "You signed out: sign in again."); err != nil {
-		log.Printf("signed out %s, but could not remove the tokens from the toolbox pod: %v", u.Name, err)
-		writeJSON(w, http.StatusBadGateway, apiError{"Signed out, but your toolbox pod still holds your tokens: " +
-			err.Error() + ". The server keeps trying to remove them; Delete toolbox removes them now.", ""})
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	err := a.signOut(ctx, u.Name, "You signed out, and your toolbox pod is deleted: sign in again to start a new one.")
+	if err != nil {
+		log.Printf("signed out %s, but could not delete their toolbox pod (trying again in a minute): %v", u.Name, err)
+		msg := "You are signed out, but your toolbox pod could not be deleted yet: " + err.Error() + ". "
+		var re *toolbox.RemoveError
+		if errors.As(err, &re) && !re.Wiped {
+			msg += "It may still hold your tokens until it is deleted or they expire. "
+		}
+		writeJSON(w, http.StatusBadGateway, apiError{msg + "The server tries again every minute.", "pending"})
 		return
 	}
-	log.Printf("signed out %s", u.Name)
+	log.Printf("signed out %s and deleted their toolbox pod", u.Name)
 	writeJSON(w, http.StatusOK, a.info(u))
 }
 
@@ -455,20 +378,6 @@ func (a *App) ticket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"ticket": a.Store.Ticket(u.Name)})
-}
-
-func (a *App) deleteToolbox(w http.ResponseWriter, r *http.Request) {
-	u, ok := a.user(w, r)
-	if !ok {
-		return
-	}
-	if err := a.Toolbox.Delete(r.Context(), u.Name); err != nil {
-		writeJSON(w, http.StatusBadGateway, apiError{"Could not delete your toolbox pod: " + err.Error(), ""})
-		return
-	}
-	a.Store.SetSetup(u.Name, tokens.Setup{})
-	log.Printf("deleted the toolbox pod of %s", u.Name)
-	writeJSON(w, http.StatusOK, a.info(u))
 }
 
 // message is what the server tells the page over the terminal connection, in text frames. Binary
@@ -520,7 +429,7 @@ func (a *App) terminal(ws *websocket.Conn) {
 		// user does not lose its files and shell without being asked, and opens without them.
 		notice("Your toolbox pod runs an earlier toolbox image. It was kept, with your files and shell, " +
 			"but it gets none of your tokens, so kubectl cannot reach your vSphere Namespaces or clusters from it. " +
-			"Delete toolbox, then Reconnect, to move to the current image (the pod's files and shell are lost).")
+			"Sign out and delete toolbox, then sign in again, to move to the current image (the pod's files and shell are lost).")
 	}
 	st := a.Store.Setup(name)
 	if !pod.Outdated && (st.PodUID != pod.UID || st.Session != tokens.Digest(tok.Value) || time.Since(st.Written) > a.Refresh) {
@@ -597,7 +506,7 @@ func (a *App) setup(ctx context.Context, name string, tok wcp.Token, pod toolbox
 	}
 	// A sign-out does not wait for the pod (see signOut) to forget the token: one that came while
 	// the pod was being written has dropped it already, and waits for this to unlock before it
-	// wipes the pod. Recording the setup now would keep what the sign-out forgot.
+	// removes the pod. Recording the setup now would keep what the sign-out forgot.
 	if !a.Store.CommitSetup(name, tok.Value, tokens.Setup{PodUID: pod.UID, Written: written, Access: access.WithoutTokens()}) {
 		return errSignedOut
 	}

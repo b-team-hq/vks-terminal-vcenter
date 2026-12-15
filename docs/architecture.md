@@ -58,35 +58,48 @@ vCenter cannot hand the server a Supervisor token for the user, so the user sign
 
 Five failed sign-ins in five minutes lock a user's sign-in for the rest of the five minutes; sign-ins
 still under way count as failures until they end, so parallel tries cannot get past the limit.
-**Sign out** drops the user's tokens from the server, ends the user's open terminal connections (in
-every tab), and removes the tokens from the user's toolbox pod (the setup script, with no files).
-Programs still running in the pod keep what they had read. A setup and a sign-out of the same user
-take turns: a terminal that read the token before the sign-out finds it gone when its turn comes,
-and writes nothing, so a sign-out cannot be undone by a connection that was opening at the time.
-A setup that was already writing when the user signed out finishes first, records nothing, and is
-then wiped by the sign-out. The server remembers a pod's setup by a digest of the token, never the
-token itself.
+**Sign out and delete toolbox.** A user's credentials live in two places, so ending a session takes
+both. The server holds the user's sign-in (the Supervisor token) and writes fresh tokens into any
+toolbox pod of theirs: deleting the pod alone would let anyone at the browser get a new, signed-in
+toolbox without the password. The pod holds the tokens kubectl uses, and its programs may have read
+them: forgetting the sign-in alone would leave those running until the tokens expire. So the one
+button, and every automatic sign-out below, does both, in this order:
+
+1. The server drops the user's tokens and ends their open terminal connections (in every tab).
+2. If the pod runs, the server removes the tokens from it (the setup script, with no files; at most
+   10 seconds), so that a pod slow to go holds none.
+3. The server deletes the pod with a precondition on its UID, so it can delete only the pod it read,
+   never one made since under the same name. Its files, shell and programs go with it.
+
+The page clears its terminal, scrollback included, whenever it asks for the password again, so
+the output of a session that ended stays with it. A toolbox pod therefore exists only while its user is signed in. A setup and a sign-out of the same
+user take turns: a terminal that read the token before the sign-out finds it gone when its turn
+comes, and writes nothing, so a sign-out cannot be undone by a connection that was opening at the
+time. A setup that was already writing when the user signed out finishes first, records nothing, and
+the sign-out then deletes the pod. The server remembers a pod's setup by a digest of the token, never
+the token itself.
 
 **Idle sign-out.** A user who has neither opened a terminal nor typed in one for
-`idleSignOutMinutes` (60 unless set; 0 turns it off) is signed out the same way: the server checks
-every minute. Output alone does not count, so a long `kubectl logs -f` that nobody types into ends
-with a sign-out.
+`idleSignOutMinutes` (60 unless set; 0 turns it off) is signed out the same way, and their pod is
+deleted: the server checks every minute. Output alone does not count, so a long `kubectl logs -f`
+or a job that nobody types into ends with a sign-out, and the job with the pod.
 
 **Expiry.** When a user's Supervisor token runs out (within a minute of its expiry), the server
 signs the user out the same way, within a minute, whether or not they are typing and even with
 idle sign-out off: an open terminal could no longer reach the Supervisor or the clusters, so it
 ends and asks for a new sign-in rather than look usable.
 
-A server restart drops everyone's tokens from the server: users sign in again. When it starts, the
-server removes the tokens from every toolbox pod whose user is not signed in.
+A server restart drops everyone's tokens from the server: users sign in again. When it starts, and
+every minute after, the server deletes every toolbox pod whose user is not signed in; after a
+restart that is all of them.
 
-A removal that fails (the pod's host is not answering, or the pods cannot be listed when the server
-starts) is not given up: the server tries again a minute later, then after 2, 4, 8 minutes and so
-on, up to every 30 minutes, until it works, the pod is gone, or the user has signed in again and
-their pod holds the new sign-in's tokens. Each failed try is logged ("still could not remove the
-tokens of ..."), so the server's log shows what is outstanding. These retries live in the server's
-memory: a restart starts over with the list of pods. A pod whose host never answers again keeps
-its tokens until they expire or the pod is deleted.
+A deletion that fails (the API refuses it, the pod's host is not answering) is not given up: the
+user is signed out all the same, the page says the pod is not deleted yet (and whether it may still
+hold the tokens) and offers **Try deleting again**, and the server's minute pass tries again until
+the pod is gone or the user has signed in again (their pod is then theirs). A pod still being
+deleted five minutes after it was asked to is logged on each pass ("could not remove the toolbox pod
+of ..."), so the server's log shows what is outstanding. A pod whose host never answers again keeps
+any tokens it was not wiped of until they expire or the pod is gone.
 
 ## The toolbox pod
 
@@ -101,8 +114,8 @@ vSphere Namespace. The pod:
 - is replaced only when it has stopped (Failed or Succeeded), when its files and shells are gone
   already, or when it reports running another digest than its spec names. A pod made before the toolbox image changed (an upgrade, or `--toolbox-image`) is kept,
   with the user's files and shells, but gets none of the user's tokens (only a pod of the current
-  image does): the page says so, and **Delete toolbox** then **Reconnect** moves the user to the
-  current image.
+  image does): the page says so, and **Sign out and delete toolbox**, then signing in again, moves
+  the user to the current image.
 
 Before a shell starts, and whenever the user's tokens changed, the server execs a setup script in
 the pod and sends the files over the exec's stdin: the Supervisor token and CA, each cluster's
