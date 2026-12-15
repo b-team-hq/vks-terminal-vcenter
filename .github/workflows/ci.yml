@@ -37,6 +37,36 @@ jobs:
       - name: Check (gofmt, vet, tests), offline with the vendored modules
         run: make -C server check
 
+  # The shell's command, as the server execs it, with the toolbox image's vks-terminal-shell, built
+  # from the vks-terminal-vcfa commit below, and Ubuntu 24.04's dtach (the image's).
+  shell:
+    name: shell command
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      VCFA_REF: c7602e040325fe79e5ad1a62353335cb148ebde8 # vks-terminal-vcfa, branch shell-launcher: move to the release that has it
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: b-team-hq/vks-terminal-vcfa
+          ref: ${{ env.VCFA_REF }}
+          path: vcfa
+          persist-credentials: false
+      - name: Build vks-terminal-shell, offline in the Go image vks-terminal-vcfa pins
+        run: |
+          go_image=$(sed -n 's/^GO_IMAGE := //p' vcfa/auth/Makefile)
+          mkdir -p "$RUNNER_TEMP/shell"
+          podman run --rm --network none -e GOTOOLCHAIN=local -e CGO_ENABLED=0 \
+            -v "$PWD/vcfa/auth:/src:ro,z" -v "$RUNNER_TEMP/shell:/out:z" -w /src \
+            "$go_image" go build -trimpath -o /out/vks-terminal-shell ./cmd/vks-terminal-shell
+      - name: Install dtach
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends dtach
+      - name: The shell's command with vks-terminal-shell
+        run: make -C server check-shell SHELL_PROGRAM="$RUNNER_TEMP/shell/vks-terminal-shell" DTACH=/usr/bin/dtach
+
   plugin:
     name: plugin
     runs-on: ubuntu-24.04
@@ -167,7 +197,7 @@ jobs:
 
   result:
     name: CI result
-    needs: [server, plugin, supervisor-service, installer, installer-windows, image]
+    needs: [server, shell, plugin, supervisor-service, installer, installer-windows, image]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 2

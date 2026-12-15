@@ -150,8 +150,12 @@ in the pod.
 1. The page asks for a one-time ticket (`POST /api/ticket`, valid one minute), then opens a
    websocket at `/api/terminal?ticket=…&rows=…&cols=…` through the vCenter proxy.
 2. The server redeems the ticket, makes sure the user's pod exists and is ready (reporting
-   progress), runs the setup when needed, and execs the shell: `dtach` keeps the shell alive
-   between connections, and `stty` sets its size.
+   progress), runs the setup when needed, and execs the shell: the toolbox image's
+   `vks-terminal-shell USER ROWS COLS`, the same command VKS Terminal's page runs. `dtach` keeps
+   the shell alive between connections; the command sets its size, ends the shell's other
+   connections and makes it redraw. The server asks each pod once whether it has the program
+   (`vks-terminal-shell --version`); a toolbox image from before it gets the script that did the
+   same job with `ps`, `setsid` and `stty`.
 3. Binary frames carry the terminal's bytes both ways; text frames carry JSON messages from the
    server (`progress`, `notice`, `open`, `exit`, `ping`); the page keeps a `notice` (a warning) on
 show while the connection is open. Both sides send a keepalive every 30 seconds.

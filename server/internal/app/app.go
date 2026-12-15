@@ -53,7 +53,7 @@ type Supervisor interface {
 type Toolboxes interface {
 	Ensure(ctx context.Context, user string, progress func(string)) (toolbox.PodInfo, error)
 	Setup(ctx context.Context, pod toolbox.PodInfo, files []toolbox.File) error
-	Shell(ctx context.Context, user, name string, rows, cols int) (*websocket.Conn, error)
+	Shell(ctx context.Context, user string, pod toolbox.PodInfo, rows, cols int) (*websocket.Conn, error)
 	Remove(ctx context.Context, user string) error
 	Users(ctx context.Context) ([]string, error)
 }
@@ -458,7 +458,7 @@ func (a *App) terminal(ws *websocket.Conn) {
 	}
 	rows, _ := strconv.Atoi(q.Get("rows"))
 	cols, _ := strconv.Atoi(q.Get("cols"))
-	shell, err := a.Toolbox.Shell(ctx, name, pod.Name, rows, cols)
+	shell, err := a.Toolbox.Shell(ctx, name, pod, rows, cols)
 	if err != nil {
 		log.Printf("terminal for %s: %v", name, err)
 		send(ws, message{Type: "exit", Text: err.Error()})
