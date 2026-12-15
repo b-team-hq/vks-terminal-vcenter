@@ -136,6 +136,7 @@ an idle hour or when your sign-in expires does the same, so a long job you leave
 Every sign-out also clears the page's terminal, scrollback included, so the next person at the
 browser cannot scroll back through your session.
 Resizing the page reconnects to the same shell, which redraws.
+What you type while the terminal reconnects is not sent: the status line says so until it is back.
 
 ## Components
 

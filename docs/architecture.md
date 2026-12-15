@@ -159,6 +159,11 @@ show while the connection is open. Both sides send a keepalive every 30 seconds.
 A vSphere Pod cannot resize a connected exec, so the page reconnects at the new size when its frame
 changes size, back to the same shell.
 
+What is typed or pasted while the terminal is not connected (opening, reconnecting, closed) is
+dropped, never kept for later, and the status line says so. For half a second after the shell is
+back, input is still dropped: the pod's terminal holds keys until the shell has attached, and would
+otherwise give the shell the end of a word whose start was dropped.
+
 ## What the service may do
 
 The service's Role, in its own vSphere Namespace only:
