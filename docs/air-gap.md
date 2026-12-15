@@ -22,13 +22,20 @@ On a machine that reaches ghcr.io:
 
 ```bash
 imgpkg copy -b ghcr.io/b-team-hq/vks-terminal-vcenter/release:VERSION --to-tar vks-terminal-vcenter-VERSION.tar
+sha256sum vks-terminal-vcenter-VERSION.tar > vks-terminal-vcenter-VERSION.tar.sha256
 ```
+
+imgpkg writes the tarball on your machine, so no release publishes a checksum for it: the file above
+is yours, to check the copy once you have moved both files (`shasum -a 256` on macOS, for both
+commands). What the tarball holds is checked by digest as imgpkg copies it. The release's
+`SHA256SUMS` is for the files of the GitHub release, which step 2 pulls.
 
 ## 2. Copy it to your registry
 
 On a machine that reaches your registry:
 
 ```bash
+sha256sum -c vks-terminal-vcenter-VERSION.tar.sha256
 imgpkg copy --tar vks-terminal-vcenter-VERSION.tar --to-repo REGISTRY/vks-terminal-vcenter/vks-terminal-vcenter
 imgpkg pull -b REGISTRY/vks-terminal-vcenter/vks-terminal-vcenter:VERSION -o vks-terminal-vcenter-VERSION
 ```
