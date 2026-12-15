@@ -35,16 +35,19 @@ usage: install-vks-terminal [options] [--install]
   --install               add the Supervisor Service to vCenter, install or upgrade it on the
                           Supervisor, and register the vSphere Client plugin (the default)
   --register              register the plugin again, e.g. after the service's address changed
-  --status                show the service, its address and the plugin's registration
+  --status                show everything it has: the service on each Supervisor and in vCenter,
+                          the plugin, and every object in the service's vSphere Namespace
   --remove                unregister the plugin, delete the toolbox pods, uninstall the service and
-                          delete the server's certificate; then delete the service from vCenter
+                          delete what else of it is in its vSphere Namespace; then delete the
+                          service from vCenter. It checks it all again, and fails if anything is left
   --keep-service          with --remove: keep the service and its versions in vCenter
 
   --vcenter HOST          vCenter, as its certificate names it, e.g. vcenter.example.com (default:
                           asked)
   --user USER             vSphere user (default: VSPHERE_USER, or asked); the password is
                           VSPHERE_PASSWORD, or asked
-  --supervisor NAME       the Supervisor, if vCenter has more than one (default: asked)
+  --supervisor NAME       the Supervisor, if vCenter has more than one (default: the one that has
+                          the service, or asked). It runs on one Supervisor per vCenter
   --ca FILE               the PEM CA that signs vCenter's certificate (default: this machine's CAs,
                           or vCenter's own root CA once you have checked its fingerprint)
   --resolve HOST:443:IP   passed to curl, for a name this machine cannot resolve
@@ -360,6 +363,16 @@ find_supervisor() {
   all=$(api GET /vcenter/namespace-management/supervisors/summaries) || die "vCenter lists no Supervisors: $(head -c 300 "$work/body")"
   all=$(echo "$all" | jq -c '[.items[] | {id: .supervisor, name: .info.name, endpoint: (.info.APIEndpoint // "")}]')
   names=$(echo "$all" | jq -r 'map(.name) | join(", ")')
+  supervisors=$all
+  # To show or remove the service, the Supervisor that has it, if it is the only one.
+  if [ -z "$supervisor" ] && [ "$(echo "$all" | jq length)" -gt 1 ] && [ "$mode" != install ]; then
+    sup=''
+    matches=$(installed_elsewhere) || exit 1
+    if [ -n "$matches" ] && [ "$(grep -c . <<<"$matches")" = 1 ]; then
+      supervisor=$matches
+      note "Supervisor $supervisor has the service"
+    fi
+  fi
   if [ -z "$supervisor" ] && [ "$(echo "$all" | jq length)" -gt 1 ]; then
     supervisor=$(ask_for "vCenter has more than one Supervisor. Which one ($names)" "pass --supervisor NAME")
   fi
@@ -397,25 +410,160 @@ supervisor_login() {
   token_ok "$sv_token" || die "the Supervisor did not accept the sign-in of $user"
 }
 
-# k PATH: GET from the Supervisor's Kubernetes API, as the administrator.
-k() {
-  svcurl -K <(printf 'header = "Authorization: Bearer %s"\n' "$sv_token") -H 'Accept: application/json' "https://$endpoint$1"
-}
-
-# kdelete PATH: DELETE in the Supervisor's Kubernetes API, as the administrator; a 404 is fine.
-kdelete() {
+# kcall METHOD PATH: a call to the Supervisor's Kubernetes API, as the administrator. Leaves the
+# body in $work/kbody and the HTTP code (000 for no answer) in $work/kcode.
+kcall() {
   local code
-  code=$(svcurl -o "$work/kdel" -w '%{http_code}' -X DELETE \
-    -K <(printf 'header = "Authorization: Bearer %s"\n' "$sv_token") "https://$endpoint$1") || code=000
-  case $code in 2* | 404) ;; *) note "could not delete $1: HTTP $code $(head -c 200 "$work/kdel")" ;; esac
+  : >"$work/kbody"
+  code=$(svcurl -o "$work/kbody" -w '%{http_code}' -X "$1" -H 'Accept: application/json' \
+    -K <(printf 'header = "Authorization: Bearer %s"\n' "$sv_token") "https://$endpoint$2") || code=000
+  echo "$code" >"$work/kcode"
+}
+# kwhy: why the last kcall did not succeed, in one line.
+kwhy() {
+  printf 'HTTP %s %s' "$(cat "$work/kcode")" \
+    "$(jq -r '.message // empty' "$work/kbody" 2>/dev/null | tr '[:cntrl:]' ' ' | head -c 200)" | sed 's/ *$//'
 }
 
-# delete_toolboxes NS: deletes the toolbox pods in NS.
-delete_toolboxes() {
-  local pod
-  for pod in $(k "/api/v1/namespaces/$1/pods?labelSelector=app.kubernetes.io%2Fname%3Dvks-terminal-vcenter-toolbox" | jq -r '.items[]?.metadata.name'); do
-    kdelete "/api/v1/namespaces/$1/pods/$pod"
+# k PATH: GET from the Supervisor's Kubernetes API. Prints the object, or nothing for a 404; fails
+# on any other answer (kwhy says which).
+k() {
+  kcall GET "$1"
+  case $(cat "$work/kcode") in 2*) cat "$work/kbody" ;; 404) ;; *) return 1 ;; esac
+}
+
+# toolboxes NS: the toolbox pods in NS, each as pods/NAME. Fails as k does.
+toolboxes() {
+  k "/api/v1/namespaces/$1/pods?labelSelector=app.kubernetes.io%2Fname%3Dvks-terminal-vcenter-toolbox" |
+    jq -r '.items[]?.metadata.name | select(type == "string" and . != "") | "pods/\(.)"'
+}
+
+# delete_objects NS TYPE/NAME...: deletes the toolbox pods in NS and the objects named (secrets/x,
+# deployments.apps/x), and waits until they are gone: five minutes at most, and not at all for what
+# the Supervisor refuses. Only a 404 says that an object is gone. What is left is in $work/left, a
+# line for each with the reason; it is empty once everything is gone.
+delete_objects() {
+  local ns=$1 try object pods waiting
+  shift
+  for try in $(seq 1 60); do
+    : >"$work/left"
+    waiting=''
+    if ! pods=$(toolboxes "$ns"); then
+      echo "the toolbox pods, which could not be listed: $(kwhy)" >>"$work/left"
+      case $(cat "$work/kcode") in 000 | 429 | 5??) waiting=1 ;; esac
+    fi
+    for object in $(printf '%s\n' "$pods" "$@" | awk 'NF && !seen[$0]++'); do
+      kcall DELETE "$(object_path "$ns" "$object")"
+      case $(cat "$work/kcode") in
+        404) ;;
+        2??) echo "$object: still being deleted" >>"$work/left"; waiting=1 ;;
+        000 | 429 | 5??) echo "$object: $(kwhy)" >>"$work/left"; waiting=1 ;;
+        *) echo "$object: $(kwhy)" >>"$work/left" ;;
+      esac
+    done
+    [ -n "$waiting" ] || break
+    [ "$try" = 60 ] || sleep 5
   done
+}
+
+# object_path NS TYPE/NAME: the object's path in the Supervisor's Kubernetes API. TYPE is a core
+# type (pods), or a type and its API group (deployments.apps), whose version the last sweep found.
+object_path() {
+  local type=${2%%/*} name=${2#*/} base
+  case $type in
+    *.*) base=$(awk -v t="$type" '$1 == t {print $2; exit}' "$work/types" 2>/dev/null) ;;
+    *) base=/api/v1 ;;
+  esac
+  [ -n "$base" ] || base=/apis/${type#*.}/unknown
+  printf '%s/namespaces/%s/%s/%s\n' "$base" "$1" "${type%%.*}" "$name"
+}
+
+# --- What is there: the inventory --status shows and --remove checks -------------------------------
+# installed_elsewhere: the names of the Supervisors other than $sup that have the service installed,
+# a line each. VKS Terminal for vCenter runs on one Supervisor per vCenter: its plugin is one per
+# vCenter, and points at one server. Fails (call it as x=$(installed_elsewhere) || exit 1) if vCenter
+# cannot say for one of them: that is not proof that it has none.
+installed_elsewhere() {
+  local id name
+  while IFS=$'\t' read -r id name; do
+    [ "$id" != "$sup" ] || continue
+    if exists "/vcenter/namespace-management/supervisors/$id/supervisor-services/$SERVICE_ID"; then echo "$name"; fi
+  done < <(jq -r '.[] | [.id, .name] | @tsv' <<<"$supervisors")
+}
+
+# The types of object VKS Terminal for vCenter makes in its vSphere Namespace: its package's, those
+# Kubernetes makes for them, and its server's. A sweep that cannot list one of them cannot say that
+# nothing of VKS Terminal is left.
+PRODUCT_TYPES=' pods secrets configmaps services serviceaccounts endpoints deployments.apps replicasets.apps '
+PRODUCT_TYPES+='endpointslices.discovery.k8s.io roles.rbac.authorization.k8s.io rolebindings.rbac.authorization.k8s.io '
+
+# sweep NS: every object in NS, of every type the Supervisor's Kubernetes API can list there, but
+# events (a record of what happened, which expires on its own). Writes a line for each:
+#   $work/ours       TYPE/NAME, VKS Terminal for vCenter's: by its labels, or by its name
+#   $work/theirs     TYPE/NAME, anything else: the Supervisor's own, or someone else's
+#   $work/unchecked  TYPE: why it could not be listed
+#   $work/types      TYPE BASE, the API path of each type, for object_path
+# Fails if the API does not say which types it has.
+sweep() {
+  local ns=$1 gv base group res
+  : >"$work/ours"; : >"$work/theirs"; : >"$work/unchecked"; : >"$work/types"
+  k /apis >"$work/groups" && [ -s "$work/groups" ] || { echo "the Supervisor's API groups: $(kwhy)"; return 1; }
+  for gv in v1 $(jq -r '.groups[]?.preferredVersion.groupVersion // empty' "$work/groups"); do
+    if [ "$gv" = v1 ]; then base=/api/v1; group=''; else base=/apis/$gv; group=.${gv%/*}; fi
+    kcall GET "$base"
+    case $(cat "$work/kcode") in
+      2??) ;;
+      *) if [ "$gv" = v1 ]; then echo "the Supervisor's core API: $(kwhy)"; return 1; fi
+         echo "every type in ${gv%/*}: $(kwhy)" >>"$work/unchecked"; continue ;;
+    esac
+    for res in $(jq -r '.resources[]? | select(.namespaced == true and (.name | contains("/") | not)
+        and ((.verbs // []) | index("list"))) | .name' "$work/kbody"); do
+      [ "$res$group" != events ] && [ "$res$group" != events.events.k8s.io ] || continue
+      echo "$res$group $base" >>"$work/types"
+      kcall GET "$base/namespaces/$ns/$res"
+      case $(cat "$work/kcode") in
+        2??) jq -r --arg t "$res$group" '.items[]? | .metadata as $m | ($m.labels // {}) as $l |
+               ($m.name // "") as $n | select($n != "") |
+               if $l["app.kubernetes.io/part-of"] == "vks-terminal-vcenter"
+                 or ($l["app.kubernetes.io/name"] // "" | IN("vks-terminal-vcenter", "vks-terminal-vcenter-toolbox"))
+                 or $l["kubernetes.io/service-name"] == "vks-terminal-vcenter"
+                 or $n == "vks-terminal-vcenter" or ($n | startswith("vks-terminal-vcenter-") or startswith("vks-terminal-vcenter."))
+               then "ours \($t)/\($n)" else "theirs \($t)/\($n)" end' "$work/kbody" |
+             while read -r side object; do echo "$object" >>"$work/$side"; done ;;
+        404) ;;  # the namespace is gone, or the type with it
+        *) echo "$res$group: $(kwhy)" >>"$work/unchecked" ;;
+      esac
+    done
+  done
+}
+
+# unchecked_product_types: the lines of $work/unchecked about types VKS Terminal makes.
+unchecked_product_types() {
+  local line type
+  while IFS= read -r line; do
+    type=${line%%:*}
+    case $PRODUCT_TYPES in *" $type "*) echo "$line"; continue ;; esac
+    case $type in "every type in "*) case $PRODUCT_TYPES in *".${type#every type in } "*) echo "$line" ;; esac ;; esac
+  done <"$work/unchecked"
+}
+
+# show_sweep NS: what sweep found, as notes.
+show_sweep() {
+  local line
+  if [ -s "$work/ours" ]; then
+    note "VKS Terminal for vCenter's objects in $1:"
+    while IFS= read -r line; do note "  $line"; done <"$work/ours"
+  else
+    note "No object of VKS Terminal for vCenter in $1"
+  fi
+  if [ -s "$work/theirs" ]; then
+    note "Other objects in $1 (the Supervisor's, or someone else's; never deleted here):"
+    while IFS= read -r line; do note "  $line"; done <"$work/theirs"
+  fi
+  if [ -s "$work/unchecked" ]; then
+    note "Types that could not be listed in $1, so not checked:"
+    while IFS= read -r line; do note "  $line"; done <"$work/unchecked"
+  fi
 }
 
 # service_namespace: the service's vSphere Namespace. vCenter's record of the installed service names
@@ -429,7 +577,8 @@ service_namespace() {
       sed -n 's/^namespace: *"\{0,1\}\([a-z0-9-]*\)"\{0,1\} *$/\1/p')
   fi
   labelled=$(k "/api/v1/namespaces?labelSelector=appplatform.vmware.com%2FserviceId%3D${SERVICE_ID%%.*}" |
-    jq -r --arg p "$NAMESPACE_PREFIX" '[.items[]?.metadata.name | select(startswith($p))] | join(" ")')
+    jq -r --arg p "$NAMESPACE_PREFIX" '[.items[]?.metadata.name | select(startswith($p))] | join(" ")') ||
+    die "could not list the service's vSphere Namespaces on the Supervisor: $(kwhy)"
   if [ -n "$named" ]; then
     case " $labelled " in
       *" $named "*) echo "$named" ;;
@@ -484,19 +633,90 @@ package_default() {
   sed -n "s/^ *$1: *//p" "$package" | head -n 1 | sed -E "s/^\"(.*)\"\$/\1/; s/^'(.*)'\$/\1/"
 }
 
+# image_repository IMAGE: IMAGE without its digest and its tag: the registry, with its port, and the
+# whole path.
+image_repository() {
+  local r=${1%%@*}
+  case ${r##*/} in *:*) r=${r%:*} ;; esac
+  printf '%s\n' "$r"
+}
+
 # installed_setting KEY: a setting in $work/installed (the configuration vCenter recorded for the
 # installed service, JSON as this script sends it, or YAML): requiredPrivilege, toolboxImage,
-# idleSignOutMinutes or vcenter.address. Nothing if it has none.
+# idleSignOutMinutes or vcenter.address. Nothing if it has none. Fails if it cannot tell: it reads
+# YAML with each setting on a line of its own, and its value there too (vcenter may also be a flow
+# mapping, {host: a, address: b}), and takes anything else for unreadable.
 installed_setting() {
   local f=$work/installed
-  if jq -e 'type == "object"' "$f" >/dev/null 2>&1; then
-    jq -r --arg k "$1" 'getpath($k | split(".")) // empty | tostring' "$f"
-  else
-    case $1 in
-      vcenter.address) awk '/^vcenter:/ { v = 1; next } /^[^ #]/ { v = 0 } v && /^ +address:/ { sub(/^ +address: */, ""); print; exit }' "$f" ;;
-      *) sed -n "s/^$1: *//p" "$f" | head -n 1 ;;
-    esac | sed -E "s/^\"(.*)\"\$/\1/; s/^'(.*)'\$/\1/"
-  fi
+  case $(tr -d '[:space:]' <"$f" | head -c 1) in
+    '{')
+      jq -er --arg k "$1" 'getpath($k | split(".")) |
+        if . == null then "" elif type == "string" or type == "number" then tostring else error("not a value") end' "$f" 2>/dev/null ;;
+    *)
+      awk -v key="$1" '
+        function fail() { bad = 1; exit 1 }
+        function value(s) {
+          sub(/^ +/, "", s)
+          if (s ~ /^"/) { if (s !~ /^"[^"\\]*" *( #.*)?$/) fail(); sub(/^"/, "", s); sub(/".*/, "", s); return s }
+          if (s ~ /^\047/) { if (s !~ /^\047[^\047]*\047 *( #.*)?$/) fail(); sub(/^\047/, "", s); sub(/\047.*/, "", s); return s }
+          if (s ~ /^#/) return ""
+          sub(/ +#.*/, "", s); sub(/ +$/, "", s)
+          if (s ~ /^[^A-Za-z0-9~_.:\/-]/ || s ~ /: /) fail()
+          return s == "null" || s == "~" ? "" : s
+        }
+        function found(s) { if (n++) fail(); v = value(s); whole = 1 }
+        # vcenter as a flow mapping, its lines joined.
+        function mapping(s,   k) {
+          sub(/^ *{ */, "", s)
+          while (s !~ /^} *$/) {
+            if (!match(s, /^[A-Za-z][A-Za-z0-9_-]*: */)) fail()
+            k = substr(s, 1, RLENGTH); sub(/:.*/, "", k); s = substr(s, RLENGTH + 1)
+            if (!match(s, /^"([^"\\]|\\.)*"/) && !match(s, /^\047([^\047]|\047\047)*\047/) && !match(s, /^[^][,{}"\047#]*/)) fail()
+            if (k == "address") found(substr(s, 1, RLENGTH))
+            s = substr(s, RLENGTH + 1)
+            if (!sub(/^ *, */, "", s) && s !~ /^ *}/) fail()
+            sub(/^ */, "", s)
+          }
+        }
+        function done() { if (flow != "") mapping(flow); flow = "" }
+        { sub(/\r$/, "") }
+        /^ *(#.*)?$/ || (NR == 1 && /^--- *$/) { next }
+        /^[A-Za-z][A-Za-z0-9_-]*:( |$)/ {
+          done()
+          top = $0; sub(/:.*/, "", top); rest = $0; sub(/^[^:]*:/, "", rest)
+          seen = 1; whole = 0; indent = 0
+          if (top == key) found(rest)
+          if (top == "vcenter" && key == "vcenter.address") {
+            if (rest ~ /^ *{/) flow = rest
+            else if (value(rest) != "") fail()
+          }
+          next
+        }
+        # A line under a top-level one. One under a value that was read would be more of that value.
+        /^ / && seen {
+          match($0, /^ +/)
+          if (top == key) fail()
+          if (top != "vcenter" || key != "vcenter.address") next
+          if (flow != "") { flow = flow $0; next }
+          if (!indent) indent = RLENGTH
+          if (RLENGTH < indent || (RLENGTH > indent && whole)) fail()
+          if (RLENGTH > indent) next
+          whole = 0
+          if ($0 ~ /^ +address:( |$)/) { rest = $0; sub(/^ +address:/, "", rest); found(rest) }
+          next
+        }
+        { fail() }
+        END { if (!bad) done(); if (bad || !seen) exit 1; print v }
+      ' "$f" ;;
+  esac
+}
+
+# kept KEY OPTION: the installed service's KEY, in $v. If it cannot be read, the run ends here, with
+# nothing changed, rather than reset it without a word.
+kept() {
+  v=$(installed_setting "$1") && [[ $v != *[[:cntrl:]]* ]] ||
+    die "cannot read $1 in the settings vCenter keeps for the installed service, so an upgrade could lose it." \
+      "Nothing changed. Pass $2 to set it, or --reset-settings, with every option you need, to start from this version's defaults."
 }
 
 # keep_settings: on an upgrade, the settings given at the last install or upgrade that this run does
@@ -504,31 +724,52 @@ installed_setting() {
 # toolbox image is kept only if it comes from another repository than the new version's: one from
 # the same repository may be the last version's default, so it moves, after asking.
 keep_settings() {
-  local path=/vcenter/namespace-management/supervisors/$sup/supervisor-services/$SERVICE_ID v d
+  local path=/vcenter/namespace-management/supervisors/$sup/supervisor-services/$SERVICE_ID v d config
   if ! api GET "$path" >"$work/record"; then
     [ "$(code)" = 404 ] || die "reading the service on the Supervisor: HTTP $(code) $(head -c 300 "$work/body")"
     return 0 # not installed: a first install
   fi
   [ -z "$reset_settings" ] || { note "--reset-settings: this run's options and the new version's defaults only"; return 0; }
-  jq -r '.yaml_service_config // empty' "$work/record" | openssl base64 -d -A >"$work/installed" 2>/dev/null || return 0
-  [ -s "$work/installed" ] || return 0
-  if [ -z "$vc_address" ] && v=$(installed_setting vcenter.address) && [ -n "$v" ] && [ "$v" != null ]; then
-    vc_address=$v
-    note "keeping --vcenter-address $v from the last install (--reset-settings drops it)"
+  config=$(jq -er '.yaml_service_config // "" | strings' "$work/record" 2>/dev/null | tr -d '[:space:]') ||
+    die "vCenter's answer about the service is not one this installer knows: nothing changed"
+  [ -n "$config" ] || { note "vCenter keeps no settings for the installed service"; return 0; }
+  # What is not base64 leaves an empty file, which kept cannot read.
+  : >"$work/installed"
+  if [[ $config =~ ^[A-Za-z0-9+/]+=?=?$ ]] && [ $((${#config} % 4)) = 0 ]; then
+    printf '%s' "$config" | openssl base64 -d -A >"$work/installed" 2>/dev/null || : >"$work/installed"
   fi
-  d=$(package_default requiredPrivilege)
-  if [ -z "$privilege" ] && v=$(installed_setting requiredPrivilege) && [ -n "$v" ] && [ "$v" != "$d" ]; then
-    privilege=$v
-    note "keeping --privilege $v from the last install (this version's default: $d)"
+  if [ -z "$vc_address" ]; then
+    kept vcenter.address --vcenter-address
+    if [ -n "$v" ]; then
+      vc_address=$v
+      note "keeping --vcenter-address $v from the last install (--reset-settings drops it)"
+    fi
   fi
-  d=$(package_default idleSignOutMinutes)
-  if [ -z "$idle" ] && v=$(installed_setting idleSignOutMinutes) && [[ $v =~ ^[0-9]{1,3}$ ]] && [ "$v" != "$d" ]; then
-    idle=$v
-    note "keeping --idle-sign-out $v from the last install (this version's default: $d)"
+  if [ -z "$privilege" ]; then
+    d=$(package_default requiredPrivilege)
+    kept requiredPrivilege --privilege
+    if [ -n "$v" ] && [ "$v" != "$d" ]; then
+      privilege=$v
+      note "keeping --privilege $v from the last install (this version's default: $d)"
+    fi
   fi
+  if [ -z "$idle" ]; then
+    d=$(package_default idleSignOutMinutes)
+    kept idleSignOutMinutes --idle-sign-out
+    [[ $v =~ ^[0-9]{0,3}$ ]] || die "the installed service's idleSignOutMinutes is $v, not minutes: nothing changed. Pass --idle-sign-out."
+    if [ -n "$v" ] && [ "$v" != "$d" ]; then
+      idle=$v
+      note "keeping --idle-sign-out $v from the last install (this version's default: $d)"
+    fi
+  fi
+  [ -z "$toolbox_image" ] || return 0
   d=$(package_default toolboxImage)
-  if [ -z "$toolbox_image" ] && v=$(installed_setting toolboxImage) && [[ $v =~ @sha256:[0-9a-f]{64}$ ]] && [ "$v" != "$d" ]; then
-    if [ "${v%%[:@]*}" != "${d%%[:@]*}" ]; then
+  kept toolboxImage --toolbox-image
+  [ -n "$v" ] || return 0
+  if ! [[ $v =~ @sha256:[0-9a-f]{64}$ ]]; then
+    note "not keeping the users' toolbox image $v, which has no digest: it becomes $d"
+  elif [ "$(image_repository "$v")@${v##*@}" != "$(image_repository "$d")@${d##*@}" ]; then
+    if [ "$(image_repository "$v")" != "$(image_repository "$d")" ]; then
       toolbox_image=$v
       note "keeping --toolbox-image $v from the last install (this version's default: $d)"
     elif ask "The users' toolbox image is $v. Move it to this version's $d? (Pass --toolbox-image to choose.)"; then
@@ -596,8 +837,8 @@ plugin_server() {
   for _ in $(seq 1 60); do
     ns=$(service_namespace)
     if [ -n "$ns" ]; then
-      address=$(k "/api/v1/namespaces/$ns/services/vks-terminal-vcenter" | jq -r '.status.loadBalancer.ingress[0].ip // .status.loadBalancer.ingress[0].hostname // empty')
-      k "/api/v1/namespaces/$ns/configmaps/vks-terminal-vcenter-certificate" | jq -r '.data["tls.crt"] // empty' >"$work/server.pem"
+      address=$(k "/api/v1/namespaces/$ns/services/vks-terminal-vcenter" | jq -r '.status.loadBalancer.ingress[0].ip // .status.loadBalancer.ingress[0].hostname // empty') || address=''
+      k "/api/v1/namespaces/$ns/configmaps/vks-terminal-vcenter-certificate" | jq -r '.data["tls.crt"] // empty' >"$work/server.pem" || true
       [ -z "$address" ] || ! grep -q 'BEGIN CERTIFICATE' "$work/server.pem" || break
     fi
     sleep 10
@@ -660,13 +901,33 @@ installed_version() {
     jq -r '.current_version // empty' 2>/dev/null || true
 }
 
+# service_state: the installed service's state and version, from the answer exists has just checked.
+# Fails if that does not say.
+service_state() {
+  jq -er 'select((.config_status | type) == "string" and .config_status != "") |
+    "\(.config_status), version \(.current_version // "?")"' "$work/body" 2>/dev/null
+}
+
+# one_supervisor: ends the run, with nothing changed, if another Supervisor has the service.
+one_supervisor() {
+  local others
+  others=$(installed_elsewhere) || exit 1
+  [ -z "$others" ] ||
+    die "Supervisor $(paste -sd, - <<<"$others" | sed 's/,/, /g') has VKS Terminal for vCenter already, and it runs on one" \
+      "Supervisor per vCenter: its plugin is one per vCenter, and points at one server. Nothing changed." \
+      "To move it, run --remove there first."
+}
+
 # --- What was asked -------------------------------------------------------------------------------
 login
 find_supervisor
 trusted_roots
+service_path=/vcenter/namespace-management/supervisors/$sup/supervisor-services/$SERVICE_ID
+catalog_path=/vcenter/namespace-management/supervisor-services/$SERVICE_ID
 case $mode in
   install)
     note "VKS Terminal for vCenter is not signed by Broadcom: vCenter installs it as an unverified Supervisor Service."
+    one_supervisor
     keep_settings
     ask "Install VKS Terminal for vCenter $service_version on Supervisor $sup_name, and register its plugin in vCenter $vcenter?" ||
       die "nothing changed"
@@ -681,6 +942,7 @@ case $mode in
   register)
     installed=$(installed_version)
     [ -n "$installed" ] || die "the service is not installed on Supervisor $sup_name"
+    one_supervisor
     supervisor_login
     plugin_server
     check_server
@@ -689,30 +951,65 @@ case $mode in
     register_plugin "$installed"
     ;;
   status)
-    path=/vcenter/namespace-management/supervisors/$sup/supervisor-services/$SERVICE_ID
-    if exists "$path"; then
-      info "Service: $(api GET "$path" | jq -r '"\(.config_status), version \(.current_version // "?")"')"
-      supervisor_login
-      ns=$(service_namespace)
-      [ -z "$ns" ] || note "vSphere Namespace $ns, address $(k "/api/v1/namespaces/$ns/services/vks-terminal-vcenter" | jq -r '.status.loadBalancer.ingress[0].ip // "none"')"
+    # Everything VKS Terminal for vCenter makes, wherever it is: on each Supervisor, in vCenter, the
+    # plugin, and every object in the service's vSphere Namespace.
+    if exists "$service_path"; then
+      state=$(service_state) || die "vCenter's answer about the service is not one this installer knows: $(head -c 300 "$work/body")"
+      info "Service: $state, on Supervisor $sup_name"
     else
       info "Service: not installed on Supervisor $sup_name"
     fi
+    others=$(installed_elsewhere) || exit 1
+    if [ -n "$others" ]; then
+      while IFS= read -r o; do
+        note "also installed on Supervisor $o, which it does not support: one Supervisor per vCenter (--remove --supervisor $o)"
+      done <<<"$others"
+    elif [ "$(jq length <<<"$supervisors")" -gt 1 ]; then
+      note "not installed on any other Supervisor"
+    fi
+    if exists "$catalog_path"; then
+      versions=$(api GET "$catalog_path/versions" | jq -r '[.[].version] | join(", ")') ||
+        die "could not read the service's versions in vCenter: HTTP $(code) $(head -c 300 "$work/body")"
+      info "In vCenter: the service $SERVICE_ID, versions ${versions:-none}"
+    else
+      info "In vCenter: no service $SERVICE_ID"
+    fi
     ext=$(extension)
     info "Plugin: $(jq -r 'if . == null then "not registered" else "registered, version \(.version), \(.client[0].url)" end' <<<"$ext")"
+    supervisor_login
+    ns=$(service_namespace)
+    if [ -n "$ns" ]; then
+      address=$(k "/api/v1/namespaces/$ns/services/vks-terminal-vcenter" | jq -r '.status.loadBalancer.ingress[0].ip // empty') ||
+        die "could not read the service's address in $ns: $(kwhy)"
+      info "vSphere Namespace $ns, address ${address:-none}"
+      why=$(sweep "$ns") || die "could not list what is in $ns: $why"
+      show_sweep "$ns"
+    else
+      info "vSphere Namespace: none on Supervisor $sup_name"
+    fi
     ;;
   remove)
     supervisor_login
     ns=$(service_namespace)
-    if [ -n "$keep_service" ]; then also=''; else also=', then delete the service from vCenter'; fi
-    ask "Remove VKS Terminal for vCenter from Supervisor $sup_name: unregister its plugin, delete every user's toolbox pod and uninstall the service$also?" ||
-      die "nothing changed"
-    # Whether the service is installed, asked before anything changes: an answer that is neither
-    # "here" nor "not found" stops the run with nothing removed.
-    path=/vcenter/namespace-management/supervisors/$sup/supervisor-services/$SERVICE_ID
+    # Whether the service is installed here and elsewhere, asked before anything changes: an answer
+    # that is neither "here" nor "not found" stops the run with nothing removed.
     installed=''
-    if exists "$path"; then installed=1; fi
-    ext=$(extension)
+    if exists "$service_path"; then installed=1; fi
+    others=$(installed_elsewhere) || exit 1
+    if [ -z "$installed" ] && [ -z "$ns" ] && [ -n "$others" ]; then
+      die "Supervisor $sup_name does not have the service; Supervisor $(paste -sd, - <<<"$others" | sed 's/,/, /g') does." \
+        "Nothing changed: pass --supervisor with that one."
+    fi
+    # The plugin and the service in vCenter serve every Supervisor: they go only with the last one.
+    shared=''
+    if [ -z "$others" ]; then
+      shared=', unregister its plugin'
+      [ -n "$keep_service" ] || shared="$shared, then delete the service from vCenter"
+    fi
+    ask "Remove VKS Terminal for vCenter from Supervisor $sup_name: delete every user's toolbox pod, uninstall the service, delete what is left of it in its vSphere Namespace$shared?" ||
+      die "nothing changed"
+    ext=null
+    [ -n "$others" ] || ext=$(extension)
     if [ "$ext" != null ]; then
       info "Unregistering the vSphere Client plugin"
       vim UnregisterExtension "$(jq -nc --arg k "$EXTENSION_KEY" '{extensionKey: $k}')" >/dev/null
@@ -720,36 +1017,77 @@ case $mode in
     if [ -n "$installed" ]; then
       if [ -n "$ns" ]; then
         info "Deleting the toolbox pods in $ns"
-        delete_toolboxes "$ns"
+        # So that the tokens in them go first; what fails here is tried again below.
+        for pod in $(toolboxes "$ns" || true); do kcall DELETE "/api/v1/namespaces/$ns/$pod"; done
       fi
       info "Uninstalling the service from the Supervisor"
-      api DELETE "$path" >/dev/null || die "vCenter refused the uninstall: $(head -c 300 "$work/body")"
+      api DELETE "$service_path" >/dev/null || die "vCenter refused the uninstall: $(head -c 300 "$work/body")"
       gone=''
       for _ in $(seq 1 90); do
-        if ! exists "$path"; then gone=1; break; fi
+        if ! exists "$service_path"; then gone=1; break; fi
         sleep 10
       done
       [ -n "$gone" ] || die "the service is still on the Supervisor after 15 minutes"
     fi
+    : >"$work/left"
     if [ -n "$ns" ]; then
-      # The Supervisor keeps the service's vSphere Namespace; the server's own objects go.
-      info "Deleting the server's certificate and key from $ns"
-      delete_toolboxes "$ns"
-      kdelete "/api/v1/namespaces/$ns/secrets/vks-terminal-vcenter-tls"
-      kdelete "/api/v1/namespaces/$ns/configmaps/vks-terminal-vcenter-certificate"
+      # The Supervisor keeps the service's vSphere Namespace; the server's own objects go, and then
+      # anything else of VKS Terminal's that a sweep of every type finds there.
+      info "Deleting the server's certificate and key, and any toolbox pod left, from $ns"
+      delete_objects "$ns" secrets/vks-terminal-vcenter-tls configmaps/vks-terminal-vcenter-certificate
+      info "Checking every object in $ns"
+      why=$(sweep "$ns") || die "could not list what is left in $ns: $why. Run --remove again once it can."
+      if [ -s "$work/ours" ]; then
+        info "Deleting what else is left of VKS Terminal for vCenter in $ns"
+        # shellcheck disable=SC2046 # one TYPE/NAME a word
+        delete_objects "$ns" $(cat "$work/ours")
+        why=$(sweep "$ns") || die "could not list what is left in $ns: $why. Run --remove again once it can."
+      fi
+      # What is left: what could not be deleted, with the reason, then what the sweep still finds.
+      while IFS= read -r object; do
+        grep -qF -- "$object:" "$work/left" || echo "$object: still there" >>"$work/left"
+      done <"$work/ours"
+      unchecked_product_types | sed 's/$/ (could not be listed, so it could not be checked)/' >>"$work/left"
     fi
-    if [ -z "$keep_service" ] && exists "/vcenter/namespace-management/supervisor-services/$SERVICE_ID"; then
-      info "Deleting the service from vCenter"
-      for v in $(api GET "/vcenter/namespace-management/supervisor-services/$SERVICE_ID/versions" | jq -r '.[].version'); do
-        api PATCH "/vcenter/namespace-management/supervisor-services/$SERVICE_ID/versions/$v?action=deactivate" >/dev/null || true
-        api DELETE "/vcenter/namespace-management/supervisor-services/$SERVICE_ID/versions/$v" >/dev/null ||
-          die "vCenter refused to delete version $v: $(head -c 300 "$work/body")"
-      done
-      api PATCH "/vcenter/namespace-management/supervisor-services/$SERVICE_ID?action=deactivate" >/dev/null || true
-      api DELETE "/vcenter/namespace-management/supervisor-services/$SERVICE_ID" >/dev/null ||
-        die "vCenter refused to delete the service: $(head -c 300 "$work/body")"
+    if [ -z "$others" ]; then
+      ext=$(extension)
+      if [ "$ext" != null ]; then echo "the vSphere Client plugin $EXTENSION_KEY: still registered" >>"$work/left"; fi
+      if [ -z "$keep_service" ] && exists "$catalog_path"; then
+        info "Deleting the service from vCenter"
+        for v in $(api GET "$catalog_path/versions" | jq -r '.[].version'); do
+          api PATCH "$catalog_path/versions/$v?action=deactivate" >/dev/null || true
+          api DELETE "$catalog_path/versions/$v" >/dev/null ||
+            die "vCenter refused to delete version $v: $(head -c 300 "$work/body")"
+        done
+        api PATCH "$catalog_path?action=deactivate" >/dev/null || true
+        api DELETE "$catalog_path" >/dev/null || die "vCenter refused to delete the service: $(head -c 300 "$work/body")"
+        if exists "$catalog_path"; then echo "the service $SERVICE_ID in vCenter: still there" >>"$work/left"; fi
+      fi
+      [ -z "$keep_service" ] || note "--keep-service: vCenter keeps the service $SERVICE_ID and its versions"
+    else
+      while IFS= read -r o; do
+        echo "the service on Supervisor $o: remove it there with --remove --supervisor $o (until then, the plugin and the service in vCenter stay, for it)" >>"$work/left"
+      done <<<"$others"
     fi
-    info "Removed"
+    if [ -n "$ns" ]; then
+      note "The Supervisor keeps the service's vSphere Namespace, $ns"
+      if [ -s "$work/theirs" ]; then
+        note "Left alone in $ns, as not VKS Terminal's (the Supervisor's, or someone else's):"
+        while IFS= read -r line; do note "  $line"; done <"$work/theirs"
+      fi
+      other_unchecked=$(grep -vxF -f <(unchecked_product_types) "$work/unchecked" || true)
+      if [ -n "$other_unchecked" ]; then
+        note "Types that could not be listed in $ns, which VKS Terminal does not make:"
+        while IFS= read -r line; do note "  $line"; done <<<"$other_unchecked"
+      fi
+    fi
+    if [ -s "$work/left" ]; then
+      info "Not everything is removed. Left:"
+      while IFS= read -r line; do note "$line"; done <"$work/left"
+      die "could not remove everything (a toolbox pod can still hold its user's tokens): once the cause is" \
+        "fixed, or the Supervisor answers again, run --remove again"
+    fi
+    info "Removed: nothing of VKS Terminal for vCenter is left in vCenter${ns:+, on Supervisor $sup_name or in $ns}"
     ;;
 esac
 }

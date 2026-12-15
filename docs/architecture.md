@@ -188,6 +188,61 @@ The installer writes the service's settings; the Supervisor passes them to the p
 | `toolboxImage` | VKS Terminal's toolbox for Kubernetes 1.36, by digest | the toolbox pods' image (`--toolbox-image`) |
 | `idleSignOutMinutes` | 60 | minutes without opening a terminal or typing in one before a user is signed out; 0 never (`--idle-sign-out`) |
 
+## What the installer makes and removes
+
+Everything VKS Terminal for vCenter makes is in one of two places, and the installer can read both
+whole:
+
+| Where | What | Made by | Found by |
+| --- | --- | --- | --- |
+| vCenter | the vSphere Client plugin | the installer (`RegisterExtension`) | its extension key, `com.github.b-team-hq.vks-terminal-vcenter` |
+| vCenter | the Supervisor Service and each of its versions | the installer | its ID, `vks-terminal-vcenter.b-team-hq.github.io` |
+| vCenter | the service installed on a Supervisor | the installer | the ID, on each Supervisor |
+| The Supervisor | the service's vSphere Namespace | the Supervisor, when it installs the service | the label `appplatform.vmware.com/serviceId` |
+| The vSphere Namespace | the package's objects (Deployment, Service, ServiceAccount, Role, RoleBinding, settings ConfigMap) and what Kubernetes makes for them (ReplicaSet, the server's pod, Endpoints, EndpointSlice) | the Supervisor, from the package | the label `app.kubernetes.io/part-of: vks-terminal-vcenter`, or a name that is or starts with `vks-terminal-vcenter` |
+| The vSphere Namespace | the TLS Secret, the certificate ConfigMap and the users' toolbox pods | the server | the same |
+
+`--status` shows all of it: whether each Supervisor has the service, the service and its versions in
+vCenter, the plugin, and every object in the vSphere Namespace, of every type the Supervisor's API
+can list there (its API discovery), sorted into VKS Terminal's and the rest. Events are left out:
+they are a record, and expire. A type that cannot be listed is named, never taken to be empty.
+
+`--remove` deletes what is VKS Terminal's, then reads it all again. It says "Removed" only when:
+
+- no Supervisor has the service, and vCenter has neither the plugin nor (unless `--keep-service`)
+  the service: each read by its ID or key, where only "not found" counts;
+- a sweep of every type in the vSphere Namespace finds nothing of VKS Terminal's, and every type
+  VKS Terminal makes could be listed.
+
+Otherwise it lists what is left, and why, and exits 1; running it again picks up where it stopped.
+It never deletes what is not VKS Terminal's: the Supervisor's own objects in the namespace, and
+anything someone else put there, are shown and left alone. The Supervisor keeps the vSphere
+Namespace itself.
+
+Out of its reach, and so not checked: a Supervisor or cluster token a user copied out of their
+toolbox before it was deleted (each lasts at most ten hours, and is otherwise only in the server's
+memory and the pod's memory-backed volume, which go with them); vCenter's tasks and events, and
+the Supervisor's audit log, which record what happened; and images that hosts or a registry
+cached.
+
+## More than one Supervisor
+
+The plugin is one per vCenter (one extension key) and points at one server, so VKS Terminal for
+vCenter runs on one Supervisor per vCenter. The installer refuses to install or register on a
+Supervisor while another has the service. `--remove` removes it from one Supervisor at a time: while
+another still has it, the plugin and the service in vCenter stay, and the run says so and exits 1.
+
+Two ways to support several Supervisors, as stretch goals:
+
+1. **One plugin per Supervisor.** Each Supervisor's server is registered under its own extension
+   key (the key and the Supervisor's ID), with its own URL and pinned certificate, and shows as its
+   own menu entry. Small change to the server, larger to the installer: `--status` and `--remove`
+   would work per key, and an upgrade would have to find every one.
+2. **One plugin that knows every Supervisor.** One server, on one Supervisor, signs users in to each
+   Supervisor and routes each cluster's terminal to a toolbox pod on that cluster's Supervisor. One
+   menu entry, but the server needs rights and a namespace on every Supervisor, and a sign-in per
+   Supervisor; its failures would reach every Supervisor's users.
+
 ## Interfaces it depends on
 
 Documented for plugins and automation:
