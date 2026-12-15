@@ -3,8 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # CI: checks and builds every component of VKS Terminal for vCenter on GitHub's runners, with each
-# component's Makefile, shellchecks the installer, and runs both installers against a fake vCenter
-# (test/installer/), the PowerShell one on Windows too. It publishes nothing: its token can only read the repository, and it logs in to no registry.
+# component's Makefile, shellchecks the bash installer, and runs the installers (the Go one, and the
+# bash and PowerShell ones it replaces) against a fake vCenter (test/installer/): the Go one on
+# every system a release has it for, the PowerShell one on Windows too. It publishes nothing: its
+# token can only read the repository, and it logs in to no registry.
 # "CI result" sums up the run in one check.
 name: CI
 
@@ -138,15 +140,26 @@ jobs:
       - name: Render the templates as the Supervisor would, and build the Supervisor Service file
         run: make -C supervisor-service test
 
+  # The Go installer (installer/), built for every system, and the two script installers it
+  # replaces: the same scenarios run on all three, and what the Go one says and does in them is
+  # compared with what the bash one does (test/installer/compare_installers.py).
   installer:
     name: installer
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Shellcheck, and the installer's usage
+      - name: Check (gofmt, vet for Linux, macOS and Windows, tests), offline
+        run: make -C installer check
+      - name: Build it for every system, twice, to the same bytes
+        run: |
+          make -C installer build test-build
+          (cd installer/dist && sha256sum install-vks-terminal_* test/*) | tee "$RUNNER_TEMP/first"
+          make -C installer build
+          (cd installer/dist && sha256sum install-vks-terminal_* test/*) | diff "$RUNNER_TEMP/first" -
+      - name: Shellcheck, and the script installers' usage
         run: |
           shellcheck install-vks-terminal
           bash install-vks-terminal --help > /dev/null
@@ -157,8 +170,58 @@ jobs:
           pwsh -NoProfile -File install-vks-terminal.ps1 -Help > /dev/null
           q="'"
           grep -qxF "\$ReleaseVersion = '1.2.3'" <(sed "s/^\\\$ReleaseVersion = $q$q\$/\\\$ReleaseVersion = ${q}1.2.3$q/" install-vks-terminal.ps1)
-      - name: Both installers install, upgrade, show and remove, with a fake vCenter
-        run: SHELLS=bash,pwsh python3 test/installer/test_installer.py -v
+      - name: The three installers install, upgrade, show and remove, with a fake vCenter, and the Go one says and does what the bash one does
+        run: |
+          SHELLS=bash,pwsh,go INSTALL_VKS_TERMINAL="$GITHUB_WORKSPACE/installer/dist/test/install-vks-terminal_Linux_x86_64" \
+            python3 test/installer/compare_installers.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer
+          path: installer/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  # Each of the other builds, run on the system it is for, in the same scenarios.
+  installer-systems:
+    name: installer (${{ matrix.system }})
+    needs: installer
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {system: Linux on Arm, runner: ubuntu-24.04-arm, file: install-vks-terminal_Linux_aarch64, python: python3}
+          - {system: macOS on Apple silicon, runner: macos-26, file: install-vks-terminal_Darwin_arm64, python: python3}
+          - {system: macOS on Intel, runner: macos-26-intel, file: install-vks-terminal_Darwin_x86_64, python: python3}
+          - {system: Windows, runner: windows-2025, file: install-vks-terminal_Windows_x86_64.exe, python: python}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    env:
+      FILE: ${{ matrix.file }}
+      PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: installer
+          path: installer/dist
+      - name: It runs here, with its version and the licences in it
+        run: |
+          chmod +x "installer/dist/$FILE" "installer/dist/test/$FILE" # an artifact does not keep that
+          [ "$("installer/dist/$FILE" --version)" = "install-vks-terminal $(tr -d ' \n' < VERSION)" ]
+          licenses=$("installer/dist/$FILE" --licenses)
+          grep -q '^==> licenses/go/LICENSE' <<<"$licenses"
+          usage=$("installer/dist/$FILE" --help)
+          grep -q '^usage: install-vks-terminal ' <<<"$usage"
+      - name: It installs, upgrades, shows and removes, with a fake vCenter
+        run: SHELLS=go INSTALL_VKS_TERMINAL="$GITHUB_WORKSPACE/installer/dist/test/$FILE" "$PYTHON" test/installer/test_installer.py -v
+      # For the record only: the bash installer has never run on macOS in CI. This says whether it
+      # passes the scenarios there, and whether the Go one says and does the same.
+      - name: The bash installer here, and the Go one beside it (does not fail the job)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        run: SHELLS=bash,go INSTALL_VKS_TERMINAL="$GITHUB_WORKSPACE/installer/dist/test/$FILE" "$PYTHON" test/installer/compare_installers.py -v
 
   installer-windows:
     name: installer (Windows)
@@ -245,7 +308,7 @@ jobs:
 
   result:
     name: CI result
-    needs: [server, setup, shell, plugin, supervisor-service, installer, installer-windows, image]
+    needs: [server, setup, shell, plugin, supervisor-service, installer, installer-systems, installer-windows, image]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 2

@@ -1,0 +1,440 @@
+// © Broadcom. All Rights Reserved.
+// The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/b-team-hq/vks-terminal-vcenter/installer/internal/doc"
+	"github.com/b-team-hq/vks-terminal-vcenter/installer/internal/release"
+)
+
+// --- The file to install: from --files DIR, or this release's -------------------------------------
+
+const packageFile = "supervisor-service.yaml"
+
+// ghcr is an image's registry and owner on GitHub's registry, which --registry replaces.
+var ghcr = regexp.MustCompile(`ghcr[.]io/[a-z0-9]([-a-z0-9]*[a-z0-9])?/`)
+
+// loadPackage reads the Supervisor Service file to install, and its version.
+func (in *installer) loadPackage(ctx context.Context) error {
+	if in.o.files != "" {
+		path := filepath.Join(in.o.files, packageFile)
+		text, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("cannot read %s", path)
+		}
+		in.pkg = text
+	} else {
+		if version == "" {
+			return fmt.Errorf("which release? Use the %s of a GitHub release, or pass --files DIR", me)
+		}
+		in.con.Info("Downloading %s from %s %s's GitHub release", packageFile, product, version)
+		source := release.Source{URL: releases, Product: product, Client: release.Client(in.dialer), Wait: in.wait}
+		text, err := source.Fetch(ctx, version, packageFile)
+		if err != nil {
+			return err
+		}
+		in.pkg = text
+	}
+	// With --registry, the images' addresses on the private registry: the same path, without
+	// ghcr.io and its owner, and the same digest.
+	if registry := in.o.registry; registry != "" {
+		in.pkg = ghcr.ReplaceAllLiteral(in.pkg, []byte(registry+"/"))
+		if !regexp.MustCompile(regexp.QuoteMeta(registry) + `/[^ "]*@sha256:`).Match(in.pkg) {
+			return fmt.Errorf("%s names no image to pull from %s", packageFile, registry)
+		}
+		in.con.Info("Images from %s", registry)
+	}
+	in.serviceVersion = packageVersion(in.pkg)
+	if !release.Semver.MatchString(in.serviceVersion) {
+		return fmt.Errorf("%s is not a Supervisor Service file of %s", packageFile, product)
+	}
+	return nil
+}
+
+// packageVersion is spec.version of the document whose kind is Package, in a Supervisor Service
+// file (block-style YAML, as a release writes it); empty if it has none.
+func packageVersion(text []byte) string {
+	var kind, version string
+	spec := false
+	report := func() bool { return kind == "Package" && version != "" }
+	for _, line := range strings.Split(string(text), "\n") {
+		if strings.HasPrefix(line, "---") {
+			if report() {
+				break
+			}
+			kind, version, spec = "", "", false
+			continue
+		}
+		if line != "" && line[0] != ' ' && line[0] != '#' {
+			spec = strings.HasPrefix(line, "spec:")
+		}
+		if strings.HasPrefix(line, "kind:") {
+			kind = field(line, 1)
+		}
+		if spec && strings.HasPrefix(line, "  version:") {
+			version = field(line, 1)
+		}
+	}
+	if !report() {
+		return ""
+	}
+	return strings.NewReplacer(`"`, "", "'", "").Replace(version)
+}
+
+// field is the nth field of line, counted from 0 and separated by blanks; empty if it has none.
+func field(line string, n int) string {
+	if fields := strings.Fields(line); n < len(fields) {
+		return fields[n]
+	}
+	return ""
+}
+
+// packageDefault is the default of a top-level setting in the Supervisor Service file.
+func (in *installer) packageDefault(key string) string {
+	start := regexp.MustCompile(`^ *` + regexp.QuoteMeta(key) + `: *`)
+	for _, line := range strings.Split(string(in.pkg), "\n") {
+		if at := start.FindStringIndex(line); at != nil {
+			return unquote(line[at[1]:])
+		}
+	}
+	return ""
+}
+
+// unquote is s without the quotes around it, if it has them.
+func unquote(s string) string {
+	for _, q := range []string{`"`, `'`} {
+		if len(s) >= 2 && strings.HasPrefix(s, q) && strings.HasSuffix(s, q) {
+			s = s[1 : len(s)-1]
+		}
+	}
+	return s
+}
+
+// imageRepository is image without its digest and its tag: the registry, with its port, and the
+// whole path.
+func imageRepository(image string) string {
+	r, _, _ := strings.Cut(image, "@")
+	if last := r[strings.LastIndex(r, "/")+1:]; strings.Contains(last, ":") {
+		r = r[:strings.LastIndex(r, ":")]
+	}
+	return r
+}
+
+// imageDigest is what follows the last @ of image.
+func imageDigest(image string) string {
+	return image[strings.LastIndex(image, "@")+1:]
+}
+
+// --- The service ----------------------------------------------------------------------------------
+
+// carvel is how vCenter takes a Supervisor Service file.
+type carvel struct {
+	Content string `json:"content"`
+}
+
+// addService adds the service, or this version of it, to vCenter, unless it is there.
+func (in *installer) addService(ctx context.Context) error {
+	v := in.serviceVersion
+	content := carvel{base64.StdEncoding.EncodeToString(in.pkg)}
+	service, err := in.vc.API(ctx, http.MethodGet, catalogPath, nil)
+	if err != nil {
+		return err
+	}
+	if service.OK() {
+		has, err := in.vc.API(ctx, http.MethodGet, catalogPath+"/versions/"+url.PathEscape(v), nil)
+		if err != nil {
+			return err
+		}
+		if has.OK() {
+			in.con.Note("vCenter has version %s of the service", v)
+			return nil
+		}
+		in.con.Info("Adding version %s of the service to vCenter", v)
+		added, err := in.vc.API(ctx, http.MethodPost, catalogPath+"/versions", map[string]any{"carvel_spec": content})
+		if err != nil {
+			return err
+		}
+		if !added.OK() {
+			return fmt.Errorf("vCenter refused the version: %s", added.Head(500))
+		}
+		return nil
+	}
+	if service.Code != http.StatusNotFound {
+		return fmt.Errorf("reading the service from vCenter: HTTP %d %s", service.Code, service.Head(300))
+	}
+	in.con.Info("Adding the service to vCenter, version %s", v)
+	added, err := in.vc.API(ctx, http.MethodPost, "/vcenter/namespace-management/supervisor-services",
+		map[string]any{"carvel_spec": map[string]any{"version_spec": content}})
+	if err != nil {
+		return err
+	}
+	if !added.OK() {
+		return fmt.Errorf("vCenter refused the service: %s", added.Head(500))
+	}
+	return nil
+}
+
+// serviceConfig is the service's values (JSON is YAML), base64.
+func (in *installer) serviceConfig() (string, error) {
+	type vcenter struct {
+		Host     string `json:"host"`
+		Address  string `json:"address"`
+		CABundle string `json:"caBundle"`
+	}
+	type supervisor struct {
+		Endpoint string `json:"endpoint"`
+	}
+	values := struct {
+		VCenter    vcenter    `json:"vcenter"`
+		Supervisor supervisor `json:"supervisor"`
+		Privilege  string     `json:"requiredPrivilege,omitempty"`
+		Image      string     `json:"toolboxImage,omitempty"`
+		Idle       *int       `json:"idleSignOutMinutes,omitempty"`
+	}{
+		VCenter:    vcenter{in.o.vcenter, in.o.vcAddress, strings.TrimRight(in.trusted, "\n")},
+		Supervisor: supervisor{in.sup.Endpoint},
+		Privilege:  in.o.privilege,
+		Image:      in.o.toolboxImage,
+	}
+	if in.o.idle != "" {
+		n, err := strconv.Atoi(in.o.idle)
+		if err != nil {
+			return "", fmt.Errorf("--idle-sign-out takes minutes, 0 to 600")
+		}
+		values.Idle = &n
+	}
+	var text bytes.Buffer
+	e := json.NewEncoder(&text)
+	e.SetEscapeHTML(false)
+	e.SetIndent("", "  ")
+	if err := e.Encode(values); err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(text.Bytes()), nil
+}
+
+var (
+	base64Text    = regexp.MustCompile(`^[A-Za-z0-9+/]+=?=?$`)
+	threeDigits   = regexp.MustCompile(`^[0-9]{0,3}$`)
+	controlOrLine = func(r rune) bool { return r < ' ' || r == 0x7f }
+)
+
+// keepSettings: on an upgrade, the settings given at the last install or upgrade that this run
+// does not give again are kept, rather than reset to the new version's defaults without a word.
+// The toolbox image is kept only if it comes from another repository than the new version's: one
+// from the same repository may be the last version's default, so it moves, after asking.
+func (in *installer) keepSettings(ctx context.Context) error {
+	record, err := in.vc.API(ctx, http.MethodGet, in.servicePath(), nil)
+	if err != nil {
+		return err
+	}
+	if !record.OK() {
+		if record.Code != http.StatusNotFound {
+			return fmt.Errorf("reading the service on the Supervisor: HTTP %d %s", record.Code, record.Head(300))
+		}
+		return nil // not installed: a first install
+	}
+	if in.o.resetSettings {
+		in.con.Note("--reset-settings: this run's options and the new version's defaults only")
+		return nil
+	}
+	value, ok := doc.Parse(record.Body)
+	object, isObject := value.(map[string]any)
+	config, isText := object["yaml_service_config"].(string)
+	if recorded := object["yaml_service_config"]; !ok || !isObject || (!isText && recorded != nil && recorded != false) {
+		return errors.New("vCenter's answer about the service is not one this installer knows: nothing changed")
+	}
+	config = strings.Join(strings.Fields(config), "")
+	if config == "" {
+		in.con.Note("vCenter keeps no settings for the installed service")
+		return nil
+	}
+	// What is not base64 leaves nothing, which kept cannot read.
+	var installed []byte
+	if base64Text.MatchString(config) && len(config)%4 == 0 {
+		if installed, err = base64.StdEncoding.DecodeString(config); err != nil {
+			installed = nil
+		}
+	}
+	// kept is the installed service's key. If it cannot be read, the run ends here, with nothing
+	// changed, rather than reset it without a word.
+	kept := func(key, option string) (string, error) {
+		v, ok := installedSetting(installed, key)
+		if !ok || strings.ContainsFunc(v, controlOrLine) {
+			return "", fmt.Errorf("cannot read %s in the settings vCenter keeps for the installed service, so an upgrade could lose it. "+
+				"Nothing changed. Pass %s to set it, or --reset-settings, with every option you need, to start from this version's defaults.", key, option)
+		}
+		return v, nil
+	}
+	if in.o.vcAddress == "" {
+		v, err := kept("vcenter.address", "--vcenter-address")
+		if err != nil {
+			return err
+		}
+		if v != "" {
+			in.o.vcAddress = v
+			in.con.Note("keeping --vcenter-address %s from the last install (--reset-settings drops it)", v)
+		}
+	}
+	if in.o.privilege == "" {
+		d := in.packageDefault("requiredPrivilege")
+		v, err := kept("requiredPrivilege", "--privilege")
+		if err != nil {
+			return err
+		}
+		if v != "" && v != d {
+			in.o.privilege = v
+			in.con.Note("keeping --privilege %s from the last install (this version's default: %s)", v, d)
+		}
+	}
+	if in.o.idle == "" {
+		d := in.packageDefault("idleSignOutMinutes")
+		v, err := kept("idleSignOutMinutes", "--idle-sign-out")
+		if err != nil {
+			return err
+		}
+		if !threeDigits.MatchString(v) {
+			return fmt.Errorf("the installed service's idleSignOutMinutes is %s, not minutes: nothing changed. Pass --idle-sign-out.", v)
+		}
+		if v != "" && v != d {
+			in.o.idle = v
+			in.con.Note("keeping --idle-sign-out %s from the last install (this version's default: %s)", v, d)
+		}
+	}
+	if in.o.toolboxImage != "" {
+		return nil
+	}
+	d := in.packageDefault("toolboxImage")
+	v, err := kept("toolboxImage", "--toolbox-image")
+	if err != nil || v == "" {
+		return err
+	}
+	switch {
+	case !digest.MatchString(v):
+		in.con.Note("not keeping the users' toolbox image %s, which has no digest: it becomes %s", v, d)
+	case imageRepository(v)+"@"+imageDigest(v) == imageRepository(d)+"@"+imageDigest(d):
+		// the new version's default already
+	case imageRepository(v) != imageRepository(d):
+		in.o.toolboxImage = v
+		in.con.Note("keeping --toolbox-image %s from the last install (this version's default: %s)", v, d)
+	default:
+		move, err := in.con.Ask(fmt.Sprintf("The users' toolbox image is %s. Move it to this version's %s? (Pass --toolbox-image to choose.)", v, d))
+		if err != nil {
+			return err
+		}
+		if move {
+			in.con.Note("moving the users' toolbox image from %s to %s", v, d)
+		} else {
+			in.o.toolboxImage = v
+			in.con.Note("keeping --toolbox-image %s", v)
+		}
+	}
+	return nil
+}
+
+// installService installs the service on the Supervisor, or upgrades it there.
+func (in *installer) installService(ctx context.Context) error {
+	v := in.serviceVersion
+	config, err := in.serviceConfig()
+	if err != nil {
+		return err
+	}
+	path := strings.TrimSuffix(in.servicePath(), "/"+serviceID)
+	installed, err := in.vc.API(ctx, http.MethodGet, in.servicePath(), nil)
+	if err != nil {
+		return err
+	}
+	// send sends the request until vCenter takes it: a version just added may not have its
+	// signature check recorded yet. It gives the answer that is not that.
+	send := func(method, path string, body any, what string) ([]byte, error) {
+		for try := 1; ; try++ {
+			answer, err := in.vc.API(ctx, method, path, body)
+			if err != nil {
+				return nil, err
+			}
+			if answer.OK() {
+				return nil, nil
+			}
+			if !bytes.Contains(answer.Body, []byte("signature verification")) {
+				return answer.Body, nil
+			}
+			in.con.Note("vCenter is still checking the %s (try %d); waiting 20 s", what, try)
+			in.wait(20 * time.Second)
+			if try == 9 {
+				return answer.Body, nil
+			}
+		}
+	}
+	if installed.OK() {
+		in.con.Info("Upgrading the service on the Supervisor to %s", v)
+		refusal, err := send(http.MethodPut, in.servicePath(), struct {
+			Version    string `json:"version"`
+			Config     string `json:"yaml_service_config"`
+			Unverified bool   `json:"accept_unverified_service"`
+		}{v, config, true}, "new version")
+		if err != nil || refusal == nil {
+			return err
+		}
+		if bytes.Contains(refusal, []byte("not compatible")) {
+			return fmt.Errorf("vCenter refused the upgrade to %s: it upgrades only to a newer version than the installed one "+
+				"(a pre-release, such as 1.2.0-rc.1, is older than 1.2.0). Remove it first to go back to an older version.", v)
+		}
+		return fmt.Errorf("vCenter refused the upgrade: %s", head(refusal, 500))
+	}
+	if installed.Code != http.StatusNotFound {
+		return fmt.Errorf("reading the service on the Supervisor: HTTP %d %s", installed.Code, installed.Head(300))
+	}
+	in.con.Info("Installing the service on the Supervisor")
+	refusal, err := send(http.MethodPost, path, struct {
+		Service    string `json:"supervisor_service"`
+		Version    string `json:"version"`
+		Config     string `json:"yaml_service_config"`
+		Unverified bool   `json:"accept_unverified_service"`
+	}{serviceID, v, config, true}, "service")
+	if err != nil || refusal == nil {
+		return err
+	}
+	return fmt.Errorf("vCenter refused the install: %s", head(refusal, 500))
+}
+
+// waitConfigured waits until the Supervisor has configured the service at this version.
+func (in *installer) waitConfigured(ctx context.Context) error {
+	in.con.Info("Waiting for the Supervisor to configure the service")
+	state := ""
+	for range 90 {
+		answer, err := in.vc.API(ctx, http.MethodGet, in.servicePath(), nil)
+		if err != nil {
+			return err
+		}
+		value, _ := doc.Parse(answer.Body)
+		status := doc.Text(doc.At(value, "config_status"))
+		state = status + " " + doc.Text(doc.At(value, "current_version"))
+		switch {
+		case state == "CONFIGURED "+in.serviceVersion:
+			in.con.Note("configured")
+			return nil
+		case strings.HasPrefix(status, "ERROR"):
+			messages, _ := json.Marshal(doc.At(value, "messages"))
+			return fmt.Errorf("the Supervisor could not configure the service: %s", messages)
+		}
+		in.wait(10 * time.Second)
+	}
+	return fmt.Errorf("the service is not configured after 15 minutes (%s)", state)
+}

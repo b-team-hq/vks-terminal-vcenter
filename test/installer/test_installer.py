@@ -2,22 +2,30 @@
 # The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Runs both installers, whole, against a fake vCenter on this machine (fake_vcenter.py), and
-expects the same of each. Python 3.9 or later and openssl; no packages.
+"""Runs the installers, whole, against a fake vCenter on this machine (fake_vcenter.py), and
+expects the same of each: the bash and PowerShell scripts, and the Go installer that replaces
+them, as "go". Python 3.9 or later and openssl; no packages.
 
     python3 test/installer/test_installer.py             every shell found here
     SHELLS=bash,pwsh python3 test/installer/test_installer.py -v    these, or fail
+    SHELLS=go INSTALL_VKS_TERMINAL=installer/dist/test/install-vks-terminal_Linux_x86_64 \\
+        python3 test/installer/test_installer.py         the Go one: a build of make -C installer build
 """
 
+import hashlib
 import json
 import os
 import pathlib
 import shutil
+import signal
+import ssl
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 
-from fake_vcenter import INSTALLED, NAMESPACE, OBJECTS, FakeVCenter, make_certificate
+from fake_vcenter import CATALOG, INSTALLED, NAMESPACE, OBJECTS, FakeVCenter, make_certificate
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 DIGEST = "@sha256:" + "a" * 64
@@ -41,10 +49,14 @@ spec:
 FLOW = r"""vcenter: {address: 192.0.2.3, caBundle: "-----BEGIN CERTIFICATE-----\n, address: no,\
     \ }-----END CERTIFICATE-----", host: 'vc.example.com'}
 """
+# The Go installer to test, as "go": a build whose waits take no time (make -C installer test).
+GO = os.environ.get("INSTALL_VKS_TERMINAL", "")
+GO = os.path.abspath(GO) if GO else ""
 # The shells to test: those that $SHELLS names, or all that are here.
 SHELLS = [s for s in os.environ.get("SHELLS", "").split(",") if s]
 if not SHELLS:
     SHELLS = [s for s in ("bash", "pwsh", "powershell") if shutil.which(s) and (os.name != "nt" or s != "bash")]
+    SHELLS += ["go"] if GO else []
 
 
 def settings(**more):
@@ -71,18 +83,28 @@ class Installer:
         (cls.folder / "bin" / "sleep").write_text("#!/bin/sh\n")
         (cls.folder / "bin" / "sleep").chmod(0o755)
 
-    def run_installer(self, mode, *flags, **options):
-        """Runs the installer in self.shell: its exit code and what it said. flags and options are in
-        bash's spelling, without dashes."""
+    def command(self, mode, *flags, yes=True, password="made-up", **options):
+        """The command line that runs the installer in self.shell, and its environment. flags and
+        options are in bash's spelling, without dashes; an option that is None is left out."""
         shell = self.shell
         options = {"vcenter": self.fake.address, "user": "administrator@vsphere.local",
                    "ca": str(self.folder / "ca.pem"), **options}
         if mode == "install":
-            options["files"] = str(self.folder)
-        env = {**os.environ, "VSPHERE_PASSWORD": "made-up"}
-        if shell == "bash":
+            options.setdefault("files", str(self.folder))
+        options = {name: value for name, value in options.items() if value is not None}
+        flags = (*(["yes"] if yes else []), *flags)
+        # The installers talk to this machine only, whatever proxy the tests are run behind.
+        env = dict(os.environ)
+        for name in ("NO_PROXY", "no_proxy"):
+            env[name] = ",".join(filter(None, [env.get(name), "127.0.0.1,localhost,vcenter.test"]))
+        env.pop("VSPHERE_USER", None)
+        env.pop("VSPHERE_PASSWORD", None)
+        if password is not None:
+            env["VSPHERE_PASSWORD"] = password
+        if shell in ("bash", "go"):
             env["PATH"] = f"{self.folder / 'bin'}{os.pathsep}{env['PATH']}"
-            args = ["bash", str(REPO / "install-vks-terminal"), f"--{mode}", "--yes", *(f"--{f}" for f in flags)]
+            program = ["bash", str(REPO / "install-vks-terminal")] if shell == "bash" else [GO]
+            args = [*program, f"--{mode}", *(f"--{f.replace('_', '-')}" for f in flags)]
             for name, value in options.items():
                 args += [f"--{name.replace('_', '-')}", value]
         else:
@@ -90,14 +112,39 @@ class Installer:
                 return "-" + {"vcenter": "VCenter", "vcenter_address": "VCenterAddress"}.get(
                     name, "".join(w.capitalize() for w in name.replace("-", "_").split("_")))
 
-            quoted = " ".join([spell(mode), "-Yes", *map(spell, flags)] +
-                              [f"{spell(n)} '{v}'" for n, v in options.items()])
+            quoted = " ".join([spell(mode), *map(spell, flags)] + [f"{spell(n)} '{v}'" for n, v in options.items()])
             args = [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
                     f"function global:Start-Sleep {{}}; & '{REPO / 'install-vks-terminal.ps1'}' {quoted}; exit $LASTEXITCODE"]
+        return args, env
+
+    def run_installer(self, mode, *flags, terminal=None, **options):
+        """Runs the installer in self.shell: its exit code and what it said. terminal=False runs it
+        where there is no terminal to ask on, for certain; otherwise it has the tests' own, if any."""
+        args, env = self.command(mode, *flags, **options)
+        apart = {}
+        if terminal is False:
+            apart = {"creationflags": 0x00000008} if os.name == "nt" else {"start_new_session": True}  # DETACHED_PROCESS
         run = subprocess.run(args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, timeout=300)
+                             stderr=subprocess.STDOUT, timeout=300, **apart)
         # PowerShell may wrap a long error: compare without line breaks.
         return run.returncode, " ".join(run.stdout.decode("utf-8", "replace").split())
+
+    def run_on_terminal(self, answers, mode, *flags, **options):
+        """Runs the installer on a terminal of its own, with nothing on its standard input, and
+        types each of answers, (question, answer), once its question shows (on_terminal.py). Its
+        exit code, and everything the terminal showed: what the installer said, and what was typed
+        if it echoed."""
+        args, env = self.command(mode, *flags, **options)
+        # bash asks, and only then stops the terminal's echo: the answer waits for that.
+        pause = "0.5" if self.shell == "bash" else "0"
+        run = subprocess.run([sys.executable, str(pathlib.Path(__file__).with_name("on_terminal.py")), json.dumps(answers), pause, *args],
+                             env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
+        return run.returncode, " ".join(run.stdout.decode("utf-8", "replace").split())
+
+    def needs(self, *shells, posix=False):
+        """Skips a test of what only some installers do, or do only on Linux and macOS."""
+        if self.shell not in shells or (posix and os.name != "posix"):
+            self.skipTest(f"not for {self.shell} on {os.name}")
 
     def setUp(self):
         self.fake.reset()
@@ -360,6 +407,184 @@ class Installer:
         self.fake.registered, self.fake.versions = True, ["0.4.0"]
         self.assertRun(self.run_installer("remove", supervisor="test"), 1, "Supervisor test does not have the service", "Nothing changed")
         self.assertEqual(self.fake.changes, [])
+
+    # --- Register again, keep the service, a private registry, a name that does not resolve ---
+
+    def test_register(self):
+        self.fake.install(settings())
+        self.fake.registered = False
+        self.assertRun(self.run_installer("register"), 0, "RegisterExtension", "version 0.4.0", "registered: reload the vSphere Client")
+        self.assertEqual([c.rsplit("/", 1)[1] for c in self.fake.changes], ["RegisterExtension"])
+        self.assertRun(self.run_installer("register"), 0, "UpdateExtension")
+        self.fake.reset()
+        self.assertRun(self.run_installer("register"), 1, "the service is not installed on Supervisor test")
+        self.assertEqual(self.fake.changes, [])
+
+    def test_remove_keeps_the_service(self):
+        self.installed_with_pods()
+        self.assertRun(self.run_installer("remove", "keep_service"), 0, "Removed", "vCenter keeps the service")
+        self.assertEqual((self.fake.installed, self.fake.objects, self.fake.registered, self.fake.versions), (None, set(), False, ["0.4.0"]))
+        self.assertRun(self.run_installer("status"), 0, "Service: not installed", "In vCenter: the service", "versions 0.4.0")
+        self.assertRun(self.run_installer("status", "keep_service"), 1, "goes with")
+
+    def test_install_from_a_registry(self):
+        mirror = "mirror.example.com:5443/vks"
+        self.assertRun(self.run_installer("install", registry=mirror + "/"), 0, f"Images from {mirror}")
+        self.assertIn(f"image: {mirror}/vks-terminal-vcenter/vks-terminal-vcenter{DIGEST}", self.fake.package)
+        self.assertIn(f"toolboxImage: {mirror}/vks-terminal/vks-terminal{DEFAULT_DIGEST}", self.fake.package)
+        self.assertNotIn("ghcr.io", self.fake.package)
+        self.fake.reset()
+        for registry in ("Mirror.example.com", "https://mirror.example.com", "mirror.example.com//vks"):
+            with self.subTest(registry=registry):
+                self.assertRun(self.run_installer("install", registry=registry), 1, "must look like registry.example.com")
+        # A file that names no image on GitHub's registry has nothing to pull from the mirror.
+        (self.folder / "other").mkdir(exist_ok=True)
+        (self.folder / "other" / "supervisor-service.yaml").write_text(PACKAGE.replace("ghcr.io/", "registry.example.com/"))
+        self.assertRun(self.run_installer("install", registry=mirror, files=str(self.folder / "other")), 1, "names no image to pull from")
+        self.assertRun(self.run_installer("install", files=str(self.folder / "none")), 1, "cannot read")
+        self.assertEqual((self.fake.changes, self.fake.sessions), ([], []))
+
+    def test_resolve(self):
+        self.needs("bash", "go")
+        port = self.fake.address.rsplit(":", 1)[1]
+        self.fake.install(settings())
+        name = f"vcenter.test:{port}"
+        self.assertRun(self.run_installer("status", vcenter=name, resolve=f"{name}:127.0.0.1"), 0, f"Signing in to vCenter {name}", "Service: CONFIGURED")
+        self.fake.sessions = []
+        code, said = self.run_installer("status", vcenter=name)
+        self.assertEqual((code, self.fake.sessions), (1, []), said)
+
+    # --- What it is given, and what it refuses before it connects ---
+
+    def test_refuses(self):
+        cases = {
+            "two things at once": (("status", "remove"), {}, "one of"),
+            "minutes that are not": (("install",), {"idle_sign_out": "601"}, "takes minutes, 0 to 600"),
+            "an image without a digest": (("install",), {"toolbox_image": "registry.example.com/toolbox:1"}, "has no digest"),
+            "an address that is not a host": (("status",), {"vcenter": "https://vc.example.com/ui"}, "must be a host name"),
+            "a CA file that is not one": (("status",), {"ca": str(self.folder / "supervisor-service.yaml")}, "is not a PEM certificate file"),
+            "a user name with a password in it": (("status",), {"user": "administrator@vsphere.local:secret"}, "unexpected characters in the user name"),
+        }
+        for name, (modes, options, said) in cases.items():
+            with self.subTest(case=name):
+                self.assertRun(self.run_installer(*modes, **options), 1, said)
+        self.assertEqual(self.fake.sessions, [])
+
+    # --- On a terminal, and without one ---
+
+    def fingerprint(self):
+        """The SHA-256 fingerprint of the fake vCenter's CA, as the installers show it."""
+        der = ssl.PEM_cert_to_DER_cert((self.folder / "ca.pem").read_text())
+        return ":".join(f"{b:02X}" for b in hashlib.sha256(der).digest())
+
+    def test_asks_on_the_terminal(self):
+        """With nothing given, it asks for everything, on the terminal and not on standard input; it
+        shows the CA it would trust; and the password does not show."""
+        self.needs("bash", "go", posix=True)
+        user, password = "administrator@vsphere.local", "a made-up secret"
+        answers = [("vCenter's address (e.g. vcenter.example.com): ", self.fake.address),
+                   ("vSphere user (e.g. administrator@vsphere.local): ", user),
+                   ("Trust this CA for vCenter? [y/N] ", "y"),
+                   (f"Password for {user} (hidden): ", password),
+                   (f"and register its plugin in vCenter {self.fake.address}? [y/N] ", "yes")]
+        code, shown = self.run_on_terminal(answers, "install", yes=False, password=None, vcenter=None, user=None, ca=None)
+        self.assertRun((code, shown), 0, "Test CA", f"SHA-256 fingerprint {self.fingerprint()}", "registered: reload the vSphere Client")
+        self.assertNotIn(password, shown)
+        self.assertEqual((self.fake.signed_in, self.fake.installed), (f"{user}:{password}", "0.5.0"))
+
+    def test_no_is_no(self):
+        self.needs("bash", "go", posix=True)
+        # A CA is trusted only on a yes, which --yes does not give; without it, nobody signs in.
+        for answer in ("", "n", "yes please"):
+            with self.subTest(trust=answer):
+                code, shown = self.run_on_terminal([("Trust this CA for vCenter? [y/N] ", answer)], "install", ca=None)
+                self.assertRun((code, shown), 1, "CA not trusted: pass it with --ca FILE")
+                self.assertEqual((self.fake.sessions, self.fake.changes), ([], []))
+        # Anything but yes to the question about the change itself changes nothing, and signs out.
+        code, shown = self.run_on_terminal([("? [y/N] ", "n")], "install", yes=False)
+        self.assertRun((code, shown), 1, "nothing changed")
+        self.assertEqual((self.fake.changes, self.fake.sessions[-1]), ([], "DELETE /api/session"))
+        self.fake.install(settings())
+        code, shown = self.run_on_terminal([("? [y/N] ", "")], "remove", yes=False)
+        self.assertRun((code, shown), 1, "nothing changed")
+        self.assertEqual((self.fake.changes, self.fake.installed), ([], "0.4.0"))
+
+    def test_without_a_terminal(self):
+        """Where it cannot ask, it says what to pass instead, and changes nothing."""
+        self.needs("bash", "go")
+        cases = {
+            "no vCenter": ({"vcenter": None}, "pass --vcenter HOST, or run this in a terminal"),
+            "no user": ({"user": None}, "pass --user USER, or run this in a terminal"),
+            "no password": ({"password": None}, "set VSPHERE_PASSWORD, or run this in a terminal"),
+            "no yes": ({"yes": False}, "Answer in a terminal, or pass --yes."),
+            "no CA": ({"ca": None}, f"SHA-256 fingerprint {self.fingerprint()}. Once you have checked that, pass the CA with --ca FILE, or answer in a terminal."),
+        }
+        for name, (options, said) in cases.items():
+            with self.subTest(case=name):
+                self.fake.reset()
+                self.assertRun(self.run_installer("install", terminal=False, **options), 1, said)
+                self.assertEqual(self.fake.changes, [])
+
+    def test_vcenter_refuses(self):
+        """What vCenter refuses ends the run, with what vCenter said; what it is still checking is tried again."""
+        services, on_supervisor = CATALOG.rsplit("/", 1)[0], INSTALLED.rsplit("/", 1)[0]
+        checking = (400, "The signature verification of the package is in progress")
+        cases = {
+            # name: (installed before, mode, faults, exit code, what it says, the version installed after)
+            "the sign-in": (None, "status", [("POST", "/api/session", [401])], 1, ["vCenter did not accept the user name or password"], None),
+            "the service": (None, "install", [("POST", services, [400])], 1, ["vCenter refused the service:", "made-up refusal 400"], None),
+            "the version": ("0.4.0", "install", [("POST", CATALOG + "/versions", [400])], 1, ["vCenter refused the version:", "made-up refusal 400"], "0.4.0"),
+            "the install": (None, "install", [("POST", on_supervisor, [400])], 1, ["vCenter refused the install:", "made-up refusal 400"], None),
+            "the install, while it checks": (None, "install", [("POST", on_supervisor, [checking, checking, None])], 0,
+                                             ["vCenter is still checking the service (try 2); waiting 20 s", "registered: reload"], "0.5.0"),
+            "the install, checking for too long": (None, "install", [("POST", on_supervisor, [checking])], 1,
+                                                   ["(try 8)", "vCenter refused the install:", "signature verification"], None),
+            "the upgrade": ("0.4.0", "install", [("PUT", INSTALLED, [400])], 1, ["vCenter refused the upgrade:", "made-up refusal 400"], "0.4.0"),
+            "the upgrade, while it checks": ("0.4.0", "install", [("PUT", INSTALLED, [checking, None])], 0,
+                                             ["vCenter is still checking the new version (try 1); waiting 20 s", "registered: reload"], "0.5.0"),
+            "the upgrade to an older version": ("0.4.0", "install", [("PUT", INSTALLED, [(400, "Version 0.5.0 is not compatible with 0.4.0")])], 1,
+                                                ["vCenter refused the upgrade to 0.5.0: it upgrades only to a newer version"], "0.4.0"),
+            "the uninstall": ("0.4.0", "remove", [("DELETE", INSTALLED, [400])], 1, ["vCenter refused the uninstall:", "made-up refusal 400"], "0.4.0"),
+            "its versions": ("0.4.0", "status", [("GET", CATALOG + "/versions", [500])], 1, ["HTTP 500", "made-up refusal 500"], "0.4.0"),
+            "its Supervisors": ("0.4.0", "status", [("GET", ".*/supervisors/summaries", [403])], 1, ["vCenter lists no Supervisors:", "made-up refusal 403"], "0.4.0"),
+        }
+        for name, (installed, mode, faults, code, says, after) in cases.items():
+            with self.subTest(case=name):
+                self.fake.reset()
+                if installed:
+                    self.fake.install(settings(), installed)
+                self.fake.faults = faults
+                self.assertRun(self.run_installer(mode), code, *says)
+                self.assertEqual(self.fake.installed, after)
+                # Whatever ends the run, the sessions it has are signed out.
+                self.assertEqual([c.rsplit("/", 1)[1] for c in self.fake.sessions if "wcp" not in c][2:],
+                                 [] if name == "the sign-in" else ["Logout", "session"])
+
+    def test_no_such_supervisor(self):
+        self.fake.install(settings())
+        self.assertRun(self.run_installer("status", supervisor="another"), 1, "vCenter has no Supervisor another (it has: test)")
+        self.fake.supervisors = {}
+        self.assertRun(self.run_installer("status"), 1, "vCenter has no Supervisor (it has: none)")
+        self.assertRun(self.run_installer("install"), 1, "vCenter has no Supervisor (it has: none)")
+        self.assertEqual(self.fake.changes, [])
+
+    def test_interrupted(self):
+        """Ctrl-C signs its sessions out."""
+        self.needs("bash", "go", posix=True)
+        self.fake.install(settings())
+        self.fake.slow = [("GET", ".*/supervisors/summaries", 30)]
+        args, env = self.command("status")
+        with subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              start_new_session=True) as run:
+            deadline = time.time() + 60
+            while len(self.fake.sessions) < 2 and time.time() < deadline:
+                time.sleep(0.1)
+            time.sleep(0.5)
+            os.killpg(run.pid, signal.SIGINT)  # as a terminal does: to the installer and what it runs
+            said = run.communicate(timeout=60)[0].decode()
+        self.assertIn(run.returncode, (130, -signal.SIGINT), said)
+        self.assertEqual([c.rsplit("/", 1)[1] for c in self.fake.sessions], ["session", "Login", "Logout", "session"], said)
+        self.assertNotIn("Service:", said)
 
 
 for name in SHELLS:

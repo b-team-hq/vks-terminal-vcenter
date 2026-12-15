@@ -1,6 +1,7 @@
 /plugin/dist/
 /plugin/node_modules/
 /supervisor-service/dist/
+/installer/dist/
 /server/internal/webui/dist/*
 !/server/internal/webui/dist/placeholder.txt
 __pycache__/

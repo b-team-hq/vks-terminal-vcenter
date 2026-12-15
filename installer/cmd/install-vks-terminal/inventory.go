@@ -1,0 +1,291 @@
+// © Broadcom. All Rights Reserved.
+// The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/b-team-hq/vks-terminal-vcenter/installer/internal/doc"
+)
+
+// --- What is there: the inventory --status shows and --remove checks -------------------------------
+
+// The types of object VKS Terminal for vCenter makes in its vSphere Namespace: its package's, those
+// Kubernetes makes for them, and its server's. A sweep that cannot list one of them cannot say that
+// nothing of VKS Terminal is left.
+var productTypes = []string{
+	"pods", "secrets", "configmaps", "services", "serviceaccounts", "endpoints", "deployments.apps", "replicasets.apps",
+	"endpointslices.discovery.k8s.io", "roles.rbac.authorization.k8s.io", "rolebindings.rbac.authorization.k8s.io",
+}
+
+// The names and labels VKS Terminal for vCenter's objects have.
+const (
+	serviceName  = "vks-terminal-vcenter"
+	toolboxName  = "vks-terminal-vcenter-toolbox"
+	toolboxQuery = "?labelSelector=app.kubernetes.io%2Fname%3D" + toolboxName
+)
+
+// ours is whether an object of that name and those labels is VKS Terminal for vCenter's.
+func ours(name string, labels map[string]any) bool {
+	label := func(key string) string { s, _ := labels[key].(string); return s }
+	return label("app.kubernetes.io/part-of") == serviceName ||
+		label("app.kubernetes.io/name") == serviceName || label("app.kubernetes.io/name") == toolboxName ||
+		label("kubernetes.io/service-name") == serviceName ||
+		name == serviceName || strings.HasPrefix(name, serviceName+"-") || strings.HasPrefix(name, serviceName+".")
+}
+
+// unchecked is a type that a sweep could not list, or every type of a group, and why.
+type unchecked struct {
+	kind  string // a type, as deployments.apps, or a group, as apps
+	group bool
+	why   string
+}
+
+func (u unchecked) String() string {
+	if u.group {
+		return "every type in " + u.kind + ": " + u.why
+	}
+	return u.kind + ": " + u.why
+}
+
+// product is whether VKS Terminal makes objects of the type, or of a type in the group.
+func (u unchecked) product() bool {
+	if !u.group {
+		return slices.Contains(productTypes, u.kind)
+	}
+	return slices.ContainsFunc(productTypes, func(t string) bool { return strings.HasSuffix(t, "."+u.kind) })
+}
+
+// inventory is what a sweep found in the service's vSphere Namespace. Objects are TYPE/NAME, where
+// TYPE is a core type (pods), or a type and its API group (deployments.apps).
+type inventory struct {
+	ours      []string          // VKS Terminal for vCenter's: by its labels, or by its name
+	theirs    []string          // anything else: the Supervisor's own, or someone else's
+	unchecked []unchecked       // what could not be listed
+	types     map[string]string // the API path of each type, for objectPath
+}
+
+// sweep is every object in ns, of every type the Supervisor's Kubernetes API can list there, but
+// events (a record of what happened, which expires on its own). It fails, with why, if the API
+// does not say which types it has.
+func (in *installer) sweep(ctx context.Context, ns string) (*inventory, error) {
+	found := &inventory{types: map[string]string{}}
+	groups, ok := in.kube.Get(ctx, "/apis")
+	if !ok || len(groups.Body) == 0 {
+		return nil, fmt.Errorf("the Supervisor's API groups: %s", groups.Why())
+	}
+	versions := []string{"v1"}
+	list, _ := doc.Parse(groups.Body)
+	for _, group := range doc.List(doc.At(list, "groups")) {
+		if gv := doc.Text(doc.At(group, "preferredVersion", "groupVersion")); gv != "" {
+			versions = append(versions, gv)
+		}
+	}
+	for _, gv := range versions {
+		base, group, suffix := "/api/v1", "", ""
+		if gv != "v1" {
+			group, _, _ = strings.Cut(gv, "/")
+			base, suffix = "/apis/"+gv, "."+group
+		}
+		resources := in.kube.Call(ctx, http.MethodGet, base)
+		if !resources.OK() {
+			if gv == "v1" {
+				return nil, fmt.Errorf("the Supervisor's core API: %s", resources.Why())
+			}
+			found.unchecked = append(found.unchecked, unchecked{group, true, resources.Why()})
+			continue
+		}
+		list, _ := doc.Parse(resources.Body)
+		for _, resource := range doc.List(doc.At(list, "resources")) {
+			name := doc.Text(doc.At(resource, "name"))
+			namespaced, _ := doc.At(resource, "namespaced").(bool)
+			if name == "" || !namespaced || strings.Contains(name, "/") || !slices.Contains(doc.List(doc.At(resource, "verbs")), any("list")) {
+				continue
+			}
+			kind := name + suffix
+			if kind == "events" || kind == "events.events.k8s.io" {
+				continue
+			}
+			if _, known := found.types[kind]; !known {
+				found.types[kind] = base
+			}
+			objects := in.kube.Call(ctx, http.MethodGet, base+"/namespaces/"+ns+"/"+name)
+			switch {
+			case objects.OK():
+				list, _ := doc.Parse(objects.Body)
+				for _, item := range doc.List(doc.At(list, "items")) {
+					object := doc.Text(doc.At(item, "metadata", "name"))
+					if object == "" {
+						continue
+					}
+					labels, _ := doc.At(item, "metadata", "labels").(map[string]any)
+					if ours(object, labels) {
+						found.ours = append(found.ours, kind+"/"+object)
+					} else {
+						found.theirs = append(found.theirs, kind+"/"+object)
+					}
+				}
+			case objects.Code == http.StatusNotFound: // the namespace is gone, or the type with it
+			default:
+				found.unchecked = append(found.unchecked, unchecked{kind, false, objects.Why()})
+			}
+		}
+	}
+	return found, nil
+}
+
+// show says what a sweep of ns found.
+func (in *installer) show(ns string, found *inventory) {
+	if len(found.ours) > 0 {
+		in.con.Note("%s's objects in %s:", product, ns)
+		for _, object := range found.ours {
+			in.con.Note("  %s", object)
+		}
+	} else {
+		in.con.Note("No object of %s in %s", product, ns)
+	}
+	if len(found.theirs) > 0 {
+		in.con.Note("Other objects in %s (the Supervisor's, or someone else's; never deleted here):", ns)
+		for _, object := range found.theirs {
+			in.con.Note("  %s", object)
+		}
+	}
+	if len(found.unchecked) > 0 {
+		in.con.Note("Types that could not be listed in %s, so not checked:", ns)
+		for _, u := range found.unchecked {
+			in.con.Note("  %s", u)
+		}
+	}
+}
+
+// objectPath is the path of TYPE/NAME in ns, in the Supervisor's Kubernetes API. The version of a
+// type with a group is the one the last sweep found.
+func objectPath(types map[string]string, ns, object string) string {
+	kind, name, _ := strings.Cut(object, "/")
+	resource, group, grouped := strings.Cut(kind, ".")
+	base := "/api/v1"
+	if grouped {
+		if base = types[kind]; base == "" {
+			base = "/apis/" + group + "/unknown"
+		}
+	}
+	return base + "/namespaces/" + ns + "/" + resource + "/" + url.PathEscape(name)
+}
+
+// toolboxes is the toolbox pods in ns, each as pods/NAME. ok is false if the Supervisor did not
+// say; why then says why.
+func (in *installer) toolboxes(ctx context.Context, ns string) (pods []string, why string, unsure, ok bool) {
+	answer, ok := in.kube.Get(ctx, "/api/v1/namespaces/"+ns+"/pods"+toolboxQuery)
+	if !ok {
+		return nil, answer.Why(), answer.Unsure(), false
+	}
+	list, _ := doc.Parse(answer.Body)
+	for _, item := range doc.List(doc.At(list, "items")) {
+		if name, _ := doc.At(item, "metadata", "name").(string); name != "" {
+			pods = append(pods, "pods/"+name)
+		}
+	}
+	return pods, "", false, true
+}
+
+// deleteObjects deletes the toolbox pods in ns and the objects named, and waits until they are
+// gone: five minutes at most, and not at all for what the Supervisor refuses. Only a 404 says that
+// an object is gone. It gives what is left, a line for each with the reason; nothing once
+// everything is gone.
+func (in *installer) deleteObjects(ctx context.Context, ns string, types map[string]string, objects ...string) (left []string) {
+	for try := 1; ; try++ {
+		left = nil
+		waiting := false
+		pods, why, unsure, ok := in.toolboxes(ctx, ns)
+		if !ok {
+			left = append(left, "the toolbox pods, which could not be listed: "+why)
+			waiting = unsure
+		}
+		var seen []string
+		for _, object := range append(pods, objects...) {
+			if object == "" || slices.Contains(seen, object) {
+				continue
+			}
+			seen = append(seen, object)
+			answer := in.kube.Call(ctx, http.MethodDelete, objectPath(types, ns, object))
+			switch {
+			case answer.Code == http.StatusNotFound:
+			case answer.OK():
+				left = append(left, object+": still being deleted")
+				waiting = true
+			case answer.Unsure():
+				left = append(left, object+": "+answer.Why())
+				waiting = true
+			default:
+				left = append(left, object+": "+answer.Why())
+			}
+		}
+		if !waiting || try == 60 || ctx.Err() != nil {
+			return left
+		}
+		in.wait(5 * time.Second)
+	}
+}
+
+var namespaceLine = regexp.MustCompile(`^namespace: *"?([a-z0-9-]*)"? *$`)
+
+// serviceNamespace is the service's vSphere Namespace. vCenter's record of the installed service
+// names it, and the Supervisor labels it with the service's ID; with the service no longer
+// installed, the one labelled namespace. It is empty if there is none; it fails if the two
+// disagree, or several are labelled, rather than guess at a namespace that someone else could have
+// named.
+func (in *installer) serviceNamespace(ctx context.Context) (string, error) {
+	var named []string
+	record, err := in.vc.API(ctx, http.MethodGet, in.servicePath(), nil)
+	if err != nil {
+		return "", err
+	}
+	if record.OK() {
+		value, _ := doc.Parse(record.Body)
+		config, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(doc.Text(doc.At(value, "yaml_service_config"))), ""))
+		if err != nil {
+			config = nil
+		}
+		for _, line := range strings.Split(string(config), "\n") {
+			if found := namespaceLine.FindStringSubmatch(line); found != nil {
+				named = append(named, found[1])
+			}
+		}
+	}
+	id, _, _ := strings.Cut(serviceID, ".")
+	answer, ok := in.kube.Get(ctx, "/api/v1/namespaces?labelSelector=appplatform.vmware.com%2FserviceId%3D"+id)
+	if !ok {
+		return "", fmt.Errorf("could not list the service's vSphere Namespaces on the Supervisor: %s", answer.Why())
+	}
+	var labelled []string
+	list, _ := doc.Parse(answer.Body)
+	for _, item := range doc.List(doc.At(list, "items")) {
+		if name := doc.Text(doc.At(item, "metadata", "name")); strings.HasPrefix(name, namespacePrefix) {
+			labelled = append(labelled, name)
+		}
+	}
+	if name := strings.Join(named, "\n"); name != "" {
+		if !slices.Contains(labelled, name) {
+			return "", fmt.Errorf("vCenter says the service runs in %s, but the Supervisor does not label it as the service's", name)
+		}
+		return name, nil
+	}
+	if len(labelled) > 1 {
+		return "", fmt.Errorf("several vSphere Namespaces are labelled as the service's (%s), and vCenter names none", strings.Join(labelled, " "))
+	}
+	return strings.Join(labelled, ""), nil
+}
+
+// errNothingChanged is the answer no to a question.
+var errNothingChanged = errors.New("nothing changed")

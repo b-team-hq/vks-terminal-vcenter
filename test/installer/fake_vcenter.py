@@ -8,13 +8,16 @@ name and secret in it is made up."""
 
 import base64
 import http.server
+import io
 import json
 import pathlib
 import re
 import ssl
 import subprocess
 import threading
+import time
 import urllib.parse
+import zipfile
 
 SERVICE = "vks-terminal-vcenter.b-team-hq.github.io"
 NAMESPACE = "svc-vks-terminal-vcenter-abcde"
@@ -24,7 +27,7 @@ OBJECTS = f"/api/v1/namespaces/{NAMESPACE}"
 
 
 def make_certificate(folder: pathlib.Path) -> None:
-    """A CA (ca.pem), and a certificate it signs for 127.0.0.1 (server.pem, server.key)."""
+    """A CA (ca.pem), and a certificate it signs for 127.0.0.1 and vcenter.test (server.pem, server.key)."""
 
     def openssl(*args):
         subprocess.run(["openssl", *args], cwd=folder, check=True, capture_output=True)
@@ -33,7 +36,7 @@ def make_certificate(folder: pathlib.Path) -> None:
         "[req]\ndistinguished_name=dn\nprompt=no\n[dn]\nCN=VKS Terminal installer test\n"
         "[ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n"
         "subjectKeyIdentifier=hash\n"
-        "[server]\nbasicConstraints=CA:FALSE\nsubjectAltName=IP:127.0.0.1\n"
+        "[server]\nbasicConstraints=CA:FALSE\nsubjectAltName=IP:127.0.0.1,DNS:vcenter.test\n"
         "extendedKeyUsage=serverAuth\nauthorityKeyIdentifier=keyid\n"
     )
     config = ["-config", "openssl.cnf"]
@@ -50,8 +53,10 @@ class FakeVCenter:
     names of the pods, Secrets and ConfigMaps in its vSphere Namespace.
 
     Faults: `faults` holds (method, path pattern, codes): each matching call takes the next code
-    from the list, where None is the normal answer; the last code repeats. `stuck` holds objects
-    that a DELETE does not remove."""
+    from the list, where None is the normal answer and (code, message) a refusal that says why;
+    the last code repeats. `stuck` holds objects
+    that a DELETE does not remove. `slow` holds (method, path pattern, seconds): a matching call
+    is answered that much later."""
 
     def __init__(self, folder: pathlib.Path):
         self.folder = folder
@@ -64,8 +69,12 @@ class FakeVCenter:
             def handle_any(self):
                 length = int(self.headers.get("Content-Length") or 0)
                 body = self.rfile.read(length)
+                if self.command == "POST" and self.path == "/api/session":
+                    fake.signed_in = base64.b64decode(self.headers.get("Authorization", "")[len("Basic "):]).decode()
                 with fake.lock:
                     code, answer, headers = fake.answer(self.command, urllib.parse.unquote(self.path), body)
+                # A slow call takes effect when it arrives; it is its answer that is late.
+                time.sleep(fake.delay(self.command, urllib.parse.unquote(self.path).partition("?")[0]))
                 data = answer if isinstance(answer, bytes) else b"" if answer is None else json.dumps(answer).encode()
                 self.send_response(code)
                 for name, value in headers.items():
@@ -103,7 +112,11 @@ class FakeVCenter:
         self.elsewhere = set()  # other Supervisors (IDs) that have the service installed
         self.faults = []
         self.stuck = set()
+        self.slow = []
         self.changes = []  # every call that changes something, but signing in and out
+        self.sessions = []  # every call that signs in or out
+        self.signed_in = ""  # the user and password of the last sign-in, as user:password
+        self.package = ""  # the Supervisor Service file added last
 
     def install(self, config, version="0.4.0"):
         """The service as an earlier run left it; config is its settings' text, or base64 (bytes)."""
@@ -128,6 +141,9 @@ class FakeVCenter:
         """The settings the installer gave the service last."""
         return json.loads(base64.b64decode(self.config))
 
+    def delay(self, method, path):
+        return max([seconds for m, pattern, seconds in self.slow if m == method and re.fullmatch(pattern, path)], default=0)
+
     def fault(self, method, path):
         for fault in self.faults:
             if fault[0] == method and re.fullmatch(fault[1], path):
@@ -138,9 +154,13 @@ class FakeVCenter:
     def answer(self, method, target, body):
         path, _, query = target.partition("?")
         session = "/session" in path.lower() or path == "/wcp/login"
+        if session:
+            self.sessions.append(f"{method} {path}")
         if method != "GET" and not session and not path.endswith("/FindExtension"):
             self.changes.append(f"{method} {path}" + (f"?{query}" if query else ""))
         code = self.fault(method, path)
+        if isinstance(code, tuple):
+            return code[0], {"message": code[1]}, {}
         if code:
             return code, {"message": f"made-up refusal {code}"}, {}
         if path.startswith(("/api/v1/", "/apis")) or path == "/api/v1":
@@ -164,6 +184,15 @@ class FakeVCenter:
         }
         if path in fixed:
             return 200, fixed[path]
+        if path == "/certs/download.zip":
+            # vCenter's CA list, as it gives it: each CA for Linux, macOS and Windows, with its CRL.
+            other = (self.folder / "server.pem").read_text()
+            archive = io.BytesIO()
+            with zipfile.ZipFile(archive, "w") as z:
+                for name, text in (("certs/lin/0a1b2c3d.0", other), ("certs/lin/4e5f6a7b.0", ca), ("certs/lin/4e5f6a7b.r0", "a CRL"),
+                                   ("certs/mac/4e5f6a7b.0", ca), ("certs/win/4e5f6a7b.0.crt", ca)):
+                    z.writestr(name, text)
+            return 200, archive.getvalue()
         if path == INSTALLED and self.installed:
             return 200, {"config_status": "CONFIGURED", "current_version": self.installed, "yaml_service_config": self.config}
         if path == INSTALLED.replace("sup-1", "sup-2") and "sup-2" in self.elsewhere:
@@ -194,7 +223,7 @@ class FakeVCenter:
             return 200, None, {"vmware-api-session-id": "test-vim-session"} if call == "Login" else {}
         if path in ("/api/vcenter/namespace-management/supervisor-services", CATALOG + "/versions"):
             spec = json.loads(body)["carvel_spec"]
-            content = base64.b64decode(spec.get("version_spec", spec)["content"]).decode()
+            content = self.package = base64.b64decode(spec.get("version_spec", spec)["content"]).decode()
             self.versions.append(re.search(r"^  version: (\S+)", content, re.M)[1].strip("\"'"))
             return 201, None
         if path == INSTALLED.rsplit("/", 1)[0]:
