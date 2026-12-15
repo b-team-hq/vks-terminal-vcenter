@@ -138,6 +138,15 @@ browser cannot scroll back through your session.
 Resizing the page reconnects to the same shell, which redraws.
 What you type while the terminal reconnects is not sent: the status line says so until it is back.
 
+To put files from your computer into the toolbox, click **Upload files**, or drop files on the
+terminal, then choose a folder in your home folder (or leave it empty for the home folder itself)
+and click **Upload**. Files only, not folders; a file of the same name is replaced only after you
+click **Replace**. The home folder holds 2 GiB: an upload that does not fit is refused before
+anything is sent. Uploaded files are deleted with the pod when you sign out; to keep work, push it
+with git. There is no download yet. Uploads need a toolbox image with `vks-terminal-files`
+([VKS Terminal](https://github.com/b-team-hq/vks-terminal-vcfa) 0.13.0 or later); an earlier one
+says so.
+
 ## Components
 
 Each folder is one component. Those that build have a `README.md` and a `Makefile` that checks

@@ -6,16 +6,19 @@ package app
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -74,6 +77,26 @@ type fakeToolbox struct {
 	usersErr error
 	// writing, if set, is called while a setup writes into the pod.
 	writing func()
+	// uploaded: each upload's user, header and body; answer and uploadErr: what Upload returns
+	// (default Done, with the file saved).
+	uploaded  []fakeUpload
+	answer    *toolbox.UploadAnswer
+	uploadErr error
+}
+
+type fakeUpload struct {
+	user   string
+	header toolbox.UploadHeader
+	body   string
+}
+
+func (f *fakeToolbox) Upload(_ context.Context, user string, h toolbox.UploadHeader, body io.Reader) (toolbox.UploadAnswer, error) {
+	b, _ := io.ReadAll(body)
+	f.uploaded = append(f.uploaded, fakeUpload{user, h, string(b)})
+	if f.answer != nil || f.uploadErr != nil {
+		return *cmp.Or(f.answer, &toolbox.UploadAnswer{}), f.uploadErr
+	}
+	return toolbox.UploadAnswer{Done: true, Saved: []string{h.Files[0].Name}}, nil
 }
 
 func (f *fakeToolbox) Users(context.Context) ([]string, error) { return f.users, f.usersErr }
@@ -572,5 +595,81 @@ func TestExpiredSignOut(t *testing.T) {
 	}
 	if len(a.Store.Expired()) != 0 {
 		t.Error("still listed as expired after the sign-out")
+	}
+}
+
+// TestUpload: an upload goes to the signed-in user's own toolbox, the one vCenter names, with the
+// name, folder and length the request gives; the pod's refusals come back with their codes, and
+// the log records every upload without the user's credentials.
+func TestUpload(t *testing.T) {
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	defer log.SetOutput(os.Stderr)
+	a := newApp("Administrator@vsphere.local")
+	tb := a.Toolbox.(*fakeToolbox)
+	h := a.Handler()
+	if code, out := call(t, h, "/api/upload?name=a.txt", session, "hello"); code != 401 || out["code"] != "signin" {
+		t.Errorf("before sign-in: %d %v", code, out)
+	}
+	if code, _ := call(t, h, "/api/upload?name=a.txt", "", "hello"); code != 401 {
+		t.Errorf("without a session: %d", code)
+	}
+	call(t, h, "/api/signin", session, signinBody(password))
+	code, out := call(t, h, "/api/upload?name=a.txt&dir=notes&user=someone-else", session, "hello")
+	if code != 200 || out["done"] != true {
+		t.Fatalf("upload: %d %v", code, out)
+	}
+	want := fakeUpload{"Administrator@vsphere.local", toolbox.UploadHeader{Dir: "notes",
+		Files: []toolbox.UploadFile{{Name: "a.txt", Size: 5}}}, "hello"}
+	if len(tb.uploaded) != 1 || !reflect.DeepEqual(tb.uploaded[0], want) {
+		t.Errorf("uploaded %+v, want %+v", tb.uploaded, want)
+	}
+	if !strings.Contains(logs.String(), "upload by Administrator@vsphere.local to toolbox-") ||
+		!strings.Contains(logs.String(), "~/notes/a.txt, 5 bytes") || !strings.Contains(logs.String(), "saved a.txt") {
+		t.Errorf("log:\n%s", logs.String())
+	}
+	if code, _ := call(t, h, "/api/upload?name=b.txt&replace=true", session, "x"); code != 200 || !tb.uploaded[1].header.Replace {
+		t.Errorf("replace: %d %+v", code, tb.uploaded[1])
+	}
+	if code, out := call(t, h, "/api/upload", session, "x"); code != 400 {
+		t.Errorf("no name: %d %v", code, out)
+	}
+	// A check sends the size it is given, and no body.
+	if code, _ := call(t, h, "/api/upload?name=c.txt&check=true&size=123", session, ""); code != 200 ||
+		!tb.uploaded[2].header.Check || tb.uploaded[2].header.Files[0].Size != 123 || tb.uploaded[2].body != "" {
+		t.Errorf("check: %d %+v", code, tb.uploaded[2])
+	}
+	if code, _ := call(t, h, "/api/upload?name=c.txt&check=true", session, ""); code != 400 {
+		t.Errorf("check without a size: %d", code)
+	}
+	for c, status := range map[string]int{"exists": 409, "space": 507, "name": 422, "toolbox": 409, "write": 502} {
+		tb.answer = &toolbox.UploadAnswer{Error: "refused", Code: c, Exists: []string{"a.txt"}}
+		if code, out := call(t, h, "/api/upload?name=a.txt", session, "x"); code != status || out["code"] != c || out["error"] != "refused" {
+			t.Errorf("%s: %d %v", c, code, out)
+		}
+	}
+	tb.answer, tb.uploadErr = nil, toolbox.ErrNoToolbox
+	if code, out := call(t, h, "/api/upload?name=a.txt", session, "x"); code != 409 || out["code"] != "toolbox" {
+		t.Errorf("no toolbox: %d %v", code, out)
+	}
+	for _, secret := range []string{password, session, "sv-token-xyz"} {
+		if strings.Contains(logs.String(), secret) {
+			t.Errorf("the log holds %q", secret)
+		}
+	}
+}
+
+// TestUploadOneAtATime: a user's second upload, while the first is under way, is refused.
+func TestUploadOneAtATime(t *testing.T) {
+	a := newApp("Administrator@vsphere.local")
+	h := a.Handler()
+	call(t, h, "/api/signin", session, signinBody(password))
+	a.uploading.Store(strings.ToLower("Administrator@vsphere.local"), true)
+	if code, _ := call(t, h, "/api/upload?name=a.txt", session, "x"); code != 429 {
+		t.Errorf("second upload: %d", code)
+	}
+	a.uploading.Clear()
+	if code, _ := call(t, h, "/api/upload?name=a.txt", session, "x"); code != 200 {
+		t.Errorf("after the first: %d", code)
 	}
 }

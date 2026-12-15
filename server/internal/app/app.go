@@ -56,6 +56,7 @@ type Toolboxes interface {
 	Shell(ctx context.Context, user string, pod toolbox.PodInfo, rows, cols int) (*websocket.Conn, error)
 	Remove(ctx context.Context, user string) error
 	Users(ctx context.Context) ([]string, error)
+	Upload(ctx context.Context, user string, h toolbox.UploadHeader, body io.Reader) (toolbox.UploadAnswer, error)
 }
 
 // App serves the plugin.
@@ -75,6 +76,8 @@ type App struct {
 	// IdleSignOut signs out a user who has neither opened a terminal nor typed in one for this
 	// long (Run checks every minute), which deletes their toolbox pod. Zero never does.
 	IdleSignOut time.Duration
+
+	uploading sync.Map // users with an upload under way: one at a time each
 }
 
 // Every sign-out deletes the user's toolbox pod: a toolbox pod exists only while its user is
@@ -177,6 +180,7 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("POST /api/signin", a.signin)
 	mux.HandleFunc("POST /api/signout", a.signout)
 	mux.HandleFunc("POST /api/ticket", a.ticket)
+	mux.HandleFunc("POST /api/upload", a.upload)
 	mux.Handle("GET /api/terminal", websocket.Server{
 		// The ticket, not the origin, says who may connect: it is single-use and was issued to a
 		// user vCenter vouched for.
@@ -226,6 +230,9 @@ type recorder struct {
 }
 
 func (r *recorder) WriteHeader(code int) { r.code = code; r.ResponseWriter.WriteHeader(code) }
+
+// Unwrap lets http.ResponseController reach the connection (upload's read deadline).
+func (r *recorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
 
 // Hijack lets the websocket take the connection over.
 func (r *recorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
@@ -378,6 +385,121 @@ func (a *App) ticket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"ticket": a.Store.Ticket(u.Name)})
+}
+
+// uploadIdle is how long an upload's body may pause before the server gives up on it. The server's
+// ReadTimeout (30 seconds for a whole request) would cut a large upload short, so upload moves the
+// read deadline on as the bytes come.
+const uploadIdle = 2 * time.Minute
+
+// upload puts one file, the request's body, into the user's toolbox pod: POST
+// /api/upload?name=NAME&dir=DIR&replace=true. The body is the file's bytes, with its
+// Content-Length. With check=true&size=SIZE and no body, it only asks the pod whether the upload
+// would be taken (the name, an existing file, the room): the page asks first, because a refusal
+// halfway through a large body may reach the browser only as a broken connection. vks-terminal-files put in the pod writes it into the home folder (DIR is relative
+// to it); the answer is what it said (toolbox.UploadAnswer), with status 200 when the file is in
+// place, 409 when a file of that name exists (code "exists"), and 4xx or 5xx otherwise. Only the
+// signed-in user's own toolbox pod gets it, by the name the server gives it, never one the page
+// names. The server's log records every upload: who, where, how big, and how it ended. The
+// Supervisor's audit log names only this server's service account for the exec.
+func (a *App) upload(w http.ResponseWriter, r *http.Request) {
+	u, ok := a.user(w, r)
+	if !ok {
+		return
+	}
+	if _, ok := a.Store.Get(u.Name); !ok {
+		writeJSON(w, http.StatusUnauthorized, apiError{"Sign in to upload files.", "signin"})
+		return
+	}
+	q := r.URL.Query()
+	h := toolbox.UploadHeader{
+		Dir:     q.Get("dir"),
+		Replace: q.Get("replace") == "true",
+		Check:   q.Get("check") == "true",
+		Files:   []toolbox.UploadFile{{Name: q.Get("name"), Size: r.ContentLength}},
+	}
+	if h.Check {
+		size, err := strconv.ParseInt(q.Get("size"), 10, 64)
+		if err != nil || size < 0 {
+			writeJSON(w, http.StatusBadRequest, apiError{"A check needs the file's size.", ""})
+			return
+		}
+		h.Files[0].Size = size
+	}
+	if h.Files[0].Name == "" || h.Files[0].Size < 0 {
+		writeJSON(w, http.StatusBadRequest, apiError{"An upload needs a file name and the file's length.", ""})
+		return
+	}
+	if _, busy := a.uploading.LoadOrStore(strings.ToLower(u.Name), true); busy {
+		writeJSON(w, http.StatusTooManyRequests, apiError{"Another upload of yours is under way: wait for it to finish.", ""})
+		return
+	}
+	defer a.uploading.Delete(strings.ToLower(u.Name))
+	where := "~/" + h.Files[0].Name
+	if d := strings.Trim(strings.TrimPrefix(h.Dir, "~"), "/"); d != "" {
+		where = "~/" + d + "/" + h.Files[0].Name
+	}
+	if !h.Check {
+		log.Printf("upload by %s to %s: %s, %d bytes, replace %t", u.Name, toolbox.PodName(u.Name), where, h.Files[0].Size, h.Replace)
+	}
+	rc := http.NewResponseController(w)
+	rc.SetReadDeadline(time.Now().Add(uploadIdle))
+	body := &uploadBody{r: r.Body, rc: rc, touch: func() { a.Store.Touch(u.Name) }}
+	a.Store.Touch(u.Name)
+	start := time.Now()
+	ans, err := a.Toolbox.Upload(r.Context(), u.Name, h, body)
+	took := time.Since(start).Round(time.Millisecond)
+	switch {
+	case errors.Is(err, toolbox.ErrNoToolbox):
+		log.Printf("upload by %s: no toolbox pod", u.Name)
+		writeJSON(w, http.StatusConflict, toolbox.UploadAnswer{Error: "You have no toolbox pod: open the terminal first.", Code: "toolbox"})
+		return
+	case err != nil:
+		log.Printf("upload by %s: %v", u.Name, err)
+		writeJSON(w, http.StatusBadGateway, toolbox.UploadAnswer{Error: err.Error(), Code: "connection"})
+		return
+	}
+	if ans.Done {
+		if !h.Check {
+			log.Printf("upload by %s: saved %s in %s", u.Name, strings.Join(ans.Saved, ", "), took)
+		}
+		writeJSON(w, http.StatusOK, ans)
+		return
+	}
+	if !h.Check {
+		log.Printf("upload by %s: %s (%s) after %s", u.Name, ans.Error, ans.Code, took)
+	}
+	code := http.StatusUnprocessableEntity
+	switch ans.Code {
+	case "exists":
+		code = http.StatusConflict
+	case "space":
+		code = http.StatusInsufficientStorage
+	case "toolbox":
+		code = http.StatusConflict
+	case "connection", "stopped", "write", "":
+		code = http.StatusBadGateway
+	}
+	writeJSON(w, code, ans)
+}
+
+// uploadBody reads an upload's body, moving the read deadline on (uploadIdle) and recording the
+// user as active (so an idle sign-out does not end a long upload) as it goes.
+type uploadBody struct {
+	r     io.Reader
+	rc    *http.ResponseController
+	touch func()
+	last  time.Time
+}
+
+func (b *uploadBody) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	if n > 0 && time.Since(b.last) > time.Second {
+		b.last = time.Now()
+		b.rc.SetReadDeadline(b.last.Add(uploadIdle))
+		b.touch()
+	}
+	return n, err
 }
 
 // message is what the server tells the page over the terminal connection, in text frames. Binary

@@ -52,6 +52,14 @@ into it. The setup script writes only the files it knows, into its own folder an
 
 Signing out deletes the pod, so no program in it outlives the sign-out with the tokens it read.
 
+**Uploads add no access.** The server sends an upload only to the signed-in user's own pod (by
+the name it gives it, and its annotation), never to a pod the page names, and the program in the
+pod writes only in the home folder (`os.Root`: no `..` or symlink escapes), as the pod's user,
+replacing a file only when the user clicks Replace. A user who can type in the terminal could
+already paste a file in; uploads make bringing in a program easier, which the pod's lack of
+privileges bounds. Nothing scans uploaded files. The Supervisor's audit log names the server's
+service account for the exec, not the user, so the server logs every upload by user name.
+
 ## The page
 
 - **Nothing secret in it.** The page holds no settings and no credentials. It reads the session
@@ -70,8 +78,10 @@ Signing out deletes the pod, so no program in it outlives the sign-out with the 
   sign-in. A terminal clears the time limit once it opens.
 - Limits load on vCenter and the Supervisor: at most 16 identity checks at once, and five failed
   sign-ins per user in five minutes, counting those under way.
-- Logs requests by method, path and status, and sign-ins and terminals by user name: never
-  passwords, tokens, session tokens, tickets or what the terminal carries.
+- Logs requests by method, path and status, and sign-ins, terminals and uploads by user name:
+  never passwords, tokens, session tokens, tickets, what the terminal carries or what a file holds.
+- Takes an upload's body as it streams, with no size limit of its own (the pod's room is the
+  limit, checked first), one upload at a time per user, and ends one that pauses for two minutes.
 - Runs as user 1000, with a read-only root filesystem, no capabilities and no privilege escalation,
   from an image with nothing but the server and its licences.
 
