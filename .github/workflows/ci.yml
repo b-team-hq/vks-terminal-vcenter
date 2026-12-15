@@ -122,6 +122,17 @@ jobs:
           cache-dependency-path: plugin/package-lock.json
       - name: Type-check, build and test the page (in the runner's Chrome)
         run: make -C plugin check test
+        env:
+          # A test that fails leaves its Playwright trace and screenshots here (test/harness.mjs).
+          TRACE_DIR: ${{ runner.temp }}/page-traces
+      - name: Keep the traces of the page tests that failed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: page-traces
+          path: ${{ runner.temp }}/page-traces
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Summary
         run: |
           { echo '### Page'; echo '```'; ls -l plugin/dist; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

@@ -2,86 +2,23 @@
 // The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: Apache-2.0
 
-// Tests of Sign out and delete toolbox on the built page (dist/), in a real browser. The vSphere
-// Client SDK, the server's API and the shell are made up. Nothing leaves the browser.
+// Tests of Sign out and delete toolbox on the built page (dist/), in a real browser, with a made-up
+// vSphere Client SDK, server API and shell (harness.mjs).
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { after, before, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { chromium } from 'playwright-core';
-
-const ORIGIN = 'http://vks.test';
-const dist = new URL('../dist/', import.meta.url);
-const types = { html: 'text/html', js: 'text/javascript', css: 'text/css', png: 'image/png' };
-let browser;
-
-before(async () => {
-  const executablePath = process.env.CHROME;
-  // Without WebGL the terminal's text is in the page, where the tests can read it.
-  const args = ['--disable-3d-apis'];
-  browser = await chromium.launch(executablePath ? { executablePath, args } : { channel: 'chrome', args });
-});
-after(() => browser?.close());
+import { open as openPage, shown, test, until } from './harness.mjs';
 
 /**
- * Opens the page, signed in, with a made-up server whose answers `api` may replace, by path. `calls`
- * are the API paths called, in order; `shells` the terminal connections, newest last.
+ * Opens the page, signed in, with a made-up server whose answers `api` may replace, by path, and
+ * waits for the terminal. `calls` are the API paths called, in order; `shells` the terminal
+ * connections, newest last.
  */
 async function open(t, api = {}) {
-  const context = await browser.newContext({ viewport: { width: 900, height: 600 } });
-  t.after(() => context.close());
-  const page = await context.newPage();
-  page.setDefaultTimeout(5000);
-  const errors = [];
-  page.on('pageerror', (e) => errors.push(e));
-  t.after(() => assert.deepEqual(errors, []));
-
-  const s = { page, api, calls: [], shells: [], signedIn: true };
-  const info = () => [200, { user: 'u@test', signedIn: s.signedIn, pod: 'toolbox-u', version: 'test', ...(s.signedIn && { expires: '2030-01-01T00:00:00Z' }) }];
-  const defaults = {
-    session: info,
-    signin: () => ((s.signedIn = true), info()),
-    signout: () => ((s.signedIn = false), info()),
-    ticket: () => [200, { ticket: 'one' }],
-  };
-  await page.route('**/*', async (route) => {
-    const path = new URL(route.request().url()).pathname.slice(1);
-    if (path === 'api/ui/htmlClientSdk.js') {
-      const body = `window.htmlClientSdk = { initialize: (f) => f(), app: { getSessionInfo: (f) => f({ sessionToken: 'made-up' }) } };`;
-      return route.fulfill({ contentType: types.js, body });
-    }
-    if (path.startsWith('api/')) {
-      const name = path.slice(4);
-      s.calls.push(name);
-      const out = await (s.api[name] ?? defaults[name])();
-      return route.fulfill({ status: out[0], json: out[1] });
-    }
-    const file = path || 'index.html';
-    return route.fulfill({ contentType: types[file.split('.').pop()], body: readFileSync(new URL(file, dist)) });
-  });
-  await page.routeWebSocket(/api\/terminal/, (ws) => {
-    const shell = {
-      say: (m) => ws.send(JSON.stringify(m)),
-      print: (text) => ws.send(Buffer.from(text)),
-    };
-    s.shells.push(shell);
-    shell.say({ type: 'open' });
-  });
-  await page.goto(`${ORIGIN}/`, { timeout: 30_000 });
+  const s = await openPage(t, { api });
   await until(() => s.shells.length === 1, 'the terminal');
   return s;
 }
 
-async function until(ok, what) {
-  for (let i = 0; i < 100; i++) {
-    if (await ok()) {
-      return;
-    }
-    await sleep(50);
-  }
-  assert.fail(`timed out: ${what}`);
-}
-const shown = (page) => page.locator('.xterm-rows').innerText();
 const button = (page) => page.locator('#signout');
 /** Prints a marker in the newest shell and waits until the terminal shows it. */
 async function mark(s) {

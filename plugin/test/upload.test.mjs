@@ -8,7 +8,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { after, before, test } from 'node:test';
-import { chromium } from 'playwright-core';
+import { launch } from './harness.mjs';
 
 const ORIGIN = 'http://vks.test';
 const dist = new URL('../dist/', import.meta.url);
@@ -16,9 +16,7 @@ const types = { html: 'text/html', js: 'text/javascript', css: 'text/css', png: 
 let browser;
 
 before(async () => {
-  const executablePath = process.env.CHROME;
-  const args = ['--disable-3d-apis'];
-  browser = await chromium.launch(executablePath ? { executablePath, args } : { channel: 'chrome', args });
+  browser = await launch();
 });
 after(() => browser?.close());
 
