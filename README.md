@@ -51,7 +51,8 @@ The installer asks for what it needs, and asks before it changes anything.
   from a registry the images are mirrored to.
 - A vCenter administrator to install it: from macOS 13 or later, Linux, or Windows 10 or Windows
   Server 2019 or later. The installer is one file, with nothing to install first: one for x86-64
-  and one for Arm on macOS and on Linux, and one for x86-64 on Windows. The machine must reach
+  and one for Arm on macOS and on Linux, and one for x86-64 on Windows. The one for macOS on Apple
+  silicon is untested: CI does not run it. The machine must reach
   vCenter, the Supervisor's API endpoint, the service's load balancer address on port 443, and
   GitHub. To open a terminal, a user needs the **Namespaces.Manage** privilege on vCenter's root
   folder, and their password, typed once in the page.

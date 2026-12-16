@@ -80,7 +80,8 @@ made in the tests.
 
 `make test-build` runs this machine's build as far as it goes without a vCenter: its version and
 the licences in it. CI does the same with the build of each system, on that system, and asks each
-for its help.
+for its help, except the build for macOS on Apple silicon (`Darwin_arm64`): GitHub's runners for it
+queue for too long, so CI does not run it, and that build is untested.
 
 A whole install, upgrade, status or remove needs a vCenter with a Supervisor. The repository has
 no stand-in for one, so nothing here or in CI runs one: try a change to what the installer does
