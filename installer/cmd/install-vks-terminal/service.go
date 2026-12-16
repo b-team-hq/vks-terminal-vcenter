@@ -358,6 +358,14 @@ const (
 	terminatingTries     = 60
 )
 
+// What vCenter says when it refuses an install because it is not ready for the service yet ("Failed
+// to create Supervisor Service (...) version (...) on cluster (...). The service account is not
+// ready. Please try again later."), and how often the install is tried again then, 10 seconds apart.
+const (
+	accountNotReady = "The service account is not ready"
+	notReadyTries   = 30
+)
+
 // installService installs the service on the Supervisor, or upgrades it there.
 func (in *installer) installService(ctx context.Context) error {
 	v := in.serviceVersion
@@ -370,13 +378,14 @@ func (in *installer) installService(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// send sends the request until vCenter takes it, and gives the answer if vCenter refuses it. Two
+	// send sends the request until vCenter takes it, and gives the answer if vCenter refuses it. Three
 	// refusals pass with time, and are tried again: a version just added may not have its signature
-	// check recorded yet; and vCenter installs the service again only once the vSphere Namespace it
-	// had before is deleted, which takes minutes after an uninstall, and longer than the Supervisor
-	// takes to stop showing it.
+	// check recorded yet; vCenter installs the service again only once the vSphere Namespace it had
+	// before is deleted, which takes minutes after an uninstall, and longer than the Supervisor takes
+	// to stop showing it; and a vCenter that was given the service only a moment ago can say that it
+	// is not ready for it, and to try again later.
 	send := func(method, path string, body any, what string) ([]byte, error) {
-		for checking, deleting := 0, 0; ; {
+		for checking, deleting, notReady := 0, 0, 0; ; {
 			answer, err := in.vc.API(ctx, method, path, body)
 			if err != nil {
 				return nil, err
@@ -395,6 +404,12 @@ func (in *installer) installService(ctx context.Context) error {
 				if deleting++; deleting == 1 {
 					in.con.Note("vCenter is still deleting the vSphere Namespace the service had before: trying again every 10 s, for %d minutes at most",
 						terminatingTries*10/60)
+				}
+				in.wait(10 * time.Second)
+			case bytes.Contains(answer.Body, []byte(accountNotReady)) && notReady < notReadyTries:
+				if notReady++; notReady == 1 {
+					in.con.Note("vCenter is not ready to install the service yet (its service account): trying again every 10 s, for %d minutes at most",
+						notReadyTries*10/60)
 				}
 				in.wait(10 * time.Second)
 			default:

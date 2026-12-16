@@ -306,7 +306,9 @@ go with the vSphere Namespace.
 vCenter installs the service again only once it has finished with the vSphere Namespace the service
 had before, which is some minutes after `--remove` has ended, and later than the Supervisor stops
 showing it ("The namespace ... is in terminating status"). An install in that time waits, trying
-again every 10 seconds, for ten minutes at most.
+again every 10 seconds, for ten minutes at most. A vCenter that was given the service only a moment
+ago can also refuse to install it yet ("The service account is not ready. Please try again later."):
+the install tries again every 10 seconds then too, for five minutes at most.
 
 Out of its reach, and so not checked: a Supervisor or cluster token a user copied out of their
 toolbox before it was deleted (each lasts at most ten hours, and is otherwise only in the server's

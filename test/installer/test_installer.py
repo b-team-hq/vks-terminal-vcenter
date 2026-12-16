@@ -26,7 +26,7 @@ import tempfile
 import time
 import unittest
 
-from fake_vcenter import CATALOG, INSTALLED, NAMESPACE, OBJECTS, FakeVCenter, make_certificate
+from fake_vcenter import CATALOG, INSTALLED, NAMESPACE, OBJECTS, SERVICE, FakeVCenter, make_certificate
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 DIGEST = "@sha256:" + "a" * 64
@@ -649,6 +649,10 @@ class Installer(unittest.TestCase):
         """What vCenter refuses ends the run, with what vCenter said; what it is still checking is tried again."""
         services, on_supervisor = CATALOG.rsplit("/", 1)[0], INSTALLED.rsplit("/", 1)[0]
         checking = (400, "The signature verification of the package is in progress")
+        # What a vCenter said that had been given the service a moment before, and took it a minute later.
+        not_ready = (500, f"Failed to create Supervisor Service ({SERVICE}) version (0.5.0) on cluster (sup-1). "
+                     "The service account is not ready. Please try again later.")
+        waits = "vCenter is not ready to install the service yet (its service account): trying again every 10 s, for 5 minutes at most"
         cases = {
             # name: (installed before, mode, faults, exit code, what it says, the version installed after)
             "the sign-in": (None, "status", [("POST", "/api/session", [401])], 1, ["vCenter did not accept the user name or password"], None),
@@ -659,6 +663,10 @@ class Installer(unittest.TestCase):
                                              ["vCenter is still checking the service (try 2); waiting 20 s", "registered: reload"], "0.5.0"),
             "the install, checking for too long": (None, "install", [("POST", on_supervisor, [checking])], 1,
                                                    ["(try 8)", "vCenter refused the install:", "signature verification"], None),
+            "the install, while vCenter is not ready": (None, "install", [("POST", on_supervisor, [not_ready, not_ready, None])], 0,
+                                                        [waits, "registered: reload"], "0.5.0"),
+            "the install, not ready for too long": (None, "install", [("POST", on_supervisor, [not_ready])], 1,
+                                                    [waits, "vCenter refused the install:", "The service account is not ready"], None),
             "the upgrade": ("0.4.0", "install", [("PUT", INSTALLED, [400])], 1, ["vCenter refused the upgrade:", "made-up refusal 400"], "0.4.0"),
             "the upgrade, while it checks": ("0.4.0", "install", [("PUT", INSTALLED, [checking, None])], 0,
                                              ["vCenter is still checking the new version (try 1); waiting 20 s", "registered: reload"], "0.5.0"),
@@ -674,8 +682,13 @@ class Installer(unittest.TestCase):
                 if installed:
                     self.fake.install(settings(), installed)
                 self.fake.faults = faults
-                self.assertRun(self.run_installer(mode), code, *says)
+                result = self.run_installer(mode)
+                self.assertRun(result, code, *says)
                 self.assertEqual(self.fake.installed, after)
+                # What it waits for, it says once; and it gives up after 30 more tries.
+                self.assertLessEqual(result[1].count("vCenter is not ready"), 1)
+                if name == "the install, not ready for too long":
+                    self.assertEqual(self.fake.changes.count(f"POST {on_supervisor}"), 31)
                 # Whatever ends the run, the sessions it has are signed out.
                 self.assertEqual([c.rsplit("/", 1)[1] for c in self.fake.sessions if "wcp" not in c][2:],
                                  [] if name == "the sign-in" else ["Logout", "session"])
