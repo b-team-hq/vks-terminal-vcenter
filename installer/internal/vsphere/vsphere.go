@@ -175,6 +175,8 @@ func (c *Client) API(ctx context.Context, method, path string, body any) (Answer
 // run on a guess. The answer is the success's.
 func (c *Client) Exists(ctx context.Context, path string) (bool, Answer, error) {
 	var answer Answer
+	// Two minutes by the clock too: an answer that is slow to come counts against them.
+	end := time.Now().Add(2 * time.Minute)
 	for try := 1; ; try++ {
 		var err error
 		if answer, err = c.API(ctx, http.MethodGet, path, nil); err != nil {
@@ -186,7 +188,7 @@ func (c *Client) Exists(ctx context.Context, path string) (bool, Answer, error) 
 		if answer.Code == http.StatusNotFound {
 			return false, answer, nil
 		}
-		if (answer.Code != http.StatusTooManyRequests && answer.Code/100 != 5) || try == 12 {
+		if (answer.Code != http.StatusTooManyRequests && answer.Code/100 != 5) || try == 12 || !time.Now().Before(end) {
 			break
 		}
 		c.Wait(10 * time.Second)

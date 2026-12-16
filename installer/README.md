@@ -27,10 +27,22 @@ An install waits where vCenter needs time: up to 15 minutes for the Supervisor t
 service; while vCenter still checks a new version's signature; for up to 10 minutes while it still
 deletes the vSphere Namespace the service had before, as it does straight after a `--remove`; for
 up to 5 minutes while it is not ready for a service it was just given; and for a minute if it
-reports a service just installed in ERROR, which can pass. Given the version the Supervisor has
-already, vCenter goes on reporting the service configured for some seconds before it begins: such
-an install gives it half a minute to begin, so that it does not take that report for the end. And
-the inventory an install ends with waits while vCenter is configuring the service once more.
+reports a service just installed in ERROR, which can pass. vCenter's report that the service is
+configured is not the end: given the version the Supervisor has already, vCenter goes on reporting
+that for some seconds before it begins. So an install then waits, up to 15 minutes, until the
+Supervisor runs the server with the settings it sent: the server's settings hold them, the server's
+Deployment makes its pods for exactly those settings, and that pod is available with none from
+before left. An install that changes nothing finds that at once. And the inventory an install ends
+with waits while vCenter is configuring the service once more.
+
+Each wait is limited by its number of tries and by the time they add up to, so a vCenter that is
+slow to answer does not stretch it. A state that vCenter refuses this user (HTTP 401 or 403) ends a
+wait at once, and one that cannot be read for a minute ends it too: neither is the service being
+configured. What cannot be read is never taken for nothing: an answer that is not the list or the
+record that was asked for stops the run, or is named as not checked.
+
+`review_test.go` holds the tests that came of a review of the installer, each named for what it
+found. Every reply in them is written in the test: nothing listens, and nothing is called.
 
 ## Build it
 

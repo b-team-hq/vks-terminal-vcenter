@@ -24,30 +24,27 @@ import (
 func (in *installer) pluginServer(ctx context.Context) error {
 	in.con.Info("Finding the plugin server")
 	in.ns, in.address, in.serverPEM = "", "", ""
-	for range 60 {
+	if _, err := in.poll(ctx, 60, 10*time.Second, func() (bool, error) {
 		var err error
-		if in.ns, err = in.serviceNamespace(ctx); err != nil {
-			return err
+		if in.ns, err = in.serviceNamespace(ctx); err != nil || in.ns == "" {
+			return false, err
 		}
-		if in.ns != "" {
-			in.address = ""
-			if service, ok := in.kube.Get(ctx, "/api/v1/namespaces/"+in.ns+"/services/"+serviceName); ok {
-				value, _ := doc.Parse(service.Body)
-				ingress := doc.At(value, "status", "loadBalancer", "ingress", 0)
-				if in.address = doc.Text(doc.At(ingress, "ip")); in.address == "" {
-					in.address = doc.Text(doc.At(ingress, "hostname"))
-				}
-			}
-			in.serverPEM = ""
-			if published, ok := in.kube.Get(ctx, "/api/v1/namespaces/"+in.ns+"/configmaps/"+serviceName+"-certificate"); ok {
-				value, _ := doc.Parse(published.Body)
-				in.serverPEM = doc.Text(doc.At(value, "data", "tls.crt"))
-			}
-			if in.address != "" && strings.Contains(in.serverPEM, "BEGIN CERTIFICATE") {
-				break
+		in.address = ""
+		if service, ok := in.kube.Get(ctx, "/api/v1/namespaces/"+in.ns+"/services/"+serviceName); ok {
+			value, _ := doc.Parse(service.Body)
+			ingress := doc.At(value, "status", "loadBalancer", "ingress", 0)
+			if in.address = doc.Text(doc.At(ingress, "ip")); in.address == "" {
+				in.address = doc.Text(doc.At(ingress, "hostname"))
 			}
 		}
-		in.wait(10 * time.Second)
+		in.serverPEM = ""
+		if published, ok := in.kube.Get(ctx, "/api/v1/namespaces/"+in.ns+"/configmaps/"+serviceName+"-certificate"); ok {
+			value, _ := doc.Parse(published.Body)
+			in.serverPEM = doc.Text(doc.At(value, "data", "tls.crt"))
+		}
+		return in.address != "" && strings.Contains(in.serverPEM, "BEGIN CERTIFICATE"), nil
+	}); err != nil {
+		return err
 	}
 	switch {
 	case in.ns == "":

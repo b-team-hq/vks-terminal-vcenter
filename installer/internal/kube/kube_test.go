@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/x509"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -46,6 +47,14 @@ func serve(t *testing.T, login string) (*httptest.Server, string, *http.Client) 
 		case call == "GET /api/v1/namespaces/ns/pods?labelSelector=a%3Db":
 			fmt.Fprint(w, `{"items": []}`)
 		case call == "DELETE /api/v1/namespaces/ns/pods/one":
+			// Only the pod that was read is deleted: the delete names its UID, and no other has it.
+			options, _ := io.ReadAll(r.Body)
+			if r.Header.Get("Content-Type") != "application/json" ||
+				string(options) != `{"apiVersion":"v1","kind":"DeleteOptions","preconditions":{"uid":"uid-1"}}` {
+				w.WriteHeader(http.StatusConflict)
+				fmt.Fprint(w, `{"kind": "Status", "message": "the UID in the precondition does not match"}`)
+				return
+			}
 			w.WriteHeader(http.StatusAccepted)
 		case call == "GET /api/v1/namespaces/ns/secrets":
 			w.WriteHeader(http.StatusForbidden)
@@ -110,8 +119,16 @@ func TestCalls(t *testing.T) {
 	if a, ok := c.Get(ctx, "/api/v1/namespaces/ns/secrets"); ok || a.Unsure() || a.Why() != "HTTP 403 secrets is forbidden" {
 		t.Errorf("secrets: %v %v, %s", a, ok, a.Why())
 	}
-	if a := c.Call(ctx, http.MethodDelete, "/api/v1/namespaces/ns/pods/one"); !a.OK() || a.Code != 202 {
+	if a := c.Delete(ctx, "/api/v1/namespaces/ns/pods/one", "uid-1"); !a.OK() || a.Code != 202 {
 		t.Errorf("delete: %v", a)
+	}
+	// Another object that has the name by now stays: the Supervisor refuses, and says why.
+	if a := c.Delete(ctx, "/api/v1/namespaces/ns/pods/one", "uid-2"); a.Code != 409 || a.Unsure() || a.Why() != "HTTP 409 the UID in the precondition does not match" {
+		t.Errorf("delete of another object of the name: %v, %s", a, a.Why())
+	}
+	// A delete that names no UID would delete whatever has the name: it is not sent.
+	if a := c.Delete(ctx, "/api/v1/namespaces/ns/pods/one", ""); a.Code != 0 {
+		t.Errorf("delete without a UID: %v", a)
 	}
 	s.Close()
 	if a, ok := c.Get(ctx, "/api/v1/namespaces/ns/pods/none"); ok || a.Code != 0 || !a.Unsure() || a.Why() != "HTTP 000" {

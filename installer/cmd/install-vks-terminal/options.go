@@ -27,18 +27,20 @@ const usage = `usage: install-vks-terminal [options] [--install]
   --register              register the plugin again, e.g. after the service's address changed
   --status                show everything it has: the service on each Supervisor and in vCenter,
                           the plugin, and every object in the service's vSphere Namespace
-  --remove                unregister the plugin, delete the toolbox pods, uninstall the service, and
-                          wait until the Supervisor has deleted its vSphere Namespace (where that
-                          stays, delete what else of it is there); then delete the service from
-                          vCenter. It checks it all again, and fails if anything is left
+  --remove                unregister the plugin, delete every user's toolbox pod, with the files in
+                          it, uninstall the service, and wait until the Supervisor has deleted its
+                          vSphere Namespace (where that stays, delete what there is shown to be its
+                          own); then delete the service from vCenter. It checks it all again, and
+                          fails if anything is left
   --keep-service          with --remove: keep the service and its versions in vCenter
 
   --vcenter HOST          vCenter, as its certificate names it, e.g. vcenter.example.com (default:
                           asked)
   --user USER             vSphere user (default: VSPHERE_USER, or asked); the password is
                           VSPHERE_PASSWORD, or asked
-  --supervisor NAME       the Supervisor, if vCenter has more than one (default: the one that has
-                          the service, or asked). It runs on one Supervisor per vCenter
+  --supervisor NAME       the Supervisor, by its name or its ID, if vCenter has more than one
+                          (default: the one that has the service, or asked). It runs on one
+                          Supervisor per vCenter
   --ca FILE               the PEM CA that signs vCenter's certificate (default: this machine's CAs,
                           or vCenter's own root CA once you have checked its fingerprint)
   --resolve HOST:443:IP   connect to IP for HOST, for a name this machine cannot resolve

@@ -18,8 +18,8 @@ import (
 // or vcenter.address. It is empty if the configuration has none; ok is false if it cannot tell.
 //
 // It is not a YAML parser, on purpose. It reads YAML with each setting on a line of its own, and
-// its value there too (vcenter may also be a flow mapping, {host: a, address: b}), and takes
-// anything else for unreadable: a parser would read a folded or continued value, an anchor or a
+// its value there too (vcenter may also be a flow mapping, {host: a, address: b}; a name under
+// vcenter may be in quotes), and takes anything else for unreadable: a parser would read a folded or continued value, an anchor or a
 // second document, and this installer would then keep a value that it does not write back the
 // same way. Refusing is safe: the run ends with nothing changed, and says which option to pass.
 func installedSetting(installed []byte, key string) (value string, ok bool) {
@@ -60,7 +60,8 @@ var (
 	blankLine   = regexp.MustCompilePOSIX(`^ *(#.*)?$`)
 	firstMarker = regexp.MustCompilePOSIX(`^--- *$`)
 	topLine     = regexp.MustCompilePOSIX(`^[A-Za-z][A-Za-z0-9_-]*:( |$)`)
-	addressLine = regexp.MustCompilePOSIX(`^ +address:( |$)`)
+	// A line under vcenter: a name, plain or in quotes, and its value.
+	nestedLine = regexp.MustCompilePOSIX(`^ +("[A-Za-z][A-Za-z0-9_-]*"|'[A-Za-z][A-Za-z0-9_-]*'|[A-Za-z][A-Za-z0-9_-]*):( |$)`)
 
 	doubleQuoted = regexp.MustCompilePOSIX(`^"[^"\\]*" *( #.*)?$`)
 	singleQuoted = regexp.MustCompilePOSIX(`^'[^']*' *( #.*)?$`)
@@ -223,7 +224,13 @@ func yamlSetting(text, key string) (string, bool) {
 					continue
 				}
 				r.whole = false
-				if addressLine.MatchString(line) && !r.take(strings.TrimPrefix(strings.TrimLeft(line, " "), "address:")) {
+				// Each line at this depth names one of vcenter's settings. One that does not read as a
+				// name and a value could be the address written another way: it is not passed over.
+				if !nestedLine.MatchString(line) {
+					return "", false
+				}
+				name, rest, _ := strings.Cut(strings.TrimLeft(line, " "), ":")
+				if strings.Trim(name, `"'`) == "address" && !r.take(rest) {
 					return "", false
 				}
 			}

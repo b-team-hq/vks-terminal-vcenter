@@ -26,7 +26,7 @@ spec:
 apiVersion: data.packaging.carvel.dev/v1alpha1
 kind: Package
 metadata:
-  name: vks-terminal-vcenter.b-team-hq.github.io.v1.2.3
+  name: vks-terminal-vcenter.b-team-hq.github.io.1.2.3
   version: not this one
 spec:
   refName: vks-terminal-vcenter.b-team-hq.github.io
@@ -50,26 +50,47 @@ spec:
           default: 60
 `
 
-func TestPackageVersion(t *testing.T) {
-	for name, c := range map[string]struct{ text, want string }{
-		"a release's file":            {servicePackage, "1.2.3"},
-		"without quotes":              {"kind: Package\nspec:\n  version: 1.2.3-rc.1\n", "1.2.3-rc.1"},
-		"in single quotes":            {"kind: Package\nspec:\n  version: '1.2.3'\n", "1.2.3"},
-		"the kind after the version":  {"spec:\n  version: 1.2.3\nkind: Package\n", "1.2.3"},
-		"the first Package":           {"kind: Package\nspec:\n  version: 1.2.3\n---\nkind: Package\nspec:\n  version: 4.5.6\n", "1.2.3"},
-		"after a document without":    {"kind: Package\nspec:\n  refName: a\n---\nkind: Package\nspec:\n  version: 4.5.6\n", "4.5.6"},
-		"another kind":                {"kind: PackageMetadata\nspec:\n  version: 1.2.3\n", ""},
-		"a version outside spec":      {"kind: Package\nmetadata:\n  version: 1.2.3\n", ""},
-		"a version deeper in spec":    {"kind: Package\nspec:\n  template:\n    version: 1.2.3\n", ""},
-		"a comment between":           {"kind: Package\nspec:\n# a comment\n  version: 1.2.3\n", "1.2.3"},
-		"no version":                  {"kind: Package\nspec:\n  version:\n", ""},
-		"nothing":                     {"", ""},
-		"not a Supervisor Service":    {"<html>", ""},
-		"a kind in another document":  {"spec:\n  version: 1.2.3\n---\nkind: Package\n", ""},
-		"a document marker with more": {"--- # one\nkind: Package\nspec:\n  version: 1.2.3\n", "1.2.3"},
+// What a Supervisor Service file's documents say they are, and the version of the service in a
+// file that is VKS Terminal for vCenter's: vCenter makes whatever service a file names.
+func TestServiceFile(t *testing.T) {
+	const (
+		id       = "vks-terminal-vcenter.b-team-hq.github.io"
+		metadata = "kind: PackageMetadata\nmetadata:\n  name: " + id + "\n"
+		pkg      = "kind: Package\nmetadata:\n  name: " + id + ".1.2.3\nspec:\n  refName: " + id + "\n  version: 1.2.3\n"
+	)
+	not := func(why string) string { return why }
+	for name, c := range map[string]struct{ text, version, why string }{
+		"a release's file":              {servicePackage, "1.2.3", ""},
+		"the least":                     {metadata + "---\n" + pkg, "1.2.3", ""},
+		"the Package first":             {pkg + "---\n" + metadata, "1.2.3", ""},
+		"in quotes":                     {metadata + "---\n" + strings.ReplaceAll(pkg, "version: 1.2.3", `version: "1.2.3"`), "1.2.3", ""},
+		"in single quotes":              {metadata + "---\n" + strings.ReplaceAll(pkg, "version: 1.2.3", "version: '1.2.3'"), "1.2.3", ""},
+		"a pre-release":                 {metadata + "---\n" + strings.ReplaceAll(pkg, "1.2.3", "1.2.3-rc.1"), "1.2.3-rc.1", ""},
+		"the kind after the rest":       {metadata + "---\nmetadata:\n  name: " + id + ".1.2.3\nspec:\n  refName: " + id + "\n  version: 1.2.3\nkind: Package\n", "1.2.3", ""},
+		"a comment between":             {metadata + "---\n" + strings.ReplaceAll(pkg, "spec:\n", "spec:\n# a comment\n"), "1.2.3", ""},
+		"a document marker with more":   {"--- # one\n" + metadata + "--- # two\n" + pkg, "1.2.3", ""},
+		"empty documents":               {"---\n" + metadata + "---\n---\n" + pkg + "---\n", "1.2.3", ""},
+		"the add-on's file":             {strings.ReplaceAll(metadata+"---\n"+pkg, "vks-terminal-vcenter.", "vks-terminal."), "", not("its Package is of vks-terminal.b-team-hq.github.io, not of " + id)},
+		"another product's metadata":    {strings.ReplaceAll(metadata, "vks-terminal-vcenter.", "vks-terminal.") + "---\n" + pkg, "", not("its PackageMetadata is of vks-terminal.b-team-hq.github.io, not of " + id)},
+		"no PackageMetadata":            {pkg, "", not("it has no PackageMetadata, which names the service " + id)},
+		"no Package":                    {metadata, "", not("it has no Package")},
+		"two Packages":                  {metadata + "---\n" + pkg + "---\n" + strings.ReplaceAll(pkg, "1.2.3", "4.5.6"), "", not("it has more than one Package")},
+		"two PackageMetadatas":          {metadata + "---\n" + metadata + "---\n" + pkg, "", not("it has more than one PackageMetadata")},
+		"something else in it":          {metadata + "---\n" + pkg + "---\nkind: Secret\nmetadata:\n  name: x\n", "", not("it has a Secret, which a Supervisor Service file does not")},
+		"a document without a kind":     {metadata + "---\n" + pkg + "---\nmetadata:\n  name: x\n", "", not("it has a document that names no kind")},
+		"a name for another version":    {metadata + "---\n" + strings.ReplaceAll(pkg, "name: "+id+".1.2.3", "name: "+id+".1.2.4"), "", not("its Package is named " + id + ".1.2.4, not " + id + ".1.2.3")},
+		"no name":                       {metadata + "---\nkind: Package\nspec:\n  refName: " + id + "\n  version: 1.2.3\n", "", not("its Package is named nothing, not " + id + ".1.2.3")},
+		"no version":                    {metadata + "---\n" + strings.ReplaceAll(pkg, "version: 1.2.3", "version:"), "", not("its Package has no version (nothing)")},
+		"a version that is none":        {metadata + "---\n" + strings.ReplaceAll(pkg, "version: 1.2.3", "version: latest"), "", not("its Package has no version (latest)")},
+		"a version outside spec":        {metadata + "---\nkind: Package\nmetadata:\n  name: " + id + ".1.2.3\n  version: 1.2.3\nspec:\n  refName: " + id + "\n", "", not("its Package has no version (nothing)")},
+		"a version deeper in spec":      {metadata + "---\nkind: Package\nmetadata:\n  name: " + id + ".1.2.3\nspec:\n  refName: " + id + "\n  template:\n    version: 1.2.3\n", "", not("its Package has no version (nothing)")},
+		"a version in another document": {metadata + "---\nspec:\n  version: 1.2.3\n---\nkind: Package\nmetadata:\n  name: " + id + ".1.2.3\nspec:\n  refName: " + id + "\n", "", not("it has a document that names no kind")},
+		"nothing":                       {"", "", not("it has no Package")},
+		"not a Supervisor Service":      {"<html>", "", not("it has a document that names no kind")},
 	} {
-		if got := packageVersion([]byte(c.text)); got != c.want {
-			t.Errorf("%s: %q, want %q", name, got, c.want)
+		version, err := serviceFile([]byte(c.text))
+		if version != c.version || (err == nil) != (c.why == "") || (err != nil && err.Error() != c.why) {
+			t.Errorf("%s: version %q and the error %v, want %q and %q", name, version, err, c.version, c.why)
 		}
 	}
 }
@@ -142,8 +163,14 @@ func TestLoadPackage(t *testing.T) {
 		t.Errorf("a file with no image of GitHub's registry: error %v", err)
 	}
 	write(strings.ReplaceAll(servicePackage, `version: "1.2.3"`, "version: latest"))
-	if _, _, err = load(""); err == nil || err.Error() != "supervisor-service.yaml is not a Supervisor Service file of VKS Terminal for vCenter" {
+	if _, _, err = load(""); err == nil || err.Error() != "supervisor-service.yaml is not a Supervisor Service file of VKS Terminal for vCenter: its Package has no version (latest)" {
 		t.Errorf("a file with no version: error %v", err)
+	}
+	// Another product's file is refused before vCenter is given it: vCenter would make its service.
+	write(strings.ReplaceAll(servicePackage, "vks-terminal-vcenter.b-team-hq", "vks-terminal.b-team-hq"))
+	if in, _, err = load(""); err == nil || in.serviceVersion != "" || err.Error() != "supervisor-service.yaml is not a Supervisor Service file of VKS Terminal for vCenter: "+
+		"its Package is of vks-terminal.b-team-hq.github.io, not of vks-terminal-vcenter.b-team-hq.github.io" {
+		t.Errorf("the add-on's file: version %q, error %v", in.serviceVersion, err)
 	}
 	os.Remove(filepath.Join(folder, packageFile))
 	if _, _, err = load(""); err == nil || err.Error() != "cannot read "+filepath.Join(folder, packageFile) {

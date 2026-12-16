@@ -99,6 +99,23 @@ It asks its questions on the terminal, never on its standard input, and changes 
 answer yes to what it is about to do; `--yes` answers that for unattended runs. Where there is no
 terminal it asks nothing, and says what to pass instead. `VSPHERE_PASSWORD`, if you set it, is in
 your shell's session, which is yours: set it only in a session you close, or let the installer ask.
+An empty answer to "which Supervisor" names none: a run is about one Supervisor, and `--yes` does
+not choose it.
+
+`--remove` deletes data: every user's toolbox pod, with the files in it, and the Supervisor then
+deletes the service's vSphere Namespace with anything else that is in it. Its question says so
+before anything is deleted, and it is read first: a toolbox list, a plugin registration or a
+service record that cannot be read stops the run with nothing changed. In a vSphere Namespace that
+the Supervisor keeps, the installer deletes only what is shown to be VKS Terminal's, by an
+install's own type and name, an owner reference, or a toolbox pod's label and user, and each object
+by its UID, so never another object that has the name by then. A label or a name like VKS
+Terminal's is not enough: anyone who can write to the vSphere Namespace can set those, so such an
+object is listed and left
+([what it makes and removes](architecture.md#what-the-installer-makes-and-removes)).
+
+The file `--files DIR` gives is held against this product before vCenter is given it: vCenter makes
+whatever service a file names, so a file with another service's Package, a second Package, or any
+other kind of object is refused.
 
 It is one program for each system, built from [installer](../installer/README.md) with Go's
 standard library and nothing else. It is the same on macOS, Linux and Windows: the same options,
@@ -106,8 +123,9 @@ questions and checks. It is not signed with an Apple or a Microsoft certificate;
 file is the release's is [below](#building-and-releasing).
 
 It verifies every TLS connection, and downloads only over HTTPS, redirects included. It connects
-through the proxy that `HTTPS_PROXY` names, if one is set and `NO_PROXY` does not except the host;
-what it verifies is the same:
+through the proxy that `HTTPS_PROXY` names, if one is set and `NO_PROXY` does not except the host:
+the proxy then resolves the names, and `--resolve` applies only to hosts the installer connects to
+itself. What it verifies is the same:
 
 - vCenter with this machine's CAs, or `--ca`. Otherwise it reads vCenter's CA list
   (`/certs/download.zip`, which needs no login) without verifying it, finds the root CA that

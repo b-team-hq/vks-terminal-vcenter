@@ -8,8 +8,11 @@
 package kube
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 
@@ -87,21 +90,46 @@ func Login(ctx context.Context, client *http.Client, endpoint, user, password st
 
 // Call calls the Supervisor's Kubernetes API: path starts at /api or /apis.
 func (c *Client) Call(ctx context.Context, method, path string) Answer {
-	request, err := http.NewRequestWithContext(ctx, method, "https://"+c.Endpoint+path, nil)
+	return c.send(ctx, method, path, nil)
+}
+
+// Delete asks the Supervisor to delete the object at path that has that UID, and no other: if
+// another object has its name by now, the Supervisor refuses (HTTP 409), and deletes nothing. A
+// delete that names no UID would delete whatever has the name, so it is not sent.
+func (c *Client) Delete(ctx context.Context, path, uid string) Answer {
+	if uid == "" {
+		return Answer{}
+	}
+	options, err := json.Marshal(map[string]any{"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": map[string]string{"uid": uid}})
+	if err != nil {
+		return Answer{}
+	}
+	return c.send(ctx, http.MethodDelete, path, options)
+}
+
+func (c *Client) send(ctx context.Context, method, path string, body []byte) Answer {
+	var content io.Reader
+	if body != nil {
+		content = bytes.NewReader(body)
+	}
+	request, err := http.NewRequestWithContext(ctx, method, "https://"+c.Endpoint+path, content)
 	if err != nil {
 		return Answer{}
 	}
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("Authorization", "Bearer "+c.token)
+	if body != nil {
+		request.Header.Set("Content-Type", "application/json")
+	}
 	answer, err := c.HTTP.Do(request)
 	if err != nil {
 		return Answer{}
 	}
-	body, err := trust.Read(answer, maxAnswer)
+	text, err := trust.Read(answer, maxAnswer)
 	if err != nil {
 		return Answer{}
 	}
-	return Answer{answer.StatusCode, body}
+	return Answer{answer.StatusCode, text}
 }
 
 // Get reads path. ok is whether the Supervisor said what is there: the object, in the answer's

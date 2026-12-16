@@ -24,22 +24,8 @@ var installMakes = []string{
 	"configmaps/" + serviceName + "-settings", "secrets/" + serviceName + "-tls", "configmaps/" + serviceName + "-certificate",
 }
 
-// What Kubernetes makes for those, under their name, or under names of its own that start with it
-// (those end in -).
-var kubernetesMakes = []string{
-	"replicasets.apps/" + serviceName + "-", "pods/" + serviceName + "-",
-	"endpoints/" + serviceName, "endpointslices.discovery.k8s.io/" + serviceName + "-",
-}
-
 // serverPods is what the names of the server's pods start with, as TYPE/NAME.
 const serverPods = "pods/" + serviceName + "-"
-
-// installed is whether object, TYPE/NAME, is something an install makes.
-func installed(object string) bool {
-	return slices.Contains(installMakes, object) || slices.ContainsFunc(kubernetesMakes, func(made string) bool {
-		return object == made || strings.HasSuffix(made, "-") && strings.HasPrefix(object, made)
-	})
-}
 
 // before signs in to the Supervisor, and gives what is in the service's vSphere Namespace before an
 // install changes anything: nil if the service has none.
@@ -79,13 +65,21 @@ func (in *installer) checkInstall(ctx context.Context, before *inventory) error 
 	in.con.Info("Checking what is there against what an install makes")
 	// vCenter can configure a service once more, for a few seconds, after it has reported it
 	// configured: a lab's did. That is the install still ending and not a difference, so the check
-	// waits for it. What it ends in is read below, and held against what an install makes.
-	if status, _, _, err := in.serviceState(ctx); err == nil && status == "CONFIGURING" {
-		in.con.Note("vCenter is configuring the service again: waiting for that to end")
-		_ = in.untilConfigured(ctx)
-	}
+	// waits for it. What it ends in is read below, and held against what an install makes: a wait
+	// that fails says why, and what is there is still shown.
 	var differs []string
 	differ := func(format string, args ...any) { differs = append(differs, fmt.Sprintf(format, args...)) }
+	if status, _, _, _, _ := in.serviceState(ctx); status == "CONFIGURING" {
+		in.con.Note("vCenter is configuring the service again: waiting for that to end")
+		if err := in.untilConfigured(ctx); err != nil {
+			differ("the wait for vCenter to configure the service again: %v", err)
+		}
+	}
+	// What vCenter reports does not say that the settings this install sent are the ones the
+	// server runs with: the Supervisor's objects do.
+	if unmet, _ := in.applied(ctx); unmet != "" {
+		differ("%s", unmet)
+	}
 
 	has, err := in.showVCenter(ctx, in.con)
 	if err != nil {
@@ -110,8 +104,7 @@ func (in *installer) checkInstall(ctx context.Context, before *inventory) error 
 	if err != nil {
 		return unfinished(fmt.Errorf("could not list what is in %s: %v", in.ns, err))
 	}
-	toolboxes, why, _, listed := in.toolboxes(ctx, in.ns)
-	if !listed {
+	if _, why, _, listed := in.toolboxes(ctx, in.ns); !listed {
 		differ("the toolbox pods, which could not be listed: %s", why)
 	}
 	in.con.Info("vSphere Namespace %s, address %s", in.ns, in.address)
@@ -121,20 +114,7 @@ func (in *installer) checkInstall(ctx context.Context, before *inventory) error 
 			in.con.Note("  %s", object)
 		}
 	}
-	// What is VKS Terminal's by its name or label, and is not what an install makes: something an
-	// older version left, which --remove deletes too.
-	var others []string
-	for _, object := range found.ours {
-		if !installed(object) && !slices.Contains(toolboxes, object) {
-			others = append(others, object)
-		}
-	}
-	if len(others) > 0 {
-		in.con.Note("Of those, not what this version's install makes (an older version's, perhaps; --remove deletes them too):")
-		for _, object := range others {
-			in.con.Note("  %s", object)
-		}
-	}
+	showUnsure(in.con, in.ns, found)
 	if len(found.vcenters) > 0 {
 		in.con.Note("%s", vcentersHeading(in.ns))
 		for _, object := range found.vcenters {
@@ -170,20 +150,20 @@ func (in *installer) checkInstall(ctx context.Context, before *inventory) error 
 		return !slices.Contains(unlisted, kind) && (group == "" || !slices.Contains(unlisted, group))
 	}
 	for _, object := range installMakes {
-		if checked(object) && !slices.Contains(found.ours, object) {
+		if checked(object) && !found.has(object) {
 			differ("%s: not there", object)
 		}
 	}
-	if checked(serverPods) && !slices.ContainsFunc(found.ours, func(object string) bool { return strings.HasPrefix(object, serverPods) }) {
+	// The server's pod is the one its Deployment's ReplicaSet made: a pod that only has a name like
+	// it is not shown to be the server's, and is among those said apart above.
+	if checked(serverPods) && !slices.ContainsFunc(found.ours, func(o object) bool { return !toolbox(o) && strings.HasPrefix(o.String(), serverPods) }) {
 		differ("%s…, the server's pod: not there", serverPods)
 	}
 	if before != nil {
-		was := func(object string) bool { return slices.Contains(before.ours, object) }
-		is := func(object string) bool { return slices.Contains(found.ours, object) }
-		if made := slices.DeleteFunc(slices.Clone(found.ours), was); len(made) > 0 {
+		if made := slices.DeleteFunc(names(found.ours), before.has); len(made) > 0 {
 			in.con.Note("New since before this run: %s", strings.Join(made, ", "))
 		}
-		if gone := slices.DeleteFunc(slices.Clone(before.ours), is); len(gone) > 0 {
+		if gone := slices.DeleteFunc(names(before.ours), found.has); len(gone) > 0 {
 			in.con.Note("Gone since before this run: %s", strings.Join(gone, ", "))
 		}
 	}

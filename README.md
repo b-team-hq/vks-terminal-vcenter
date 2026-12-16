@@ -71,8 +71,9 @@ check before trusting it. Then, once you say yes, it:
 2. installs it on the Supervisor, or upgrades it, with vCenter's name, its trusted root
    certificates and the Supervisor's API endpoint as the service's settings. It is not signed by
    Broadcom, so vCenter installs it as an unverified service;
-3. waits for the server, finds its load balancer address and the certificate it generated, and
-   registers the vSphere Client plugin with that certificate pinned;
+3. waits until the Supervisor runs the server with these settings, finds its load balancer address
+   and the certificate it generated, and registers the vSphere Client plugin with that certificate
+   pinned;
 4. reads everything `--status` shows and checks it against what an install makes. If something is
    missing, or cannot be checked, it says what and exits 1, with the service installed
    ([what it checks](docs/architecture.md#what-the-installer-makes-and-removes)).
@@ -97,11 +98,11 @@ every system; `--help` lists them.
 | --- | --- |
 | `--status` | Show everything VKS Terminal has: the service on each Supervisor, the service and its versions in vCenter, the plugin's registration, and every object in the service's vSphere Namespace, VKS Terminal's and not ([what it checks](docs/architecture.md#what-the-installer-makes-and-removes)) |
 | `--register` | Register the plugin again, for example after the service's address changed |
-| `--remove` | Unregister the plugin, delete the toolbox pods, uninstall the service, wait until the Supervisor has deleted the service's vSphere Namespace (a minute or more), then delete the service from vCenter, unless `--keep-service`. It says "Removed" only once nothing is left; otherwise it lists what is, and why, and exits 1: run it again once the cause is fixed. Where a Supervisor keeps the vSphere Namespace, it deletes what is left of VKS Terminal's in it (of any type), and leaves the rest. An install straight after waits until vCenter has finished deleting the vSphere Namespace, ten minutes at most |
-| `--vcenter HOST`, `--user USER`, `--supervisor NAME` | Instead of the questions. The password comes from `VSPHERE_PASSWORD`, if set, and the user from `VSPHERE_USER` |
+| `--remove` | Unregister the plugin, delete every user's toolbox pod, uninstall the service, wait until the Supervisor has deleted the service's vSphere Namespace (a minute or more), then delete the service from vCenter, unless `--keep-service`. **It stops every user's running toolbox work and permanently deletes the files in their toolboxes, and the Supervisor may delete the whole vSphere Namespace with anything else that is in it:** its question says so, with how many toolbox pods there are, before anything is deleted. It says "Removed" only once nothing is left; otherwise it lists what is, and why, and exits 1: run it again once the cause is fixed. Where a Supervisor keeps the vSphere Namespace, it deletes what is shown to be VKS Terminal's in it, each object by its UID, and leaves the rest: an object that only has its label, or a name like its own, is listed apart and left ([what it deletes](docs/architecture.md#what-the-installer-makes-and-removes)). An install straight after waits until vCenter has finished deleting the vSphere Namespace, ten minutes at most |
+| `--vcenter HOST`, `--user USER`, `--supervisor NAME` | Instead of the questions. `--supervisor` takes the Supervisor's name or its ID; two Supervisors of one name are told apart by their IDs. The password comes from `VSPHERE_PASSWORD`, if set, and the user from `VSPHERE_USER` |
 | `--ca FILE` | The CA that signs vCenter's certificate, instead of finding and asking |
 | `--resolve HOST:443:IP` | This machine cannot resolve vCenter's name: the address to connect to for it |
-| `--files DIR` | Install the `supervisor-service.yaml` in DIR instead of downloading it, for example one you built |
+| `--files DIR` | Install the `supervisor-service.yaml` in DIR instead of downloading it, for example one you built. It must be this service's file: its one Package and PackageMetadata, named for the service and its version. Any other file is refused before vCenter is given it |
 | `--vcenter-address ADDR` | The Supervisor cannot resolve vCenter's name: an address to reach it at |
 | `--privilege PRIVILEGE` | Users need another vCenter privilege than `Namespaces.Manage` |
 | `--toolbox-image IMAGE` | The users' toolbox pods should run another [VKS Terminal](https://github.com/b-team-hq/vks-terminal-vcfa) toolbox image, pinned by digest |

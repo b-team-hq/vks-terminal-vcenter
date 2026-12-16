@@ -46,7 +46,6 @@ type installer struct {
 	mu         sync.Mutex
 	unfinished string
 	pending    string
-	again      bool // this install applies the version the Supervisor has already
 
 	// The Supervisor Service file to install, and the version of the service in it.
 	pkg            []byte
@@ -256,13 +255,13 @@ func (in *installer) findSupervisor(ctx context.Context) error {
 	wanted := in.o.supervisor
 	// To show or remove the service, the Supervisor that has it, if it is the only one.
 	if wanted == "" && len(all) > 1 && in.o.mode != "install" {
-		with, err := in.installedElsewhere(ctx)
+		with, err := in.withService(ctx)
 		if err != nil {
 			return err
 		}
 		if len(with) == 1 {
-			wanted = with[0]
-			in.con.Note("Supervisor %s has the service", wanted)
+			wanted = with[0].ID
+			in.con.Note("Supervisor %s has the service", with[0].Name)
 		}
 	}
 	if wanted == "" && len(all) > 1 {
@@ -270,23 +269,19 @@ func (in *installer) findSupervisor(ctx context.Context) error {
 			return err
 		}
 	}
-	var matches []vsphere.Supervisor
-	for _, s := range all {
-		if wanted == "" || s.ID == wanted || s.Name == wanted {
-			matches = append(matches, s)
+	switch {
+	case wanted != "":
+		if in.sup, err = pick(all, wanted); err != nil {
+			return err
 		}
+	case len(all) == 1:
+		in.sup = all[0]
+	case len(all) == 0:
+		return errors.New("vCenter has no Supervisor")
+	default:
+		// An answer that names none is not one that names them all: a run is about one Supervisor.
+		return fmt.Errorf("no Supervisor was named: pass --supervisor NAME (vCenter has: %s)", strings.Join(names, ", "))
 	}
-	if len(matches) != 1 {
-		has := "none"
-		if len(names) > 0 {
-			has = strings.Join(names, ", ")
-		}
-		if wanted != "" {
-			wanted += " "
-		}
-		return fmt.Errorf("vCenter has no Supervisor %s(it has: %s)", wanted, has)
-	}
-	in.sup = matches[0]
 	if in.sup.Endpoint == "" {
 		return fmt.Errorf("Supervisor %s has no API endpoint yet", in.sup.Name)
 	}
@@ -294,12 +289,42 @@ func (in *installer) findSupervisor(ctx context.Context) error {
 	return nil
 }
 
-// installedElsewhere is the names of the Supervisors, other than the run's, that have the service
-// installed. VKS Terminal for vCenter runs on one Supervisor per vCenter: its plugin is one per
-// vCenter, and points at one server. It fails if vCenter cannot say for one of them: that is not
-// proof that it has none.
-func (in *installer) installedElsewhere(ctx context.Context) ([]string, error) {
-	var names []string
+// pick is the one Supervisor that wanted names, by its ID or by its name. A name that more than
+// one has is refused: the ID tells them apart.
+func pick(all []vsphere.Supervisor, wanted string) (vsphere.Supervisor, error) {
+	var named []vsphere.Supervisor
+	for _, s := range all {
+		if s.ID == wanted {
+			return s, nil
+		}
+		if s.Name == wanted {
+			named = append(named, s)
+		}
+	}
+	switch len(named) {
+	case 1:
+		return named[0], nil
+	case 0:
+		has := make([]string, len(all))
+		for i, s := range all {
+			has[i] = s.Name
+		}
+		if len(has) == 0 {
+			has = []string{"none"}
+		}
+		return vsphere.Supervisor{}, fmt.Errorf("vCenter has no Supervisor %s (it has: %s)", wanted, strings.Join(has, ", "))
+	}
+	ids := make([]string, len(named))
+	for i, s := range named {
+		ids[i] = s.ID
+	}
+	return vsphere.Supervisor{}, fmt.Errorf("vCenter has %d Supervisors named %s: pass --supervisor with the ID of one (%s)", len(named), wanted, strings.Join(ids, ", "))
+}
+
+// withService is the Supervisors, other than the run's, that have the service installed. It fails
+// if vCenter cannot say for one of them: that is not proof that it has none.
+func (in *installer) withService(ctx context.Context) ([]vsphere.Supervisor, error) {
+	var with []vsphere.Supervisor
 	for _, s := range in.supervisors {
 		if s.ID == in.sup.ID {
 			continue
@@ -309,8 +334,23 @@ func (in *installer) installedElsewhere(ctx context.Context) ([]string, error) {
 			return nil, err
 		}
 		if has {
-			names = append(names, s.Name)
+			with = append(with, s)
 		}
+	}
+	return with, nil
+}
+
+// installedElsewhere is the names of the Supervisors, other than the run's, that have the service
+// installed. VKS Terminal for vCenter runs on one Supervisor per vCenter: its plugin is one per
+// vCenter, and points at one server.
+func (in *installer) installedElsewhere(ctx context.Context) ([]string, error) {
+	with, err := in.withService(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, s := range with {
+		names = append(names, s.Name)
 	}
 	return names, nil
 }
@@ -335,6 +375,44 @@ func (in *installer) supervisorLogin(ctx context.Context) error {
 	var err error
 	in.kube, err = kube.Login(ctx, client, in.sup.Endpoint, in.o.user, in.password)
 	return err
+}
+
+// poll calls check until it says yes or fails, tries times at most, pause apart: and for no longer
+// than those pauses add up to, so that a check that takes long itself, as a call to a server that
+// is slow to answer does, counts against the limit. It is false if the limit came first.
+func (in *installer) poll(ctx context.Context, tries int, pause time.Duration, check func() (bool, error)) (bool, error) {
+	end := time.Now().Add(time.Duration(tries) * pause)
+	for {
+		ok, err := check()
+		if ok || err != nil {
+			return ok, err
+		}
+		if tries--; tries <= 0 || ctx.Err() != nil || !time.Now().Before(end) {
+			return false, nil
+		}
+		in.wait(pause)
+	}
+}
+
+// retries counts the tries of something that is tried again: tries times at most, and for no
+// longer than their pauses add up to, from the first one on.
+type retries struct {
+	tries int
+	pause time.Duration
+	n     int // how many so far
+	end   time.Time
+}
+
+// again counts one more try, and is whether there may be one.
+func (r *retries) again() bool {
+	if r.n == 0 {
+		r.end = time.Now().Add(time.Duration(r.tries) * r.pause)
+	}
+	if r.n >= r.tries || !time.Now().Before(r.end) {
+		return false
+	}
+	r.n++
+	return true
 }
 
 // leaves sets what a run that stops now leaves undone: nothing, once the run says so itself.
