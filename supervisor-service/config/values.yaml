@@ -33,7 +33,7 @@ requiredPrivilege: Namespaces.Manage
 idleSignOutMinutes: 60
 #! Pinned by digest: every user's tokens go into pods of this image, so a moved tag must not change it.
 #! Without a tag: the Supervisor asks the registry for the tag if there is one, and a private registry
-#! that got the image by digest does not have it. This is vks-terminal:1.36-0.12.0.
+#! that got the image by digest does not have it. This is vks-terminal:1.36-0.13.1.
 #@schema/desc "The image of the users' toolbox pods: a VKS Terminal toolbox image, by digest"
 #@schema/validation ("<repository>@sha256:<digest>", lambda v: regexp.match("^[^@ ]+@sha256:[0-9a-f]{64}$", v))
-toolboxImage: ghcr.io/b-team-hq/vks-terminal/vks-terminal@sha256:8ec2a3d38ea0d4b216c2a428d227e96cbe19bf590ead412ffa317902ceba13bf
+toolboxImage: ghcr.io/b-team-hq/vks-terminal/vks-terminal@sha256:e4c7155eded510559e87966bab6aa75738aba25b9db1120312040671eade4268

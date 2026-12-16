@@ -46,7 +46,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      VCFA_REF: 0fa1cbaa8792c7a5c639f6736c6d3a19a120d24a # vks-terminal-vcfa v0.12.0
+      VCFA_REF: ecfcb0413510ee0119d2c8b2d70d05ac9a842fe1 # vks-terminal-vcfa v0.13.1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -85,7 +85,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      VCFA_REF: 0fa1cbaa8792c7a5c639f6736c6d3a19a120d24a # vks-terminal-vcfa v0.12.0
+      VCFA_REF: ecfcb0413510ee0119d2c8b2d70d05ac9a842fe1 # vks-terminal-vcfa v0.13.1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
