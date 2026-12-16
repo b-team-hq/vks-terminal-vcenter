@@ -364,6 +364,10 @@ const (
 // install or an upgrade, 10 seconds apart: an ERROR in the first moments can pass by itself.
 const errorTries = 6
 
+// beginTries is how often, 2 seconds apart, the service is read after an install of the version
+// the Supervisor has already, before a report of CONFIGURED is taken for the install's end.
+const beginTries = 15
+
 // What vCenter says when it refuses an install because it is not ready for the service yet ("Failed
 // to create Supervisor Service (...) version (...) on cluster (...). The service account is not
 // ready. Please try again later."), and how often the install is tried again then, 10 seconds apart.
@@ -478,16 +482,47 @@ func serviceMessages(service any) string {
 // waitConfigured waits until the Supervisor has configured the service at this version.
 func (in *installer) waitConfigured(ctx context.Context) error {
 	in.con.Info("Waiting for the Supervisor to configure the service")
+	if in.again {
+		// Given the version it has, vCenter goes on reporting the service CONFIGURED for some
+		// seconds before it begins: a lab's did. That report is from before this install, so the
+		// wait first gives vCenter time to begin.
+		in.con.Note("The Supervisor has this version already: vCenter takes a moment to begin with it again, so this waits %d s at most for that", beginTries*2)
+		for range beginTries {
+			status, _, _, err := in.serviceState(ctx)
+			if err != nil {
+				return err
+			}
+			if status != "CONFIGURED" {
+				break
+			}
+			in.wait(2 * time.Second)
+		}
+	}
+	return in.untilConfigured(ctx)
+}
+
+// serviceState is what vCenter reports of the service on the Supervisor: its status, the version
+// it has, and vCenter's messages about it in one line.
+func (in *installer) serviceState(ctx context.Context) (status, version, notes string, err error) {
+	answer, err := in.vc.API(ctx, http.MethodGet, in.servicePath(), nil)
+	if err != nil {
+		return "", "", "", err
+	}
+	value, _ := doc.Parse(answer.Body)
+	return doc.Text(doc.At(value, "config_status")), doc.Text(doc.At(value, "current_version")), serviceMessages(value), nil
+}
+
+// untilConfigured reads the service until vCenter reports it CONFIGURED at this release's version,
+// 15 minutes at most.
+func (in *installer) untilConfigured(ctx context.Context) error {
 	state, notes, inError := "", "", 0
 	for range 90 {
-		answer, err := in.vc.API(ctx, http.MethodGet, in.servicePath(), nil)
+		status, version, said, err := in.serviceState(ctx)
 		if err != nil {
 			return err
 		}
-		value, _ := doc.Parse(answer.Body)
-		status := doc.Text(doc.At(value, "config_status"))
-		state = strings.TrimSpace(status + " " + doc.Text(doc.At(value, "current_version")))
-		if notes = serviceMessages(value); notes != "" {
+		state = strings.TrimSpace(status + " " + version)
+		if notes = said; notes != "" {
 			notes = ": " + notes
 		}
 		switch {

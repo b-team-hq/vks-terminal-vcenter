@@ -27,7 +27,10 @@ An install waits where vCenter needs time: up to 15 minutes for the Supervisor t
 service; while vCenter still checks a new version's signature; for up to 10 minutes while it still
 deletes the vSphere Namespace the service had before, as it does straight after a `--remove`; for
 up to 5 minutes while it is not ready for a service it was just given; and for a minute if it
-reports a service just installed in ERROR, which can pass.
+reports a service just installed in ERROR, which can pass. Given the version the Supervisor has
+already, vCenter goes on reporting the service configured for some seconds before it begins: such
+an install gives it half a minute to begin, so that it does not take that report for the end. And
+the inventory an install ends with waits while vCenter is configuring the service once more.
 
 ## Build it
 

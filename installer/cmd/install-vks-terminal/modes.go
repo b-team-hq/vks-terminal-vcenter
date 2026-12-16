@@ -44,6 +44,7 @@ func (in *installer) install(ctx context.Context) error {
 		return fmt.Errorf("Supervisor %s has %s %s, newer than this release's %s (a pre-release, such as 1.2.0-rc.1, is older than 1.2.0). "+
 			"Nothing changed: remove it first to go back to an older version.", in.sup.Name, product, current, in.serviceVersion)
 	}
+	in.again = current == in.serviceVersion
 	if record.OK() {
 		if err := in.keepSettings(record); err != nil {
 			return err

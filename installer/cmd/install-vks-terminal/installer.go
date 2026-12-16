@@ -46,6 +46,7 @@ type installer struct {
 	mu         sync.Mutex
 	unfinished string
 	pending    string
+	again      bool // this install applies the version the Supervisor has already
 
 	// The Supervisor Service file to install, and the version of the service in it.
 	pkg            []byte

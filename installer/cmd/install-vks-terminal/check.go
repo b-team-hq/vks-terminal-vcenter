@@ -77,6 +77,13 @@ func (in *installer) checkInstall(ctx context.Context, before *inventory) error 
 		return fmt.Errorf("installed, but the check of what is there did not finish: %v. --status runs it again.", err)
 	}
 	in.con.Info("Checking what is there against what an install makes")
+	// vCenter can configure a service once more, for a few seconds, after it has reported it
+	// configured: a lab's did. That is the install still ending and not a difference, so the check
+	// waits for it. What it ends in is read below, and held against what an install makes.
+	if status, _, _, err := in.serviceState(ctx); err == nil && status == "CONFIGURING" {
+		in.con.Note("vCenter is configuring the service again: waiting for that to end")
+		_ = in.untilConfigured(ctx)
+	}
 	var differs []string
 	differ := func(format string, args ...any) { differs = append(differs, fmt.Sprintf(format, args...)) }
 
