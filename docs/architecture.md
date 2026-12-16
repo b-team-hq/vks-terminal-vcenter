@@ -305,6 +305,17 @@ sets so that a change makes a new pod); and the Deployment's status shows that p
 none from before left. Only then does it look for the server and register the plugin. An install
 that changes nothing finds all of that at once.
 
+The privilege, the idle sign-out and the toolbox image are sent only if an option gives them or an
+upgrade keeps them. One that is not sent, as after `--reset-settings`, has to be the package's
+default in that ConfigMap: until the Supervisor has taken the install up, the server still runs
+with the setting from before, and its ConfigMap, its Deployment and its pod all agree with one
+another. The default is read from the Supervisor Service file that vCenter has for the version
+(the `KEY: VALUE` line of the settings file the Package carries). That is this run's file only if
+this run added the version: vCenter keeps the file a version was first added with, so a later run
+with another `--registry`, or with another build of the same version, installs that first file. If
+vCenter does not give the file, or the file gives no such line, the setting is not held against
+anything.
+
 `--remove` decides by what it read, and deletes by what was agreed to. It reads what its question
 says before it asks: whether the service is installed here and on another Supervisor, the plugin's
 registration, the service in vCenter, and the users' toolbox pods. If one of those cannot be read,

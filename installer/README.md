@@ -32,8 +32,10 @@ configured is not the end: given the version the Supervisor has already, vCenter
 that for some seconds before it begins. So an install then waits, up to 15 minutes, until the
 Supervisor runs the server with the settings it sent: the server's settings hold them, the server's
 Deployment makes its pods for exactly those settings, and that pod is available with none from
-before left. An install that changes nothing finds that at once. And the inventory an install ends
-with waits while vCenter is configuring the service once more.
+before left. A setting that the install did not send, as after `--reset-settings`, has to be the
+default of the Supervisor Service file that vCenter has for the version. An install that changes
+nothing finds that at once. And the inventory an install ends with waits while vCenter is
+configuring the service once more.
 
 Each wait is limited by its number of tries and by the time they add up to, so a vCenter that is
 slow to answer does not stretch it. A state that vCenter refuses this user (HTTP 401 or 403) ends a

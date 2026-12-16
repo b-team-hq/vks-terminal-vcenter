@@ -47,9 +47,12 @@ type installer struct {
 	unfinished string
 	pending    string
 
-	// The Supervisor Service file to install, and the version of the service in it.
+	// The Supervisor Service file to install, and the version of the service in it; and the file
+	// that vCenter has for that version, which is what the Supervisor installs: this run's if it
+	// added the version, the one that was there if not, and nothing if that one could not be read.
 	pkg            []byte
 	serviceVersion string
+	catalog        []byte
 
 	vc          *vsphere.Client
 	supervisors []vsphere.Supervisor // all of vCenter's

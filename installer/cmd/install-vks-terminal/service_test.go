@@ -131,7 +131,64 @@ func TestPackageDefault(t *testing.T) {
 			t.Errorf("%s: %q, want %q", key, got, want)
 		}
 	}
+	// The settings file as a release's Package carries it: the defaults that the Supervisor uses.
+	in.pkg = []byte(packageSettings)
+	for key, want := range map[string]string{
+		"requiredPrivilege":  "Namespaces.Manage",
+		"idleSignOutMinutes": "60",
+		"toolboxImage":       "ghcr.io/b-team-hq/vks-terminal/vks-terminal@sha256:" + strings.Repeat("2", 64),
+		"namespace":          "",
+		"vcenter":            "",
+		"host":               "",
+	} {
+		if got := in.packageDefault(key); got != want {
+			t.Errorf("%s in a release's settings file: %q, want %q", key, got, want)
+		}
+	}
+	// What is after the value is not part of it, and what is not a value is none.
+	for line, want := range map[string]string{
+		"key: value":              "value",
+		"    key:   value  ":      "value",
+		"key: value\r":            "value",
+		"key: value #! why":       "value",
+		"key: 60 # minutes":       "60",
+		`key: "a #b"`:             "a #b",
+		"key: 'a'":                "a",
+		"key: #@ data.values.key": "",
+		"key: # nothing":          "",
+		"key:":                    "",
+		"other: value":            "",
+	} {
+		in.pkg = []byte("first: line\n" + line + "\nkey: later\n")
+		if strings.HasPrefix(line, "other") {
+			in.pkg = []byte(line + "\n")
+		}
+		if got := in.packageDefault("key"); got != want {
+			t.Errorf("%q: %q, want %q", line, got, want)
+		}
+	}
 }
+
+// packageSettings is the settings file of a release's Supervisor Service file, as the Package
+// carries it: inline, as it is in the repository, with the defaults that the Supervisor uses.
+const packageSettings = `      fetch:
+        - inline:
+            paths:
+              config/values.yaml: |
+                #@data/values-schema
+                ---
+                #@schema/validation min_len=1
+                namespace: ""
+                vcenter:
+                  #@schema/desc "vCenter's name, as its certificate gives it"
+                  host: ""
+                #@schema/desc "The vCenter privilege, on the root folder, that users need to open a terminal"
+                requiredPrivilege: Namespaces.Manage
+                #@schema/validation min=0, max=600
+                idleSignOutMinutes: 60
+                #@schema/desc "The image of the users' toolbox pods: a VKS Terminal toolbox image, by digest"
+                toolboxImage: ghcr.io/b-team-hq/vks-terminal/vks-terminal@sha256:2222222222222222222222222222222222222222222222222222222222222222
+`
 
 func TestLoadPackage(t *testing.T) {
 	folder := t.TempDir()

@@ -183,12 +183,26 @@ func field(line string, n int) string {
 	return ""
 }
 
-// packageDefault is the default of a top-level setting in the Supervisor Service file.
-func (in *installer) packageDefault(key string) string {
+// packageDefault is the default of a top-level setting in the Supervisor Service file: the value
+// on the first line that gives the setting one, as the settings file that the Package carries
+// does ("KEY: VALUE"), without blanks or a comment after it. Nothing if the file has no such line,
+// or if what follows the key is not a value: a comment, or what a template works out.
+func (in *installer) packageDefault(key string) string { return defaultIn(in.pkg, key) }
+
+// defaultIn is packageDefault for the text of a Supervisor Service file.
+func defaultIn(file []byte, key string) string {
 	start := regexp.MustCompile(`^ *` + regexp.QuoteMeta(key) + `: *`)
-	for _, line := range strings.Split(string(in.pkg), "\n") {
+	for _, line := range strings.Split(string(file), "\n") {
 		if at := start.FindStringIndex(line); at != nil {
-			return unquote(line[at[1]:])
+			value := strings.TrimSpace(line[at[1]:])
+			if !strings.HasPrefix(value, `"`) && !strings.HasPrefix(value, `'`) {
+				value, _, _ = strings.Cut(value, " #")
+				value = strings.TrimSpace(value)
+			}
+			if strings.HasPrefix(value, "#") {
+				return ""
+			}
+			return unquote(value)
 		}
 	}
 	return ""
@@ -251,6 +265,7 @@ func (in *installer) addService(ctx context.Context) error {
 		if !added.OK() {
 			return fmt.Errorf("vCenter refused the service: %s", added.Why())
 		}
+		in.catalog = in.pkg
 		return nil
 	}
 	if err := in.activate(ctx, catalogPath, "the service", service); err != nil {
@@ -264,6 +279,8 @@ func (in *installer) addService(ctx context.Context) error {
 	switch {
 	case has.OK():
 		in.con.Note("vCenter has version %s of the service", v)
+		// The Supervisor installs the file vCenter has for the version, whatever this run was given.
+		in.catalog = versionFile(has)
 		return in.activate(ctx, at, "version "+v+" of the service", has)
 	case has.Code != http.StatusNotFound:
 		// Not known to be missing: adding it again is not what an answer like this asks for.
@@ -278,7 +295,21 @@ func (in *installer) addService(ctx context.Context) error {
 	if !added.OK() {
 		return fmt.Errorf("vCenter refused the version: %s", added.Why())
 	}
+	in.catalog = in.pkg
 	return nil
+}
+
+// versionFile is the Supervisor Service file that vCenter has for a version of the service, from
+// its answer about that version (content, base64): nothing if the answer does not give one that
+// can be read.
+func versionFile(record vsphere.Answer) []byte {
+	value, _ := doc.Parse(record.Body)
+	content, _ := doc.At(value, "content").(string)
+	file, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(content), ""))
+	if err != nil || len(file) == 0 {
+		return nil
+	}
+	return file
 }
 
 // activate activates the service, or a version of it (what), at path in vCenter, if record, which
@@ -696,9 +727,10 @@ const settingsAnnotation = "vks-terminal-vcenter.b-team-hq.github.io/settings"
 
 // applied is whether the Supervisor runs the server with the settings this install sent. vCenter's
 // report of CONFIGURED does not say so by itself. What does is what the Supervisor has: the
-// server's settings, as the package rendered them from what vCenter was sent; a Deployment whose
-// pods are made for exactly those settings; and those pods there and available, with none of
-// another making left.
+// server's settings, as the package rendered them from what vCenter was sent, with the package's
+// defaults for the settings an install can give and this one did not; a Deployment whose pods are
+// made for exactly those settings; and those pods there and available, with none of another making
+// left.
 //
 // unmet is what is not so, and empty if everything is; lasting is whether asking again cannot
 // help, as when the Supervisor refuses this user the answer.
@@ -734,6 +766,24 @@ func (in *installer) applied(ctx context.Context) (unmet string, lasting bool) {
 	if differs := covers(sent, has, ""); differs != "" {
 		return "the server's settings are not this install's yet: " + differs, false
 	}
+	// A setting that this install did not send is the package's default once the Supervisor has
+	// taken the install up. Until then the server can still run with the one from before, as after
+	// --reset-settings: so the default is held against what the server has too. It is the one in
+	// the Supervisor Service file that vCenter has for this version, which is this run's only if
+	// this run added the version; one that cannot be read there is not held against anything.
+	for _, key := range optionalSettings {
+		d := defaultIn(in.catalog, key)
+		if doc.At(sent, key) != nil || d == "" {
+			continue
+		}
+		switch want, got, same, plain := held(d, doc.At(has, key)); {
+		case same:
+		case !plain:
+			return "the server's settings are not this install's yet: " + key + " is not this version's default, which this install leaves it at", false
+		default:
+			return fmt.Sprintf("the server's settings are not this install's yet: %s is %s, not this version's default, %s", key, orNone(got), orNone(want)), false
+		}
+	}
 	deployment, unmet, lasting := read("/apis/apps/v1/namespaces/"+in.ns+"/deployments/"+serviceName, "the server's Deployment")
 	if unmet != "" {
 		return unmet, lasting
@@ -764,8 +814,9 @@ func (in *installer) applied(ctx context.Context) (unmet string, lasting bool) {
 
 // covers is whether has holds everything that sent does, with the same values: it gives the first
 // setting that it does not, with what it holds instead, and nothing if it holds them all. What the
-// package adds by itself, such as its defaults, is not held against anything. A setting that was
-// sent empty is one that may be missing.
+// package adds by itself, such as its defaults, is not held against anything here: applied holds
+// the defaults of optionalSettings against it. A setting that was sent empty is one that may be
+// missing.
 func covers(sent, has any, at string) (differs string) {
 	if object, isObject := sent.(map[string]any); isObject {
 		keys := make([]string, 0, len(object))
@@ -784,6 +835,25 @@ func covers(sent, has any, at string) (differs string) {
 		}
 		return ""
 	}
+	switch want, got, same, plain := held(sent, has); {
+	case same:
+		return ""
+	case !plain:
+		return at + " is not what this install sent"
+	default:
+		return fmt.Sprintf("%s is %s, not %s", at, orNone(got), orNone(want))
+	}
+}
+
+// optionalSettings are the settings that an install sends only if an option gives them, or if it
+// keeps them from the last install: without them the package uses its defaults.
+var optionalSettings = []string{"idleSignOutMinutes", "requiredPrivilege", "toolboxImage"}
+
+// held is one setting, as it should be, against what the server has for it: whether they are the
+// same, and both as text for a message. plain is whether they can be said in one: neither is long,
+// or of several lines, or something other than a text or a number. A setting that should be empty
+// is one that may be missing.
+func held(should, has any) (want, got string, same, plain bool) {
 	said := func(v any) (string, bool) {
 		switch v := v.(type) {
 		case nil:
@@ -795,15 +865,11 @@ func covers(sent, has any, at string) (differs string) {
 		}
 		return "", false
 	}
-	want, _ := said(sent)
-	got, plain := said(has)
-	switch {
-	case plain && got == want:
-		return ""
-	case !plain || len(want) > 80 || len(got) > 80 || strings.ContainsFunc(want+got, controlOrLine):
-		return at + " is not what this install sent"
-	}
-	return fmt.Sprintf("%s is %s, not %s", at, orNone(got), orNone(want))
+	want, _ = said(should)
+	got, plain = said(has)
+	same = plain && got == want
+	plain = plain && len(want) <= 80 && len(got) <= 80 && !strings.ContainsFunc(want+got, controlOrLine)
+	return want, got, same, plain
 }
 
 // waitApplied waits until the Supervisor runs the server with the settings this install sent, 15

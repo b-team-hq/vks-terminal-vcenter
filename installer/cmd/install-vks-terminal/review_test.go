@@ -492,6 +492,45 @@ func TestReviewDeactivatedCatalog(t *testing.T) {
 	}
 }
 
+// The Supervisor installs the file that vCenter has for a version: this run's only if this run
+// added the version. That file is the one whose defaults an install is held against.
+func TestCatalogFile(t *testing.T) {
+	mine, theirs := "refName: mine\nidleSignOutMinutes: 60\n", "refName: theirs\nidleSignOutMinutes: 15\n"
+	encoded := base64.StdEncoding.EncodeToString([]byte(theirs))
+	for name, c := range map[string]struct {
+		service, version string // vCenter's answers about the service and about the version: "404" if it has none
+		want             string
+	}{
+		"no service: this run adds it":   {"404", "404", mine},
+		"no version: this run adds it":   {`{"state":"ACTIVATED"}`, "404", mine},
+		"a version that was there":       {`{"state":"ACTIVATED"}`, `{"state":"ACTIVATED","content":"` + encoded + `"}`, theirs},
+		"its content in lines":           {`{"state":"ACTIVATED"}`, `{"state":"ACTIVATED","content":"` + encoded[:20] + `\n` + encoded[20:] + `\n"}`, theirs},
+		"a version with no content":      {`{"state":"ACTIVATED"}`, `{"state":"ACTIVATED"}`, ""},
+		"content that is not base64":     {`{"state":"ACTIVATED"}`, `{"state":"ACTIVATED","content":"refName: theirs"}`, ""},
+		"content that is something else": {`{"state":"ACTIVATED"}`, `{"state":"ACTIVATED","content":{"a":1}}`, ""},
+	} {
+		var sent asked
+		con, _ := quiet()
+		in := &installer{con: con, pkg: []byte(mine), serviceVersion: "0.5.0", catalog: []byte("from another run")}
+		in.vc = &vsphere.Client{Host: "vc.invalid", Wait: func(time.Duration) {}, HTTP: sent.to(func(method, path, body string) (int, string) {
+			answer := c.service
+			switch {
+			case method != http.MethodGet:
+				return 204, ``
+			case strings.HasSuffix(path, "/versions/0.5.0"):
+				answer = c.version
+			}
+			if answer == "404" {
+				return 404, `{}`
+			}
+			return 200, answer
+		})}
+		if err := in.addService(context.Background()); err != nil || string(in.catalog) != c.want {
+			t.Errorf("%s: the file is %q and the error %v; want %q\n  %s", name, in.catalog, err, c.want, strings.Join(sent, "\n  "))
+		}
+	}
+}
+
 // The service goes from vCenter only if every version it has can be read: one that is not shown
 // would be left, and the service with it.
 func TestDeleteFromCatalog(t *testing.T) {
@@ -677,6 +716,57 @@ func TestApplied(t *testing.T) {
 	in.kube = (&running{before, before, 3, 3, 1, 1, 1, 0}).kube()
 	if unmet, _ := in.applied(context.Background()); unmet != "" {
 		t.Errorf("an install that gives no idle sign-out, on a server with the default: %s", unmet)
+	}
+}
+
+// An install that does not send a setting leaves it at the package's default. Until the Supervisor
+// has taken the install up, the server still runs with the setting from before, its settings and
+// its pods all in step with one another: as after --reset-settings, which sends nothing of what was
+// set. That is not this install's settings yet.
+func TestAppliedDefaults(t *testing.T) {
+	con, _ := quiet()
+	image, other := "registry.example.com/vks-terminal@sha256:"+strings.Repeat("0", 64), "registry.example.com/vks-terminal@sha256:"+strings.Repeat("1", 64)
+	in := &installer{o: &options{vcenter: "vc.example.com"}, con: con, ns: testNS, trusted: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+		sup: vsphere.Supervisor{ID: "s1", Name: "East", Endpoint: "192.0.2.1"}, wait: func(time.Duration) {}}
+	file := []byte("              config/values.yaml: |\n                requiredPrivilege: Namespaces.Manage\n                idleSignOutMinutes: 60\n                toolboxImage: " + image + "\n")
+	// server is a server that runs with these settings, as the package writes them: its pods are
+	// made for them, and there.
+	server := func(idle int, privilege, toolbox string) *kube.Client {
+		t.Helper()
+		sent, err := in.serviceValues()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var values map[string]any
+		if err := json.Unmarshal(sent, &values); err != nil {
+			t.Fatal(err)
+		}
+		values["namespace"], values["idleSignOutMinutes"], values["requiredPrivilege"], values["toolboxImage"] = testNS, idle, privilege, toolbox
+		text, _ := json.Marshal(values)
+		return (&running{string(text), string(text), 3, 3, 1, 1, 1, 0}).kube()
+	}
+	// The defaults are those of the file vCenter has for the version, not of this run's: the
+	// Supervisor installs vCenter's.
+	in.pkg = []byte("idleSignOutMinutes: 15\nrequiredPrivilege: Other.Privilege\ntoolboxImage: " + other + "\n")
+	for name, c := range map[string]struct {
+		idle  string // --idle-sign-out, if this install gives it
+		file  []byte // the Supervisor Service file that vCenter has for the version
+		kube  *kube.Client
+		unmet string
+	}{
+		"the defaults, running":             {"", file, server(60, "Namespaces.Manage", image), ""},
+		"the idle sign-out from before":     {"", file, server(61, "Namespaces.Manage", image), "the server's settings are not this install's yet: idleSignOutMinutes is 61, not this version's default, 60"},
+		"the privilege from before":         {"", file, server(60, "System.View", image), "the server's settings are not this install's yet: requiredPrivilege is System.View, not this version's default, Namespaces.Manage"},
+		"the toolbox image from before":     {"", file, server(60, "Namespaces.Manage", other), "the server's settings are not this install's yet: toolboxImage is not this version's default, which this install leaves it at"},
+		"a setting given: it, running":      {"61", file, server(61, "Namespaces.Manage", image), ""},
+		"a setting given: the default runs": {"61", file, server(60, "Namespaces.Manage", image), "the server's settings are not this install's yet: idleSignOutMinutes is 60, not 61"},
+		"a file whose defaults are unread":  {"", []byte("requiredPrivilege:\n  default: Namespaces.Manage\n"), server(61, "System.View", other), ""},
+		"a version whose file is unread":    {"", nil, server(61, "System.View", other), ""},
+	} {
+		in.o.idle, in.catalog, in.kube = c.idle, c.file, c.kube
+		if unmet, lasting := in.applied(context.Background()); unmet != c.unmet || lasting {
+			t.Errorf("%s: %q (lasting: %t), want %q", name, unmet, lasting, c.unmet)
+		}
 	}
 }
 
