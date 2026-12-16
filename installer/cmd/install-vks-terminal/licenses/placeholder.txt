@@ -1,0 +1,1 @@
+The build puts the licences here (the Makefile).

@@ -13,9 +13,8 @@ VKS Terminal for vCenter has three parts at run time:
   [VKS Terminal](https://github.com/b-team-hq/vks-terminal-vcfa) toolbox image, in the service's
   vSphere Namespace. The user's shell runs there.
 
-The installer, [`install-vks-terminal`](../README.md#what-the-installer-does) (or
-`install-vks-terminal.ps1` on Windows), installs the service and registers the plugin with
-vCenter's ExtensionManager.
+The installer, [`install-vks-terminal`](../README.md#what-the-installer-does), installs the
+service and registers the plugin with vCenter's ExtensionManager.
 
 ```text
 browser ──▶ vCenter (vSphere Client, plugin proxy) ──▶ server :443 ──▶ vCenter APIs (who is this?)
@@ -263,25 +262,102 @@ whole:
 | vCenter | the Supervisor Service and each of its versions | the installer | its ID, `vks-terminal-vcenter.b-team-hq.github.io` |
 | vCenter | the service installed on a Supervisor | the installer | the ID, on each Supervisor |
 | The Supervisor | the service's vSphere Namespace | the Supervisor, when it installs the service | the label `appplatform.vmware.com/serviceId` |
-| The vSphere Namespace | the package's objects (Deployment, Service, ServiceAccount, Role, RoleBinding, settings ConfigMap) and what Kubernetes makes for them (ReplicaSet, the server's pod, Endpoints, EndpointSlice) | the Supervisor, from the package | the label `app.kubernetes.io/part-of: vks-terminal-vcenter`, or a name that is or starts with `vks-terminal-vcenter` |
-| The vSphere Namespace | the TLS Secret, the certificate ConfigMap and the users' toolbox pods | the server | the same |
+| The vSphere Namespace | the package's objects (Deployment, Service, ServiceAccount, Role, RoleBinding, settings ConfigMap) | the Supervisor, from the package | its type and its name, which an install gives it: `vks-terminal-vcenter`, and `vks-terminal-vcenter-settings` |
+| The vSphere Namespace | what Kubernetes makes for them (ReplicaSet, the server's pod, Endpoints, EndpointSlice) | Kubernetes | its owner reference: to the Deployment or the Service `vks-terminal-vcenter` by name, or by UID to an object that is VKS Terminal's (the server's pod is its ReplicaSet's); the Endpoints by the Service's name |
+| The vSphere Namespace | the TLS Secret and the certificate ConfigMap | the server | its type and its name: `vks-terminal-vcenter-tls`, `vks-terminal-vcenter-certificate` |
+| The vSphere Namespace | the users' toolbox pods | the server | the label `app.kubernetes.io/name: vks-terminal-vcenter-toolbox` with the annotation that names its user, as the server finds them itself |
+| The vSphere Namespace | a Package for each version of the service that vCenter has | vCenter | its type, `packages.data.packaging.carvel.dev` (or `packagemetadatas`), and a name that starts with the service's ID |
 
 `--status` shows all of it: whether each Supervisor has the service, the service and its versions in
 vCenter, the plugin, and every object in the vSphere Namespace, of every type the Supervisor's API
-can list there (its API discovery), sorted into VKS Terminal's and the rest. Events are left out:
-they are a record, and expire. A type that cannot be listed is named, never taken to be empty.
+can list there (its API discovery), sorted into VKS Terminal's, vCenter's own for the service, and
+the rest. Events are left out: they are a record, and expire. A type that cannot be listed is named,
+never taken to be empty: that holds for an answer that is not a list of objects with names too,
+whatever its HTTP status.
 
-`--remove` deletes what is VKS Terminal's, then reads it all again. It says "Removed" only when:
+An object is VKS Terminal's only if something shows that it is: one of the rows above. An object
+that only has the label `app.kubernetes.io/part-of: vks-terminal-vcenter`, or a name that starts
+with `vks-terminal-vcenter`, is not shown to be: anyone who can write to the vSphere Namespace can
+give an object those. Such objects are listed apart ("Not shown to be VKS Terminal for vCenter's"),
+not counted as VKS Terminal's, and never deleted by the installer; if one is yours to delete, delete
+it by hand.
+
+An install ends with the same inventory, held against what an install makes: the service
+`CONFIGURED` at the installed version on the Supervisor, that version in vCenter, the plugin
+registered at that version and at the server's address, and in the vSphere Namespace each object of
+the table above that has a name of its own, with a pod of the server, and the server running with
+the settings this install sent (below). It lists VKS Terminal's objects and vCenter's, counts the
+rest, says what is new and what is gone since before the run, and lists apart what only has a
+label or a name like VKS Terminal's. If something an install makes is not there, or a type
+that VKS Terminal makes cannot be listed, the install exits 1, with the service installed and what
+differs listed: what `--remove` later removes is what this inventory finds, so an install that
+cannot be read whole says so at once. An install signs in to the Supervisor before it changes
+anything, for the inventory of what was there before; a vSphere Namespace that the Supervisor is
+still deleting then is the one a removed service had, and is not held against the new one.
+
+vCenter's report that the service is `CONFIGURED` does not say that an install's settings are in
+place: given the version the Supervisor has, vCenter goes on reporting it for some seconds before
+it begins, and everything an install makes is there from before. So an install waits, 15 minutes at
+most, for what the Supervisor has: the ConfigMap `vks-terminal-vcenter-settings` holds every
+setting the install sent; the Deployment's pod template carries the SHA-256 of exactly those
+settings (the annotation `vks-terminal-vcenter.b-team-hq.github.io/settings`, which the package
+sets so that a change makes a new pod); and the Deployment's status shows that pod available, with
+none from before left. Only then does it look for the server and register the plugin. An install
+that changes nothing finds all of that at once.
+
+The privilege, the idle sign-out and the toolbox image are sent only if an option gives them or an
+upgrade keeps them. One that is not sent, as after `--reset-settings`, has to be the package's
+default in that ConfigMap: until the Supervisor has taken the install up, the server still runs
+with the setting from before, and its ConfigMap, its Deployment and its pod all agree with one
+another. The default is read from the Supervisor Service file that vCenter has for the version
+(the `KEY: VALUE` line of the settings file the Package carries). That is this run's file only if
+this run added the version: vCenter keeps the file a version was first added with, so a later run
+with another `--registry`, or with another build of the same version, installs that first file. If
+vCenter does not give the file, or the file gives no such line, the setting is not held against
+anything.
+
+`--remove` decides by what it read, and deletes by what was agreed to. It reads what its question
+says before it asks: whether the service is installed here and on another Supervisor, the plugin's
+registration, the service in vCenter, and the users' toolbox pods. If one of those cannot be read,
+it stops with nothing changed: what is not read is not known to be absent. Its question names the
+Supervisor and vCenter, what it will do, and what that costs: every user's running toolbox work
+and the files in their toolboxes, with how many toolbox pods there are now, and that the Supervisor
+may delete the service's whole vSphere Namespace with anything else that is in it. A run that
+finds nothing to remove asks nothing and deletes nothing: it only checks.
+
+Once the service is uninstalled,
+the Supervisor deletes the service's vSphere Namespace, with everything in it: it starts a while
+after vCenter says that the service is gone, and takes a minute or more. What is in the vSphere
+Namespace until then says nothing about what will be left, so `--remove` waits: a minute for the
+deletion to start, and ten for it to end. Where the Supervisor keeps the vSphere Namespace, a sweep
+of every type shows what is VKS Terminal's in it, and that is deleted, each object by its UID: a
+delete that names the UID deletes the object that was read, and the Supervisor refuses it (HTTP
+409) if another object has the name by then. Each object is asked for once; from then on it is only
+read, until it is gone. A user's toolbox pod made while the remove runs goes too, as the question
+says. Anything else that a second sweep finds was not read and not asked about: it is listed, for
+the next run to ask about, and not deleted. `--remove` says "Removed" only when:
 
 - no Supervisor has the service, and vCenter has neither the plugin nor (unless `--keep-service`)
   the service: each read by its ID or key, where only "not found" counts;
-- a sweep of every type in the vSphere Namespace finds nothing of VKS Terminal's, and every type
-  VKS Terminal makes could be listed.
+- the Supervisor no longer has the vSphere Namespace; or, where it keeps it (or does not say), a
+  sweep of every type in it finds nothing of VKS Terminal's, and every type VKS Terminal makes
+  could be listed.
 
 Otherwise it lists what is left, and why, and exits 1; running it again picks up where it stopped.
+A vSphere Namespace that the Supervisor is still deleting after the ten minutes is listed too.
 It never deletes what is not VKS Terminal's: the Supervisor's own objects in the namespace, and
-anything someone else put there, are shown and left alone. The Supervisor keeps the vSphere
-Namespace itself.
+anything someone else put there, are shown and left alone. So are the Packages that vCenter makes
+there for the service: the Supervisor does not let the vSphere administrator delete them, and they
+go with the vSphere Namespace.
+
+vCenter installs the service again only once it has finished with the vSphere Namespace the service
+had before, which is some minutes after `--remove` has ended, and later than the Supervisor stops
+showing it ("The namespace ... is in terminating status"). An install in that time waits, trying
+again every 10 seconds, for ten minutes at most. A vCenter that was given the service only a moment
+ago can also refuse to install it yet ("The service account is not ready. Please try again later."):
+the install tries again every 10 seconds then too, for five minutes at most. And vCenter can report
+a service it was just given in `ERROR` for a moment, before the Supervisor has taken it up: the
+install waits a minute for that to pass, and fails only on an `ERROR` that stays.
 
 Out of its reach, and so not checked: a Supervisor or cluster token a user copied out of their
 toolbox before it was deleted (each lasts at most ten hours, and is otherwise only in the server's

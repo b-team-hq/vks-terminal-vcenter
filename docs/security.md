@@ -87,28 +87,45 @@ service account for the exec, not the user, so the server logs every upload by u
 
 ## The installer
 
-`install-vks-terminal` signs in as a vCenter administrator. It reads the password without echo, or
-from `VSPHERE_PASSWORD`, which it removes from its environment at once, and gives it to curl
-through a pipe or a file descriptor: never on a command line or in a file. Session IDs stay in
-variables, and it signs its vCenter sessions out when it exits, however it exits (a `kill -9` or a
-crash leaves them to expire). The Supervisor has no documented way to end the session the installer
-signs in to it with: that session expires on its own, after hours, so run the installer only on a
-machine you trust.
+`install-vks-terminal` signs in as a vCenter administrator. It reads the password on the terminal,
+without showing it, or from `VSPHERE_PASSWORD`, which it removes from its environment at once. It
+makes its requests itself and starts no other program, so the password and the session IDs stay in
+its memory: never on a command line or in a file. It signs its vCenter sessions out when it ends,
+however it ends, Ctrl-C included (a `kill -9` or a crash leaves them to expire). The Supervisor has
+no documented way to end the session the installer signs in to it with: that session expires on
+its own, after hours, so run the installer only on a machine you trust.
 
-Piped from curl, it runs as one function called on its last line, so a download cut short runs
-nothing, and it reads its questions from the terminal, not from the pipe. It changes nothing until
-you answer yes to what it is about to do; `--yes` answers that for unattended runs. To read it
-before running it, download `install-vks-terminal` from the release and run that file instead.
+It asks its questions on the terminal, never on its standard input, and changes nothing until you
+answer yes to what it is about to do; `--yes` answers that for unattended runs. Where there is no
+terminal it asks nothing, and says what to pass instead. `VSPHERE_PASSWORD`, if you set it, is in
+your shell's session, which is yours: set it only in a session you close, or let the installer ask.
+An empty answer to "which Supervisor" names none: a run is about one Supervisor, and `--yes` does
+not choose it.
 
-`install-vks-terminal.ps1`, for Windows, asks the same questions and makes the same checks in
-PowerShell. It reads the password with `Read-Host -AsSecureString`, or from `VSPHERE_PASSWORD`, and
-makes its requests with .NET in its own process, starting no other program, so the password and
-session IDs stay in memory: never on a command line or in a file. Piped to `iex`, it runs in a
-script block of its own: a download cut short does not parse, so nothing runs, and it leaves no
-variables in your session. `VSPHERE_PASSWORD`, if you set it, is in that session, which is yours:
-set it only in a session you close, or let the installer ask.
+`--remove` deletes data: every user's toolbox pod, with the files in it, and the Supervisor then
+deletes the service's vSphere Namespace with anything else that is in it. Its question says so
+before anything is deleted, and it is read first: a toolbox list, a plugin registration or a
+service record that cannot be read stops the run with nothing changed. In a vSphere Namespace that
+the Supervisor keeps, the installer deletes only what is shown to be VKS Terminal's, by an
+install's own type and name, an owner reference, or a toolbox pod's label and user, and each object
+by its UID, so never another object that has the name by then. A label or a name like VKS
+Terminal's is not enough: anyone who can write to the vSphere Namespace can set those, so such an
+object is listed and left
+([what it makes and removes](architecture.md#what-the-installer-makes-and-removes)).
 
-It verifies every TLS connection, and downloads only over HTTPS, redirects included:
+The file `--files DIR` gives is held against this product before vCenter is given it: vCenter makes
+whatever service a file names, so a file with another service's Package, a second Package, or any
+other kind of object is refused.
+
+It is one program for each system, built from [installer](../installer/README.md) with Go's
+standard library and nothing else. It is the same on macOS, Linux and Windows: the same options,
+questions and checks. It is not signed with an Apple or a Microsoft certificate; what says that a
+file is the release's is [below](#building-and-releasing).
+
+It verifies every TLS connection, and downloads only over HTTPS, redirects included. It connects
+through the proxy that `HTTPS_PROXY` names, if one is set and `NO_PROXY` does not except the host:
+the proxy then resolves the names, and `--resolve` applies only to hosts the installer connects to
+itself. What it verifies is the same:
 
 - vCenter with this machine's CAs, or `--ca`. Otherwise it reads vCenter's CA list
   (`/certs/download.zip`, which needs no login) without verifying it, finds the root CA that
@@ -116,8 +133,7 @@ It verifies every TLS connection, and downloads only over HTTPS, redirects inclu
   fingerprint. `--yes` does not answer that question.
 - The Supervisor with vCenter's trusted root certificates, read from vCenter's API once vCenter is
   verified.
-- The server by pinning the key of the certificate the server published in its vSphere Namespace
-  (the PowerShell installer pins the whole certificate).
+- The server by pinning the key of the certificate the server published in its vSphere Namespace.
   It finds that vSphere Namespace in vCenter's record of the installed service and checks the
   Supervisor labels it as the service's, rather than trusting a name.
 
@@ -126,7 +142,7 @@ applies on the Supervisor is the release's `supervisor-service.yaml`, which name
 by digest. The installer downloads it from its own release and checks it against that release's
 `SHA256SUMS`: both come from GitHub, so the check catches a damaged download, not a changed
 release. Trusting a release is trusting GitHub and whoever can publish to this repository. The
-toolbox image is pinned by digest too: the installers refuse a `--toolbox-image` without one, and
+toolbox image is pinned by digest too: the installer refuses a `--toolbox-image` without one, and
 so do the Supervisor Service's values and the server. A toolbox pod whose spec names another image (one made
 before an upgrade) gets none of the user's tokens: it is kept, so that the user does not lose its
 files and shell unasked, and opens without them until the user deletes it. The server checks just before it writes a user's tokens that the pod is still the
@@ -142,7 +158,9 @@ change them.
 
 ## Building and releasing
 
-- Go builds offline (`--network none`) from the vendored modules, in a Go image pinned by digest.
+- Go builds offline (`--network none`), in a Go image pinned by digest: the server from the
+  vendored modules, the installer from Go's standard library alone. The installer builds to the
+  same bytes each time: CI builds it twice and compares.
 - The page builds from `package-lock.json` with `npm ci --ignore-scripts`, so no package runs code
   at install; its bundled packages are listed with their licences.
 - GitHub Actions are pinned by commit, and ytt by checksum.
@@ -158,6 +176,10 @@ change them.
   files with GitHub's build provenance: `gh attestation verify oci://IMAGE@DIGEST --repo
   b-team-hq/vks-terminal-vcenter` (or `gh attestation verify FILE --repo …`) shows that this
   repository's release workflow published it.
+- The installers are not signed with an Apple or a Microsoft certificate, so macOS and Windows do
+  not vouch for them: the attestation above is what does, for example
+  `gh attestation verify install-vks-terminal_Linux_x86_64 --repo b-team-hq/vks-terminal-vcenter`
+  on the file as downloaded.
 
 ## Licences and third-party code
 
@@ -165,6 +187,8 @@ change them.
   ([LICENSE](../LICENSE), [NOTICE](../NOTICE)). The image carries both in `/licenses/`.
 - **The server** uses Go's standard library and `golang.org/x/net` (BSD-3-Clause); the image
   carries their licences.
+- **The installer** uses Go's standard library only, and carries this project's licence and Go's:
+  `install-vks-terminal --licenses` prints them.
 - **The page** bundles xterm.js and its fit, Unicode 11 and WebGL add-ons (MIT), listed with
   their licences in `THIRD-PARTY.txt`.
 - **No VMware or Broadcom SDK code.** The vSphere Client SDK (`htmlClientSdk.js`) is loaded from
