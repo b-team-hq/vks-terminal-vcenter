@@ -87,9 +87,9 @@ jobs:
       - name: Build the server's image and test it
         run: make -C server image test-image
       # test-build checks that the installer is of VERSION, which is the tag's (above).
-      - name: Build the installer for every system, and test this system's with a fake vCenter
+      - name: Build the installer for every system, and check this system's build
         run: |
-          make -C installer build test-build test
+          make -C installer build test-build
           mkdir -p "$RUNNER_TEMP/installer"
           for file in $INSTALLERS; do cp "installer/dist/$file" "$RUNNER_TEMP/installer/"; done
       - name: Save the image

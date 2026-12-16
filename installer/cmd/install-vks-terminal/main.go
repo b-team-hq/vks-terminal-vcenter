@@ -35,8 +35,8 @@ import (
 // one built without it knows no release, and installs only with --files.
 var version string
 
-// noWait is set in the builds the tests run, and in no release: the waits between tries then take
-// no time.
+// noWait is set in no release, and by nothing in the Makefile. A build made with -X main.noWait=1
+// takes no time for the waits between tries, for a test that runs the installer whole.
 var noWait string
 
 const (

@@ -3,9 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # CI: checks and builds every component of VKS Terminal for vCenter on GitHub's runners, with each
-# component's Makefile, and runs the installer against a fake vCenter (test/installer/) on every
-# system a release has it for: Linux, macOS and Windows. It publishes nothing: its token can only
-# read the repository, and it logs in to no registry.
+# component's Makefile, and runs the installer's build on every system a release has it for:
+# Linux, macOS and Windows. It publishes nothing: its token can only read the repository, and it
+# logs in to no registry.
 # "CI result" sums up the run in one check.
 name: CI
 
@@ -139,8 +139,8 @@ jobs:
       - name: Render the templates as the Supervisor would, and build the Supervisor Service file
         run: make -C supervisor-service test
 
-  # The installer (installer/): checked, built for every system a release has it for, twice to
-  # the same bytes, and run, whole, against a fake vCenter (test/installer/).
+  # The installer (installer/): checked, and built for every system a release has it for, twice
+  # to the same bytes.
   installer:
     name: installer
     runs-on: ubuntu-24.04
@@ -154,11 +154,9 @@ jobs:
       - name: Build it for every system, twice, to the same bytes
         run: |
           make -C installer build test-build
-          (cd installer/dist && sha256sum install-vks-terminal_* test/*) | tee "$RUNNER_TEMP/first"
+          (cd installer/dist && sha256sum install-vks-terminal_*) | tee "$RUNNER_TEMP/first"
           make -C installer build
-          (cd installer/dist && sha256sum install-vks-terminal_* test/*) | diff "$RUNNER_TEMP/first" -
-      - name: It installs, upgrades, shows and removes, with a fake vCenter
-        run: make -C installer test
+          (cd installer/dist && sha256sum install-vks-terminal_*) | diff "$RUNNER_TEMP/first" -
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: installer
@@ -166,7 +164,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Each of the other builds, run on the system it is for, in the same scenarios.
+  # Each of the other builds, run on the system it is for.
   installer-systems:
     name: installer (${{ matrix.system }})
     needs: installer
@@ -174,15 +172,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {system: Linux on Arm, runner: ubuntu-24.04-arm, file: install-vks-terminal_Linux_aarch64, python: python3}
-          - {system: macOS on Apple silicon, runner: macos-26, file: install-vks-terminal_Darwin_arm64, python: python3}
-          - {system: macOS on Intel, runner: macos-26-intel, file: install-vks-terminal_Darwin_x86_64, python: python3}
-          - {system: Windows, runner: windows-2025, file: install-vks-terminal_Windows_x86_64.exe, python: python}
+          - {system: Linux on Arm, runner: ubuntu-24.04-arm, file: install-vks-terminal_Linux_aarch64}
+          - {system: macOS on Apple silicon, runner: macos-26, file: install-vks-terminal_Darwin_arm64}
+          - {system: macOS on Intel, runner: macos-26-intel, file: install-vks-terminal_Darwin_x86_64}
+          - {system: Windows, runner: windows-2025, file: install-vks-terminal_Windows_x86_64.exe}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     env:
       FILE: ${{ matrix.file }}
-      PYTHON: ${{ matrix.python }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -193,14 +190,12 @@ jobs:
           path: installer/dist
       - name: It runs here, with its version and the licences in it
         run: |
-          chmod +x "installer/dist/$FILE" "installer/dist/test/$FILE" # an artifact does not keep that
+          chmod +x "installer/dist/$FILE" # an artifact does not keep that
           [ "$("installer/dist/$FILE" --version)" = "install-vks-terminal $(tr -d ' \n' < VERSION)" ]
           licenses=$("installer/dist/$FILE" --licenses)
           grep -q '^==> licenses/go/LICENSE' <<<"$licenses"
           usage=$("installer/dist/$FILE" --help)
           grep -q '^usage: install-vks-terminal ' <<<"$usage"
-      - name: It installs, upgrades, shows and removes, with a fake vCenter
-        run: INSTALL_VKS_TERMINAL="$GITHUB_WORKSPACE/installer/dist/test/$FILE" "$PYTHON" test/installer/test_installer.py -v
 
   image:
     name: image

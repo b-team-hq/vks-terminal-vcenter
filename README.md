@@ -165,7 +165,7 @@ and builds them.
 | [server](server/README.md) | The Go server: the page's API, who the user is, their tokens and toolbox pods, the terminal; and its image | podman (Go in a pinned container) |
 | [plugin](plugin/README.md) | The vSphere Client page: a terminal, with xterm.js | npm, esbuild |
 | [supervisor-service](supervisor-service/README.md) | The Supervisor Service that runs the server: its Kubernetes objects and its definition for vCenter | ytt |
-| [installer](installer/README.md) | [`install-vks-terminal`](#what-the-installer-does), in Go: one file for each system. `make -C installer build test` builds it and runs it, whole, against a fake vCenter on this machine ([test/installer](test/installer): Python and openssl; it reaches nothing else) | podman (Go in a pinned container) |
+| [installer](installer/README.md) | [`install-vks-terminal`](#what-the-installer-does), in Go: one file for each system. `make -C installer check build test-build` runs its unit tests, builds it and checks this machine's build; a whole install needs a lab | podman (Go in a pinned container) |
 | [docs](docs) | The [architecture](docs/architecture.md), the [security model](docs/security.md), and [installing from a private registry](docs/air-gap.md) | |
 
 

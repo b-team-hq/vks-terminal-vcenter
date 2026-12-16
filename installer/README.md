@@ -25,7 +25,6 @@ With podman, on macOS or Linux. Go runs in a container pinned by digest, without
 make check        # gofmt, go vet for Linux, macOS and Windows, and the unit tests
 make build        # dist/install-vks-terminal_<system>_<machine>, for every system a release has it for
 make test-build   # this machine's build: its version, and the licences in it
-make test         # this machine's build, whole, against a fake vCenter (needs python3 and openssl)
 ```
 
 A build is named for what `uname -s` and `uname -m` say on the system it runs on, such as
@@ -50,11 +49,10 @@ arrived: there, run the Linux build in WSL.
 `make check` runs the unit tests of each package. They need no vCenter: the packages' servers are
 made in the tests.
 
-`make test` runs the built installer, whole, in the scenarios of
-[`../test/installer`](../test/installer): a first install, upgrades that keep or reset the
-settings, `--status`, `--register`, `--remove` with what it must leave and what it must report,
-the questions it asks on a terminal and what it says without one, Ctrl-C, and what vCenter
-refuses. `fake_vcenter.py` there is the vCenter, the Supervisor and the plugin's server. The
-builds in `dist/test` are for these tests: they differ from a release's in one thing, that their
-waits between tries take no time. CI runs the scenarios with the build of each system, on that
-system.
+`make test-build` runs this machine's build as far as it goes without a vCenter: its version and
+the licences in it. CI does the same with the build of each system, on that system, and asks each
+for its help.
+
+A whole install, upgrade, status or remove needs a vCenter with a Supervisor. The repository has
+no stand-in for one, so nothing here or in CI runs one: try a change to what the installer does
+against a lab before it is released.

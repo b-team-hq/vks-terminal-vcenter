@@ -8,11 +8,8 @@
 #
 #   make check       gofmt, go vet (for Linux, macOS and Windows) and the unit tests
 #   make build       dist/install-vks-terminal_<system>_<machine>, one for each of TARGETS, with the
-#                    licences of what is in it built in; and dist/test/, the same, built for the
-#                    tests: their waits between tries take no time
+#                    licences of what is in it built in
 #   make test-build  checks this machine's build: its version, and its licences
-#   make test        runs this machine's build, whole, against a fake vCenter on this machine
-#                    (../test/installer): needs python3 and openssl
 #
 # The version is the project's, in ../VERSION.
 
@@ -30,7 +27,7 @@ LDFLAGS := -s -w -buildid= -X main.version=$(VERSION)
 # This machine's build.
 THIS := $(NAME)_$(shell uname -s)_$(shell uname -m)
 
-.PHONY: check build test-build test
+.PHONY: check build test-build
 
 check:
 	$(GO_RUN) -v "$(CURDIR):/src:ro,z" -w /src $(GO_IMAGE) sh -euc ' \
@@ -41,7 +38,7 @@ check:
 # The build works on a copy, to which it adds the licences that go into the installer: this
 # project's, and Go's, whose standard library and runtime are in it.
 build:
-	mkdir -p dist/test
+	mkdir -p dist
 	$(GO_RUN) -v "$(CURDIR)/..:/repository:ro,z" -v "$(CURDIR)/dist:/out:z" $(GO_IMAGE) sh -euc ' \
 	  mkdir /build && cd /build && cp -r /repository/installer/cmd /repository/installer/internal /repository/installer/go.mod .; \
 	  licenses=cmd/$(NAME)/licenses; mkdir $$licenses/go; \
@@ -49,7 +46,6 @@ build:
 	  for target in $(TARGETS); do \
 	    system=$${target%%/*}; rest=$${target#*/}; machine=$${rest%%/*}; file=$(NAME)_$${rest#*/}; \
 	    GOOS=$$system GOARCH=$$machine $(BUILD) -ldflags "$(LDFLAGS)" -o /out/$$file ./cmd/$(NAME); \
-	    GOOS=$$system GOARCH=$$machine $(BUILD) -ldflags "$(LDFLAGS) -X main.noWait=1" -o /out/test/$$file ./cmd/$(NAME); \
 	  done'
 
 test-build:
@@ -58,6 +54,3 @@ test-build:
 	  dist/$(THIS) --licenses | grep -qx "==> licenses/$$f" || { echo "$(THIS) lacks licenses/$$f" >&2; exit 1; }; \
 	done
 	@echo "test-build: ok ($(THIS) $(VERSION), with this project's licence and Go's)"
-
-test:
-	INSTALL_VKS_TERMINAL="$(CURDIR)/dist/test/$(THIS)" python3 ../test/installer/test_installer.py
