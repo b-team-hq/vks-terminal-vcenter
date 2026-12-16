@@ -22,6 +22,7 @@ import (
 
 	"github.com/b-team-hq/vks-terminal-vcenter/installer/internal/doc"
 	"github.com/b-team-hq/vks-terminal-vcenter/installer/internal/release"
+	"github.com/b-team-hq/vks-terminal-vcenter/installer/internal/vsphere"
 )
 
 // --- The file to install: from --files DIR, or this release's -------------------------------------
@@ -167,26 +168,28 @@ func (in *installer) addService(ctx context.Context) error {
 			return nil
 		}
 		in.con.Info("Adding version %s of the service to vCenter", v)
+		in.changing()
 		added, err := in.vc.API(ctx, http.MethodPost, catalogPath+"/versions", map[string]any{"carvel_spec": content})
 		if err != nil {
 			return err
 		}
 		if !added.OK() {
-			return fmt.Errorf("vCenter refused the version: %s", added.Head(500))
+			return fmt.Errorf("vCenter refused the version: %s", added.Why())
 		}
 		return nil
 	}
 	if service.Code != http.StatusNotFound {
-		return fmt.Errorf("reading the service from vCenter: HTTP %d %s", service.Code, service.Head(300))
+		return fmt.Errorf("reading the service from vCenter: %s", service.Why())
 	}
 	in.con.Info("Adding the service to vCenter, version %s", v)
+	in.changing()
 	added, err := in.vc.API(ctx, http.MethodPost, "/vcenter/namespace-management/supervisor-services",
 		map[string]any{"carvel_spec": map[string]any{"version_spec": content}})
 	if err != nil {
 		return err
 	}
 	if !added.OK() {
-		return fmt.Errorf("vCenter refused the service: %s", added.Head(500))
+		return fmt.Errorf("vCenter refused the service: %s", added.Why())
 	}
 	return nil
 }
@@ -239,18 +242,10 @@ var (
 // keepSettings: on an upgrade, the settings given at the last install or upgrade that this run
 // does not give again are kept, rather than reset to the new version's defaults without a word.
 // The toolbox image is kept only if it comes from another repository than the new version's: one
-// from the same repository may be the last version's default, so it moves, after asking.
-func (in *installer) keepSettings(ctx context.Context) error {
-	record, err := in.vc.API(ctx, http.MethodGet, in.servicePath(), nil)
-	if err != nil {
-		return err
-	}
-	if !record.OK() {
-		if record.Code != http.StatusNotFound {
-			return fmt.Errorf("reading the service on the Supervisor: HTTP %d %s", record.Code, record.Head(300))
-		}
-		return nil // not installed: a first install
-	}
+// from the same repository may be the last version's default, so it moves, after asking. record is
+// what vCenter answered about the installed service.
+func (in *installer) keepSettings(record vsphere.Answer) error {
+	var err error
 	if in.o.resetSettings {
 		in.con.Note("--reset-settings: this run's options and the new version's defaults only")
 		return nil
@@ -358,6 +353,17 @@ const (
 	terminatingTries     = 60
 )
 
+// What vCenter says when it refuses an install because a version just added does not have its
+// signature check recorded yet, and how often the install is tried again then, 20 seconds apart.
+const (
+	signatureCheck = "signature verification"
+	signatureTries = 9
+)
+
+// errorTries is how often the service is read again while vCenter reports it in ERROR after an
+// install or an upgrade, 10 seconds apart: an ERROR in the first moments can pass by itself.
+const errorTries = 6
+
 // What vCenter says when it refuses an install because it is not ready for the service yet ("Failed
 // to create Supervisor Service (...) version (...) on cluster (...). The service account is not
 // ready. Please try again later."), and how often the install is tried again then, 10 seconds apart.
@@ -384,7 +390,7 @@ func (in *installer) installService(ctx context.Context) error {
 	// before is deleted, which takes minutes after an uninstall, and longer than the Supervisor takes
 	// to stop showing it; and a vCenter that was given the service only a moment ago can say that it
 	// is not ready for it, and to try again later.
-	send := func(method, path string, body any, what string) ([]byte, error) {
+	send := func(method, path string, body any, what string) (refusal *vsphere.Answer, err error) {
 		for checking, deleting, notReady := 0, 0, 0; ; {
 			answer, err := in.vc.API(ctx, method, path, body)
 			if err != nil {
@@ -393,13 +399,10 @@ func (in *installer) installService(ctx context.Context) error {
 			switch {
 			case answer.OK():
 				return nil, nil
-			case bytes.Contains(answer.Body, []byte("signature verification")):
+			case bytes.Contains(answer.Body, []byte(signatureCheck)) && checking < signatureTries:
 				checking++
 				in.con.Note("vCenter is still checking the %s (try %d); waiting 20 s", what, checking)
 				in.wait(20 * time.Second)
-				if checking == 9 {
-					return answer.Body, nil
-				}
 			case bytes.Contains(answer.Body, []byte(namespaceTerminating)) && deleting < terminatingTries:
 				if deleting++; deleting == 1 {
 					in.con.Note("vCenter is still deleting the vSphere Namespace the service had before: trying again every 10 s, for %d minutes at most",
@@ -413,10 +416,11 @@ func (in *installer) installService(ctx context.Context) error {
 				}
 				in.wait(10 * time.Second)
 			default:
-				return answer.Body, nil
+				return &answer, nil
 			}
 		}
 	}
+	in.changing()
 	if installed.OK() {
 		in.con.Info("Upgrading the service on the Supervisor to %s", v)
 		refusal, err := send(http.MethodPut, in.servicePath(), struct {
@@ -427,14 +431,14 @@ func (in *installer) installService(ctx context.Context) error {
 		if err != nil || refusal == nil {
 			return err
 		}
-		if bytes.Contains(refusal, []byte("not compatible")) {
+		if bytes.Contains(refusal.Body, []byte("not compatible")) {
 			return fmt.Errorf("vCenter refused the upgrade to %s: it upgrades only to a newer version than the installed one "+
 				"(a pre-release, such as 1.2.0-rc.1, is older than 1.2.0). Remove it first to go back to an older version.", v)
 		}
-		return fmt.Errorf("vCenter refused the upgrade: %s", head(refusal, 500))
+		return fmt.Errorf("vCenter refused the upgrade: %s", refusal.Why())
 	}
 	if installed.Code != http.StatusNotFound {
-		return fmt.Errorf("reading the service on the Supervisor: HTTP %d %s", installed.Code, installed.Head(300))
+		return fmt.Errorf("reading the service on the Supervisor: %s", installed.Why())
 	}
 	in.con.Info("Installing the service on the Supervisor")
 	refusal, err := send(http.MethodPost, path, struct {
@@ -446,13 +450,35 @@ func (in *installer) installService(ctx context.Context) error {
 	if err != nil || refusal == nil {
 		return err
 	}
-	return fmt.Errorf("vCenter refused the install: %s", head(refusal, 500))
+	return fmt.Errorf("vCenter refused the install: %s", refusal.Why())
+}
+
+// serviceMessages is what vCenter says about a service on a Supervisor, in one line: the text of
+// each of its messages ({"severity": ..., "details": {"default_message": ...}}), or the messages as
+// they came if they are not of that shape.
+func serviceMessages(service any) string {
+	messages := doc.List(doc.At(service, "messages"))
+	var texts []string
+	for _, message := range messages {
+		text := doc.Text(doc.At(message, "details", "default_message"))
+		if text == "" {
+			text = doc.Text(doc.At(message, "default_message"))
+		}
+		if text != "" {
+			texts = append(texts, text)
+		}
+	}
+	if len(texts) == 0 && len(messages) > 0 {
+		raw, _ := json.Marshal(messages)
+		return string(raw)
+	}
+	return strings.Join(texts, "; ")
 }
 
 // waitConfigured waits until the Supervisor has configured the service at this version.
 func (in *installer) waitConfigured(ctx context.Context) error {
 	in.con.Info("Waiting for the Supervisor to configure the service")
-	state := ""
+	state, notes, inError := "", "", 0
 	for range 90 {
 		answer, err := in.vc.API(ctx, http.MethodGet, in.servicePath(), nil)
 		if err != nil {
@@ -460,16 +486,34 @@ func (in *installer) waitConfigured(ctx context.Context) error {
 		}
 		value, _ := doc.Parse(answer.Body)
 		status := doc.Text(doc.At(value, "config_status"))
-		state = status + " " + doc.Text(doc.At(value, "current_version"))
+		state = strings.TrimSpace(status + " " + doc.Text(doc.At(value, "current_version")))
+		if notes = serviceMessages(value); notes != "" {
+			notes = ": " + notes
+		}
 		switch {
 		case state == "CONFIGURED "+in.serviceVersion:
 			in.con.Note("configured")
 			return nil
 		case strings.HasPrefix(status, "ERROR"):
-			messages, _ := json.Marshal(doc.At(value, "messages"))
-			return fmt.Errorf("the Supervisor could not configure the service: %s", messages)
+			// vCenter can report a service in ERROR for a moment, before the Supervisor has taken up
+			// what it was just given: only an ERROR that stays ends the run.
+			if inError++; inError == 1 {
+				why := ""
+				if notes != "" {
+					why = " (" + strings.TrimPrefix(notes, ": ") + ")"
+				}
+				in.con.Note("vCenter reports the service in ERROR%s: that can pass, so this waits %d s more before it gives up", why, errorTries*10)
+			}
+			if inError > errorTries {
+				return fmt.Errorf("the Supervisor could not configure the service%s", notes)
+			}
+		default:
+			inError = 0
 		}
 		in.wait(10 * time.Second)
 	}
-	return fmt.Errorf("the service is not configured after 15 minutes (%s)", state)
+	if state == "" {
+		state = "not configured"
+	}
+	return fmt.Errorf("the service is not configured after 15 minutes (%s%s)", state, notes)
 }

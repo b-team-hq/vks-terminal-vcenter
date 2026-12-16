@@ -51,6 +51,12 @@ func (in *installer) before(ctx context.Context) (*inventory, error) {
 	if err != nil || ns == "" {
 		return nil, err
 	}
+	// A vSphere Namespace that the Supervisor is deleting is the one a service removed a moment ago
+	// had: the install makes another, and what is in the old one says nothing about what it makes.
+	if state, _ := in.namespaceNow(ctx, ns); state == namespaceGoing {
+		in.con.Note("The Supervisor is still deleting %s, the vSphere Namespace the service had before: what is in it is not held against this install", ns)
+		return nil, nil
+	}
 	found, err := in.sweep(ctx, ns)
 	if err != nil {
 		return nil, fmt.Errorf("could not list what is in %s: %v. Nothing changed.", ns, err)
@@ -74,7 +80,7 @@ func (in *installer) checkInstall(ctx context.Context, before *inventory) error 
 	var differs []string
 	differ := func(format string, args ...any) { differs = append(differs, fmt.Sprintf(format, args...)) }
 
-	has, err := in.showVCenter(ctx)
+	has, err := in.showVCenter(ctx, in.con)
 	if err != nil {
 		return unfinished(err)
 	}

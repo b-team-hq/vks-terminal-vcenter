@@ -17,6 +17,18 @@ with nothing to install beside it. The [README](../README.md#quickstart) says ho
 
 It uses Go's standard library only: there are no modules to fetch, and none are vendored.
 
+What a run was asked for goes to standard output: the report of `--status`, and the line an
+install, a `--register` or a `--remove` ends with. What it does on the way goes to standard error:
+each step, each wait, its questions, the inventory an install ends with, and what went wrong. A
+call that vCenter refuses is one line: what the run could not do, the HTTP status, and the message
+in the reply. A run that stops after its first change says what it leaves, and to run it again.
+
+An install waits where vCenter needs time: up to 15 minutes for the Supervisor to configure the
+service; while vCenter still checks a new version's signature; for up to 10 minutes while it still
+deletes the vSphere Namespace the service had before, as it does straight after a `--remove`; for
+up to 5 minutes while it is not ready for a service it was just given; and for a minute if it
+reports a service just installed in ERROR, which can pass.
+
 ## Build it
 
 With podman, on macOS or Linux. Go runs in a container pinned by digest, without network access.

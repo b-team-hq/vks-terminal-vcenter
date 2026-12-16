@@ -183,7 +183,7 @@ func (in *installer) registerPlugin(ctx context.Context, serviceVersion string) 
 	if err != nil {
 		return err
 	}
-	in.con.Note("registered: reload the vSphere Client; VKS Terminal is in its main menu")
+	in.con.Note("registered")
 	return nil
 }
 

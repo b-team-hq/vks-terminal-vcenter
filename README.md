@@ -78,8 +78,9 @@ check before trusting it. Then, once you say yes, it:
    ([what it checks](docs/architecture.md#what-the-installer-makes-and-removes)).
 
 **VKS Terminal** is then in the vSphere Client's main menu and under Shortcuts > Plugins. To
-upgrade, run the new release's installer. vCenter upgrades a service only to a newer version: to go
-back, remove it first.
+upgrade, run the new release's installer. vCenter upgrades a service only to a newer version: the
+installer holds the two versions against each other first, and stops before it changes anything if
+the installed one is newer. To go back, remove it first.
 
 An upgrade keeps the settings given at the last install or upgrade that it is not given again:
 `--vcenter-address`, `--privilege`, `--idle-sign-out`, and a `--toolbox-image` from another

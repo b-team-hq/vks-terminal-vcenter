@@ -282,7 +282,8 @@ version's, which `--remove` deletes too). If something an install makes is not t
 that VKS Terminal makes cannot be listed, the install exits 1, with the service installed and what
 differs listed: what `--remove` later removes is what this inventory finds, so an install that
 cannot be read whole says so at once. An install signs in to the Supervisor before it changes
-anything, for the inventory of what was there before.
+anything, for the inventory of what was there before; a vSphere Namespace that the Supervisor is
+still deleting then is the one a removed service had, and is not held against the new one.
 
 `--remove` deletes what is VKS Terminal's, then reads it all again. Once the service is uninstalled,
 the Supervisor deletes the service's vSphere Namespace, with everything in it: it starts a while
@@ -308,7 +309,9 @@ had before, which is some minutes after `--remove` has ended, and later than the
 showing it ("The namespace ... is in terminating status"). An install in that time waits, trying
 again every 10 seconds, for ten minutes at most. A vCenter that was given the service only a moment
 ago can also refuse to install it yet ("The service account is not ready. Please try again later."):
-the install tries again every 10 seconds then too, for five minutes at most.
+the install tries again every 10 seconds then too, for five minutes at most. And vCenter can report
+a service it was just given in `ERROR` for a moment, before the Supervisor has taken it up: the
+install waits a minute for that to pass, and fails only on an `ERROR` that stays.
 
 Out of its reach, and so not checked: a Supervisor or cluster token a user copied out of their
 toolbox before it was deleted (each lasts at most ten hours, and is otherwise only in the server's

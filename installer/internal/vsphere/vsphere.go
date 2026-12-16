@@ -60,6 +60,52 @@ func (a Answer) Head(n int) string {
 	return string(a.Body)
 }
 
+// Why is an answer that is not a success, for an error, in one line: its HTTP code, then the
+// message in its body if vCenter gave one, and the start of the body if not.
+func (a Answer) Why() string {
+	text := string(a.Body)
+	if value, ok := doc.Parse(a.Body); ok {
+		if message, ok := message(value); ok {
+			text = message
+		}
+	}
+	if len(text) > 300 {
+		text = text[:300]
+	}
+	text = strings.Map(func(r rune) rune {
+		if r < ' ' || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, text)
+	return strings.TrimSpace(fmt.Sprintf("HTTP %03d %s", a.Code, strings.ToValidUTF8(text, "")))
+}
+
+// message is the message of an answer that is not a success: the first of vCenter's messages, or
+// what else says why. ok is false for an answer that has none, which is then shown as it came.
+func message(value any) (text string, ok bool) {
+	object, isObject := value.(map[string]any)
+	if !isObject {
+		return "", value == nil
+	}
+	candidates := []any{doc.At(object, "messages", 0, "default_message"),
+		object["message"], object["error_description"], object["error_type"], object["error"]}
+	for _, candidate := range candidates {
+		if text, isText := candidate.(string); isText && text != "" {
+			return text, true
+		}
+	}
+	// An object that says none of that, and holds something else, is shown as it came.
+	for key := range object {
+		switch key {
+		case "messages", "message", "error_description", "error_type", "error":
+		default:
+			return "", false
+		}
+	}
+	return "", true
+}
+
 // tokenOK is whether a token from an answer can go into a header.
 var tokenOK = regexp.MustCompile(`^[A-Za-z0-9._~+/=-]+$`).MatchString
 
@@ -145,7 +191,7 @@ func (c *Client) Exists(ctx context.Context, path string) (bool, Answer, error) 
 		}
 		c.Wait(10 * time.Second)
 	}
-	return false, answer, fmt.Errorf("could not tell whether %s is there: vCenter answered HTTP %d %s", path, answer.Code, answer.Head(300))
+	return false, answer, fmt.Errorf("could not tell whether %s is there: vCenter answered %s", path, answer.Why())
 }
 
 // VIM calls a method of object (such as ExtensionManager, whose type and ID are that) over
@@ -165,7 +211,7 @@ func (c *Client) VIM(ctx context.Context, object, method string, body any) ([]by
 		return nil, c.unreachable(err)
 	}
 	if !answer.OK() {
-		return nil, fmt.Errorf("vCenter %s: HTTP %d %s", method, answer.Code, answer.Head(300))
+		return nil, fmt.Errorf("vCenter refused %s: %s", method, answer.Why())
 	}
 	return answer.Body, nil
 }
@@ -258,7 +304,7 @@ func (c *Client) Supervisors(ctx context.Context) ([]Supervisor, error) {
 		return nil, err
 	}
 	if !answer.OK() {
-		return nil, fmt.Errorf("vCenter lists no Supervisors: %s", answer.Head(300))
+		return nil, fmt.Errorf("vCenter lists no Supervisors: %s", answer.Why())
 	}
 	value, ok := doc.Parse(answer.Body)
 	items, isList := doc.At(value, "items").([]any)

@@ -93,6 +93,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	in := &installer{
 		o:        o,
 		con:      con,
+		stdout:   stdout,
 		password: password,
 		dialer:   &trust.Dialer{UserAgent: me + "/" + versionOr("dev")},
 		wait:     time.Sleep,
@@ -122,6 +123,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		cancel()
 		con.Restore()
 		signOut()
+		in.sayUnfinished(stderr)
 		code := 128 + 15
 		if n, ok := s.(syscall.Signal); ok && n > 0 && n < 128 {
 			code = 128 + int(n)
@@ -135,7 +137,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	signOut()
 	if err != nil {
-		return fail(err)
+		code := fail(err)
+		in.sayUnfinished(stderr)
+		return code
 	}
 	return 0
 }

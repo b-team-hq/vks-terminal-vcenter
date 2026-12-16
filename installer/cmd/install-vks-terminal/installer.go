@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/b-team-hq/vks-terminal-vcenter/installer/internal/console"
@@ -35,9 +36,16 @@ const (
 type installer struct {
 	o        *options
 	con      *console.Console
+	stdout   io.Writer // what the run was asked for: the --status report, and the closing line of an install or a remove
 	password string
 	dialer   *trust.Dialer
 	wait     func(time.Duration)
+
+	// What a run that stops now leaves undone, once it has changed something, and what that is
+	// from an install's first change on. Whatever ends the run says the first: a signal too.
+	mu         sync.Mutex
+	unfinished string
+	pending    string
 
 	// The Supervisor Service file to install, and the version of the service in it.
 	pkg            []byte
@@ -326,6 +334,33 @@ func (in *installer) supervisorLogin(ctx context.Context) error {
 	var err error
 	in.kube, err = kube.Login(ctx, client, in.sup.Endpoint, in.o.user, in.password)
 	return err
+}
+
+// leaves sets what a run that stops now leaves undone: nothing, once the run says so itself.
+func (in *installer) leaves(format string, a ...any) {
+	in.mu.Lock()
+	in.unfinished = fmt.Sprintf(format, a...)
+	in.mu.Unlock()
+}
+
+// changing is called before each change an install makes to vCenter: from the first one on, a run
+// that stops leaves the install unfinished.
+func (in *installer) changing() {
+	in.mu.Lock()
+	if in.pending != "" {
+		in.unfinished, in.pending = in.pending, ""
+	}
+	in.mu.Unlock()
+}
+
+// sayUnfinished says, as a run that failed or was stopped ends, what it leaves and what to run.
+func (in *installer) sayUnfinished(to io.Writer) {
+	in.mu.Lock()
+	left := in.unfinished
+	in.mu.Unlock()
+	if left != "" {
+		fmt.Fprintf(to, "%s: %s: run this again\n", me, left)
+	}
 }
 
 // head is the first n bytes of text, for an error.

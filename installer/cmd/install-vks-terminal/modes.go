@@ -22,15 +22,41 @@ import (
 // install adds the service to vCenter, installs or upgrades it on the Supervisor, and registers
 // the plugin.
 func (in *installer) install(ctx context.Context) error {
-	in.con.Note("%s is not signed by Broadcom: vCenter installs it as an unverified Supervisor Service.", product)
 	if err := in.oneSupervisor(ctx); err != nil {
 		return err
 	}
-	if err := in.keepSettings(ctx); err != nil {
+	// The service on the Supervisor, if it is installed, and its version there.
+	record, err := in.vc.API(ctx, http.MethodGet, in.servicePath(), nil)
+	if err != nil {
 		return err
 	}
-	if yes, err := in.con.Ask(fmt.Sprintf("Install %s %s on Supervisor %s, and register its plugin in vCenter %s?",
-		product, in.serviceVersion, in.sup.Name, in.o.vcenter)); err != nil {
+	if !record.OK() && record.Code != http.StatusNotFound {
+		return fmt.Errorf("reading the service on the Supervisor: %s", record.Why())
+	}
+	current := ""
+	if record.OK() {
+		value, _ := doc.Parse(record.Body)
+		current = doc.Text(doc.At(value, "current_version"))
+	}
+	// vCenter refuses to move a service to an older version, but only once it has that version: so
+	// the versions are held against each other here, before anything changes.
+	if current != "" && older(in.serviceVersion, current) {
+		return fmt.Errorf("Supervisor %s has %s %s, newer than this release's %s (a pre-release, such as 1.2.0-rc.1, is older than 1.2.0). "+
+			"Nothing changed: remove it first to go back to an older version.", in.sup.Name, product, current, in.serviceVersion)
+	}
+	if record.OK() {
+		if err := in.keepSettings(record); err != nil {
+			return err
+		}
+	}
+	in.con.Note("%s is not signed by Broadcom: vCenter installs it as an unverified Supervisor Service.", product)
+	question := fmt.Sprintf("Install %s %s on Supervisor %s, and register its plugin in vCenter %s?",
+		product, in.serviceVersion, in.sup.Name, in.o.vcenter)
+	if current != "" && current != in.serviceVersion {
+		question = fmt.Sprintf("Upgrade %s from %s to %s on Supervisor %s, and register its plugin in vCenter %s?",
+			product, current, in.serviceVersion, in.sup.Name, in.o.vcenter)
+	}
+	if yes, err := in.con.Ask(question); err != nil {
 		return err
 	} else if !yes {
 		return errNothingChanged
@@ -42,9 +68,18 @@ func (in *installer) install(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	for _, step := range []func(context.Context) error{
-		in.addService, in.installService, in.waitConfigured, in.pluginServer, in.checkServer,
-	} {
+	// What a run that stops from here on leaves, from its first change: said as the run ends.
+	in.mu.Lock()
+	in.pending = fmt.Sprintf("%s %s is not installed on Supervisor %s yet", product, in.serviceVersion, in.sup.Name)
+	in.mu.Unlock()
+	for _, step := range []func(context.Context) error{in.addService, in.installService, in.waitConfigured} {
+		if err := step(ctx); err != nil {
+			return err
+		}
+	}
+	in.leaves("%s %s is installed on Supervisor %s, and its plugin is not registered in vCenter %s yet",
+		product, in.serviceVersion, in.sup.Name, in.o.vcenter)
+	for _, step := range []func(context.Context) error{in.pluginServer, in.checkServer} {
 		if err := step(ctx); err != nil {
 			return err
 		}
@@ -52,7 +87,13 @@ func (in *installer) install(ctx context.Context) error {
 	if err := in.registerPlugin(ctx, in.serviceVersion); err != nil {
 		return err
 	}
-	return in.checkInstall(ctx, before)
+	in.leaves("") // from here on, the check says what is there
+	if err := in.checkInstall(ctx, before); err != nil {
+		return err
+	}
+	fmt.Fprintf(in.stdout, "Supervisor %s has %s %s, and vCenter %s has its plugin. Reload the vSphere Client: VKS Terminal is in its main menu.\n",
+		in.sup.Name, product, in.serviceVersion, in.o.vcenter)
+	return nil
 }
 
 // register registers the plugin again, at the address the installed service has now.
@@ -78,7 +119,12 @@ func (in *installer) register(ctx context.Context) error {
 	} else if !yes {
 		return errNothingChanged
 	}
-	return in.registerPlugin(ctx, installed)
+	if err := in.registerPlugin(ctx, installed); err != nil {
+		return err
+	}
+	fmt.Fprintf(in.stdout, "vCenter %s has the vSphere Client plugin of %s %s, at https://%s. Reload the vSphere Client: VKS Terminal is in its main menu.\n",
+		in.o.vcenter, product, installed, in.address)
+	return nil
 }
 
 // inVCenter is what vCenter has of VKS Terminal for vCenter.
@@ -90,7 +136,7 @@ type inVCenter struct {
 
 // showVCenter says what vCenter has of VKS Terminal for vCenter: the service on each Supervisor,
 // the service and its versions, and the plugin.
-func (in *installer) showVCenter(ctx context.Context) (*inVCenter, error) {
+func (in *installer) showVCenter(ctx context.Context, to report) (*inVCenter, error) {
 	has := &inVCenter{}
 	installed, record, err := in.vc.Exists(ctx, in.servicePath())
 	if err != nil {
@@ -106,19 +152,19 @@ func (in *installer) showVCenter(ctx context.Context) (*inVCenter, error) {
 		if has.current = doc.Text(doc.At(value, "current_version")); has.current == "" {
 			has.current = "?"
 		}
-		in.con.Info("Service: %s, version %s, on Supervisor %s", has.state, has.current, in.sup.Name)
+		to.Info("Service: %s, version %s, on Supervisor %s", has.state, has.current, in.sup.Name)
 	} else {
-		in.con.Info("Service: not installed on Supervisor %s", in.sup.Name)
+		to.Info("Service: not installed on Supervisor %s", in.sup.Name)
 	}
 	others, err := in.installedElsewhere(ctx)
 	if err != nil {
 		return nil, err
 	}
 	for _, other := range others {
-		in.con.Note("also installed on Supervisor %s, which it does not support: one Supervisor per vCenter (--remove --supervisor %s)", other, other)
+		to.Note("also installed on Supervisor %s, which it does not support: one Supervisor per vCenter (--remove --supervisor %s)", other, other)
 	}
 	if len(others) == 0 && len(in.supervisors) > 1 {
-		in.con.Note("not installed on any other Supervisor")
+		to.Note("not installed on any other Supervisor")
 	}
 
 	inCatalog, _, err := in.vc.Exists(ctx, catalogPath)
@@ -133,26 +179,28 @@ func (in *installer) showVCenter(ctx context.Context) (*inVCenter, error) {
 		if len(has.versions) > 0 {
 			list = strings.Join(has.versions, ", ")
 		}
-		in.con.Info("In vCenter: the service %s, versions %s", serviceID, list)
+		to.Info("In vCenter: the service %s, versions %s", serviceID, list)
 	} else {
-		in.con.Info("In vCenter: no service %s", serviceID)
+		to.Info("In vCenter: no service %s", serviceID)
 	}
 
 	if has.plugin, err = in.extension(ctx); err != nil {
 		return nil, err
 	}
 	if has.plugin == nil {
-		in.con.Info("Plugin: not registered")
+		to.Info("Plugin: not registered")
 	} else {
-		in.con.Info("Plugin: registered, version %s, %s", doc.Text(doc.At(has.plugin, "version")), doc.Text(doc.At(has.plugin, "client", 0, "url")))
+		to.Info("Plugin: registered, version %s, %s", doc.Text(doc.At(has.plugin, "version")), doc.Text(doc.At(has.plugin, "client", 0, "url")))
 	}
 	return has, nil
 }
 
 // status shows everything VKS Terminal for vCenter makes, wherever it is: on each Supervisor, in
-// vCenter, the plugin, and every object in the service's vSphere Namespace.
+// vCenter, the plugin, and every object in the service's vSphere Namespace. The report is what was
+// asked for: it goes to standard output.
 func (in *installer) status(ctx context.Context) error {
-	if _, err := in.showVCenter(ctx); err != nil {
+	to := shown{in.stdout}
+	if _, err := in.showVCenter(ctx, to); err != nil {
 		return err
 	}
 	if err := in.supervisorLogin(ctx); err != nil {
@@ -163,7 +211,7 @@ func (in *installer) status(ctx context.Context) error {
 		return err
 	}
 	if ns == "" {
-		in.con.Info("vSphere Namespace: none on Supervisor %s", in.sup.Name)
+		to.Info("vSphere Namespace: none on Supervisor %s", in.sup.Name)
 		return nil
 	}
 	service, ok := in.kube.Get(ctx, "/api/v1/namespaces/"+ns+"/services/"+serviceName)
@@ -175,15 +223,15 @@ func (in *installer) status(ctx context.Context) error {
 	if address == "" {
 		address = "none"
 	}
-	in.con.Info("vSphere Namespace %s, address %s", ns, address)
+	to.Info("vSphere Namespace %s, address %s", ns, address)
 	if state, _ := in.namespaceNow(ctx, ns); state == namespaceGoing {
-		in.con.Note("The Supervisor is deleting %s, with everything in it: until that has ended, vCenter refuses to install the service again", ns)
+		to.Note("The Supervisor is deleting %s, with everything in it: until that has ended, vCenter refuses to install the service again", ns)
 	}
 	found, err := in.sweep(ctx, ns)
 	if err != nil {
 		return fmt.Errorf("could not list what is in %s: %v", ns, err)
 	}
-	in.show(ns, found)
+	in.show(to, ns, found)
 	return nil
 }
 
@@ -196,7 +244,7 @@ func (in *installer) catalogVersions(ctx context.Context) ([]string, error) {
 	value, ok := doc.Parse(answer.Body)
 	list, isList := value.([]any)
 	if !answer.OK() || !ok || !isList {
-		return nil, fmt.Errorf("could not read the service's versions in vCenter: HTTP %d %s", answer.Code, answer.Head(300))
+		return nil, fmt.Errorf("could not read the service's versions in vCenter: %s", answer.Why())
 	}
 	var versions []string
 	for _, item := range list {
@@ -244,6 +292,8 @@ func (in *installer) remove(ctx context.Context) error {
 	} else if !yes {
 		return errNothingChanged
 	}
+	// What a run that stops from here on leaves, from its first change: said as the run ends.
+	pending := fmt.Sprintf("%s is not all removed from Supervisor %s yet", product, in.sup.Name)
 
 	if last {
 		registered, err := in.extension(ctx)
@@ -252,12 +302,14 @@ func (in *installer) remove(ctx context.Context) error {
 		}
 		if registered != nil {
 			in.con.Info("Unregistering the vSphere Client plugin")
+			in.leaves("%s", pending)
 			if err := in.unregisterPlugin(ctx); err != nil {
 				return err
 			}
 		}
 	}
 	if installed {
+		in.leaves("%s", pending)
 		if ns != "" {
 			in.con.Info("Deleting the toolbox pods in %s", ns)
 			// So that the tokens in them go first; what fails here is tried again below.
@@ -272,7 +324,7 @@ func (in *installer) remove(ctx context.Context) error {
 			return err
 		}
 		if !uninstall.OK() {
-			return fmt.Errorf("vCenter refused the uninstall: %s", uninstall.Head(300))
+			return fmt.Errorf("vCenter refused the uninstall: %s", uninstall.Why())
 		}
 		gone := false
 		for range 90 {
@@ -288,12 +340,14 @@ func (in *installer) remove(ctx context.Context) error {
 		if !gone {
 			return errors.New("the service is still on the Supervisor after 15 minutes")
 		}
+		in.con.Note("uninstalled")
 	}
 
 	// What the Supervisor does with the service's vSphere Namespace now decides what can be left in
 	// it: nothing, if it deletes it.
 	var left []string
 	var found *inventory
+	kept := "" // what the closing line says of a service that --keep-service leaves in vCenter
 	state, why := namespaceGone, ""
 	if ns != "" {
 		state, why = in.namespaceAfterUninstall(ctx, ns, installed)
@@ -302,6 +356,7 @@ func (in *installer) remove(ctx context.Context) error {
 		// The Supervisor keeps the vSphere Namespace, or has not finished with it: the server's own
 		// objects go, and then anything else of VKS Terminal's that a sweep of every type finds there.
 		in.con.Info("Deleting the server's certificate and key, and any toolbox pod left, from %s", ns)
+		in.leaves("%s", pending)
 		left = in.deleteObjects(ctx, ns, nil, "secrets/"+serviceName+"-tls", "configmaps/"+serviceName+"-certificate")
 		in.con.Info("Checking every object in %s", ns)
 		again := func() error {
@@ -344,22 +399,24 @@ func (in *installer) remove(ctx context.Context) error {
 		if registered != nil {
 			left = append(left, "the vSphere Client plugin "+extensionKey+": still registered")
 		}
-		if !in.o.keepService {
-			inCatalog, _, err := in.vc.Exists(ctx, catalogPath)
+		inCatalog, _, err := in.vc.Exists(ctx, catalogPath)
+		if err != nil {
+			return err
+		}
+		switch {
+		case !inCatalog:
+		case in.o.keepService:
+			in.con.Note("--keep-service: vCenter keeps the service %s and its versions", serviceID)
+			kept = fmt.Sprintf("; vCenter keeps the service %s and its versions (--keep-service)", serviceID)
+		default:
+			in.leaves("%s", pending)
+			stays, err := in.deleteFromCatalog(ctx)
 			if err != nil {
 				return err
 			}
-			if inCatalog {
-				stays, err := in.deleteFromCatalog(ctx)
-				if err != nil {
-					return err
-				}
-				if stays {
-					left = append(left, "the service "+serviceID+" in vCenter: still there")
-				}
+			if stays {
+				left = append(left, "the service "+serviceID+" in vCenter: still there")
 			}
-		} else {
-			in.con.Note("--keep-service: vCenter keeps the service %s and its versions", serviceID)
 		}
 	} else {
 		for _, other := range others {
@@ -396,6 +453,7 @@ func (in *installer) remove(ctx context.Context) error {
 			}
 		}
 	}
+	in.leaves("") // what is left is said here, and what to run
 	if len(left) > 0 {
 		in.con.Info("Not everything is removed. Left:")
 		for _, line := range left {
@@ -404,17 +462,27 @@ func (in *installer) remove(ctx context.Context) error {
 		return errors.New("could not remove everything (a toolbox pod can still hold its user's tokens): once the cause is " +
 			"fixed, or the Supervisor answers again, run --remove again")
 	}
+	// The closing line is what was asked for: it goes to standard output. With --keep-service,
+	// vCenter has the service still, and the line says so.
+	where := "in vCenter"
+	if kept != "" {
+		where = "on Supervisor " + in.sup.Name
+	}
 	switch {
 	case ns == "":
-		in.con.Info("Removed: nothing of %s is left in vCenter", product)
+	case kept != "" && found == nil:
+	case kept != "" && len(found.vcenters) > 0:
+		where += fmt.Sprintf(", and in %s only what vCenter made for the service", ns)
+	case kept != "":
+		where += " or in " + ns
 	case found == nil:
-		in.con.Info("Removed: nothing of %s is left in vCenter or on Supervisor %s", product, in.sup.Name)
+		where += " or on Supervisor " + in.sup.Name
 	case len(found.vcenters) > 0:
-		in.con.Info("Removed: nothing of %s is left in vCenter or on Supervisor %s, and in %s only what vCenter made for the service",
-			product, in.sup.Name, ns)
+		where += fmt.Sprintf(" or on Supervisor %s, and in %s only what vCenter made for the service", in.sup.Name, ns)
 	default:
-		in.con.Info("Removed: nothing of %s is left in vCenter, on Supervisor %s or in %s", product, in.sup.Name, ns)
+		where += fmt.Sprintf(", on Supervisor %s or in %s", in.sup.Name, ns)
 	}
+	fmt.Fprintf(in.stdout, "Removed: nothing of %s is left %s%s\n", product, where, kept)
 	return nil
 }
 
@@ -433,7 +501,7 @@ func (in *installer) deleteFromCatalog(ctx context.Context) (stays bool, err err
 			return err
 		}
 		if !deleted.OK() {
-			return fmt.Errorf("%s: %s", refusal, deleted.Head(300))
+			return fmt.Errorf("%s: %s", refusal, deleted.Why())
 		}
 		return nil
 	}

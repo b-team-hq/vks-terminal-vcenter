@@ -136,7 +136,7 @@ func TestSessions(t *testing.T) {
 		t.Error(err)
 	}
 	if body, err := c.VIM(ctx, "ExtensionManager", "FindExtension", nil); err == nil || body != nil ||
-		!strings.HasPrefix(err.Error(), "vCenter FindExtension: HTTP 404 ") {
+		!strings.HasPrefix(err.Error(), "vCenter refused FindExtension: HTTP 404") {
 		t.Errorf("VIM: %q, error %v", body, err)
 	}
 	same(t, "calls", v.called(), []string{
@@ -219,9 +219,9 @@ func TestExists(t *testing.T) {
 		{"there, once vCenter can say", []int{503, 429, 500}, true, "", 4, 3},
 		{"not there, once vCenter can say", []int{502, 404}, false, "", 2, 1},
 		{"a vCenter that cannot say for two minutes", always(503), false,
-			`could not tell whether /thing is there: vCenter answered HTTP 503 {"message": "made-up refusal 503"}`, 12, 11},
-		{"a refusal", always(403), false, `could not tell whether /thing is there: vCenter answered HTTP 403 {"message": "made-up refusal 403"}`, 1, 0},
-		{"a refusal after a while", []int{503, 401}, false, `could not tell whether /thing is there: vCenter answered HTTP 401 {"message": "made-up refusal 401"}`, 2, 1},
+			`could not tell whether /thing is there: vCenter answered HTTP 503 made-up refusal 503`, 12, 11},
+		{"a refusal", always(403), false, `could not tell whether /thing is there: vCenter answered HTTP 403 made-up refusal 403`, 1, 0},
+		{"a refusal after a while", []int{503, 401}, false, `could not tell whether /thing is there: vCenter answered HTTP 401 made-up refusal 401`, 2, 1},
 	} {
 		v, client := serve(t)
 		v.first["GET /api/thing"] = c.first
@@ -276,7 +276,7 @@ func TestSupervisors(t *testing.T) {
 		}
 	}
 	v.first[list] = []int{403}
-	if _, err := client.Supervisors(ctx); err == nil || err.Error() != `vCenter lists no Supervisors: {"message": "made-up refusal 403"}` {
+	if _, err := client.Supervisors(ctx); err == nil || err.Error() != `vCenter lists no Supervisors: HTTP 403 made-up refusal 403` {
 		t.Errorf("refused: error %v", err)
 	}
 }
@@ -310,5 +310,37 @@ func TestHead(t *testing.T) {
 		if TokenOK(token) != want {
 			t.Errorf("TokenOK(%q) = %v", token, !want)
 		}
+	}
+}
+
+func TestWhy(t *testing.T) {
+	for _, c := range []struct {
+		code       int
+		body, want string
+	}{
+		// vCenter's own message, the first of them.
+		{400, `{"error_type":"INVALID_ARGUMENT","messages":[{"id":"x","default_message":"The service account is not ready.","args":[]},{"default_message":"second"}]}`,
+			"HTTP 400 The service account is not ready."},
+		{403, `{"message": "made-up refusal 403"}`, "HTTP 403 made-up refusal 403"},
+		{401, `{"error_description":"no session"}`, "HTTP 401 no session"},
+		// No message: what kind of error it is.
+		{404, `{"error_type":"NOT_FOUND","messages":[]}`, "HTTP 404 NOT_FOUND"},
+		{500, `{"error":"broken"}`, "HTTP 500 broken"},
+		// Nothing that says why: the code alone.
+		{503, ``, "HTTP 503"}, {503, `{}`, "HTTP 503"}, {502, `null`, "HTTP 502"}, {0, ``, "HTTP 000"},
+		{404, `{"error_type":null,"messages":[]}`, "HTTP 404"},
+		// Not an answer of vCenter's own: its start, as it came, on one line.
+		{502, "<html>\n<body>Bad Gateway</body>", "HTTP 502 <html> <body>Bad Gateway</body>"},
+		{500, `{"value":{"messages":[{"default_message":"older API"}]}}`, `HTTP 500 {"value":{"messages":[{"default_message":"older API"}]}}`},
+		{500, `["a"]`, `HTTP 500 ["a"]`},
+		{500, `{"message": "one\ntwo\u0007"}`, "HTTP 500 one two"},
+	} {
+		if got := (Answer{c.code, []byte(c.body)}).Why(); got != c.want {
+			t.Errorf("Why of %d %q = %q, want %q", c.code, c.body, got, c.want)
+		}
+	}
+	long := Answer{500, []byte(`{"message":"` + strings.Repeat("é", 400) + `"}`)}
+	if got := long.Why(); got != "HTTP 500 "+strings.Repeat("é", 150) {
+		t.Errorf("a long message is cut to %d bytes: %q", len(got), got)
 	}
 }

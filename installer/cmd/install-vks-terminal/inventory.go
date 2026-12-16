@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -159,32 +160,46 @@ func (in *installer) sweep(ctx context.Context, ns string) (*inventory, error) {
 	return found, nil
 }
 
+// report is where what is there is shown: the console, for an install's check, or --status's
+// lines on standard output.
+type report interface {
+	Info(format string, a ...any)
+	Note(format string, a ...any)
+}
+
+// shown writes what a run shows as the console does: a line that says something, and lines under
+// it. --status writes its report to standard output with it.
+type shown struct{ out io.Writer }
+
+func (to shown) Info(format string, a ...any) { fmt.Fprintf(to.out, "==> "+format+"\n", a...) }
+func (to shown) Note(format string, a ...any) { fmt.Fprintf(to.out, "    "+format+"\n", a...) }
+
 // show says what a sweep of ns found.
-func (in *installer) show(ns string, found *inventory) {
+func (in *installer) show(to report, ns string, found *inventory) {
 	if len(found.ours) > 0 {
-		in.con.Note("%s's objects in %s:", product, ns)
+		to.Note("%s's objects in %s:", product, ns)
 		for _, object := range found.ours {
-			in.con.Note("  %s", object)
+			to.Note("  %s", object)
 		}
 	} else {
-		in.con.Note("No object of %s in %s", product, ns)
+		to.Note("No object of %s in %s", product, ns)
 	}
 	if len(found.vcenters) > 0 {
-		in.con.Note("%s", vcentersHeading(ns))
+		to.Note("%s", vcentersHeading(ns))
 		for _, object := range found.vcenters {
-			in.con.Note("  %s", object)
+			to.Note("  %s", object)
 		}
 	}
 	if len(found.theirs) > 0 {
-		in.con.Note("Other objects in %s (the Supervisor's, or someone else's; never deleted here):", ns)
+		to.Note("Other objects in %s (the Supervisor's, or someone else's; never deleted here):", ns)
 		for _, object := range found.theirs {
-			in.con.Note("  %s", object)
+			to.Note("  %s", object)
 		}
 	}
 	if len(found.unchecked) > 0 {
-		in.con.Note("Types that could not be listed in %s, so not checked:", ns)
+		to.Note("Types that could not be listed in %s, so not checked:", ns)
 		for _, u := range found.unchecked {
-			in.con.Note("  %s", u)
+			to.Note("  %s", u)
 		}
 	}
 }
