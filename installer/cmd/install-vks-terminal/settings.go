@@ -14,8 +14,8 @@ import (
 )
 
 // installedSetting is a setting in the configuration vCenter recorded for the installed service
-// (JSON as this installer sends it, or YAML): requiredPrivilege, toolboxImage, idleSignOutMinutes
-// or vcenter.address. It is empty if the configuration has none; ok is false if it cannot tell.
+// (JSON as this installer sends it, or YAML): requiredPrivilege, toolboxImage, idleSignOutMinutes,
+// directAddress or vcenter.address. It is empty if the configuration has none; ok is false if it cannot tell.
 //
 // It is not a YAML parser, on purpose. It reads YAML with each setting on a line of its own, and
 // its value there too (vcenter may also be a flow mapping, {host: a, address: b}; a name under

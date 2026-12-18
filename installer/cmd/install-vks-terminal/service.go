@@ -360,11 +360,13 @@ func (in *installer) serviceValues() ([]byte, error) {
 		Privilege  string     `json:"requiredPrivilege,omitempty"`
 		Image      string     `json:"toolboxImage,omitempty"`
 		Idle       *int       `json:"idleSignOutMinutes,omitempty"`
+		Direct     string     `json:"directAddress,omitempty"`
 	}{
 		VCenter:    vcenter{in.o.vcenter, in.o.vcAddress, strings.TrimRight(in.trusted, "\n")},
 		Supervisor: supervisor{in.sup.Endpoint},
 		Privilege:  in.o.privilege,
 		Image:      in.o.toolboxImage,
+		Direct:     in.o.directAddress,
 	}
 	if in.o.idle != "" {
 		n, err := strconv.Atoi(in.o.idle)
@@ -461,6 +463,19 @@ func (in *installer) keepSettings(record vsphere.Answer) error {
 		if v != "" && v != d {
 			in.o.idle = v
 			in.con.Note("keeping --idle-sign-out %s from the last install (this version's default: %s)", v, d)
+		}
+	}
+	if in.o.directAddress == "" {
+		v, err := kept("directAddress", "--direct-address")
+		if err != nil {
+			return err
+		}
+		if v != "" && !directName.MatchString(v) {
+			return fmt.Errorf("the installed service's directAddress is %s, not a host name or an address: nothing changed. Pass --direct-address, or --reset-settings to turn it off.", v)
+		}
+		if v != "" {
+			in.o.directAddress = v
+			in.con.Note("keeping --direct-address %s from the last install: the terminal stays open to the users of vSphere Namespaces there (--reset-settings turns it off)", v)
 		}
 	}
 	if in.o.toolboxImage != "" {
@@ -783,6 +798,11 @@ func (in *installer) applied(ctx context.Context) (unmet string, lasting bool) {
 		default:
 			return fmt.Sprintf("the server's settings are not this install's yet: %s is %s, not this version's default, %s", key, orNone(got), orNone(want)), false
 		}
+	}
+	// directAddress is off unless an install sends it, in every version: one that the server still
+	// has from before, as after --reset-settings, is not this install's.
+	if _, got, _, plain := held("", doc.At(has, "directAddress")); doc.At(sent, "directAddress") == nil && (got != "" || !plain) {
+		return "the server's settings are not this install's yet: directAddress is still set, which this install leaves off", false
 	}
 	deployment, unmet, lasting := read("/apis/apps/v1/namespaces/"+in.ns+"/deployments/"+serviceName, "the server's Deployment")
 	if unmet != "" {

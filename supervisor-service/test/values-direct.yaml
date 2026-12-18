@@ -1,0 +1,8 @@
+#! © Broadcom. All Rights Reserved.
+#! The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
+#! SPDX-License-Identifier: Apache-2.0
+
+#! On top of values.yaml: the terminal open to the users of vSphere Namespaces, at this address.
+#@data/values
+---
+directAddress: terminal.example.com

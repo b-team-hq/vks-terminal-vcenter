@@ -46,6 +46,12 @@ type Settings struct {
 	// this many minutes, removing their tokens from their toolbox pod. Unset means 60; 0 never
 	// signs anyone out for being idle.
 	IdleSignOutMinutes *int `json:"idleSignOutMinutes"`
+	// DirectAddress, if set, opens the terminal to the users of vSphere Namespaces, who have no
+	// privilege in vCenter: they open https://<DirectAddress>/ and sign in to the Supervisor with
+	// their user name and password. It is the name or address (with a port, if not 443) that they
+	// reach the server's Service at, and that the link in each vSphere Namespace names. Empty
+	// (the default) leaves the terminal to the vSphere Client.
+	DirectAddress string `json:"directAddress"`
 
 	roots *x509.CertPool
 }
@@ -71,6 +77,11 @@ func Load(path string) (*Settings, error) {
 
 // digestRef is an image reference pinned by digest.
 var digestRef = regexp.MustCompile(`^[^@\s]+@sha256:[0-9a-f]{64}$`)
+
+// hostPort is a DNS name or an IPv4 address, with a port or without: what DirectAddress may be.
+// It goes into a link that users follow and into an admission policy's expression, so nothing
+// else is taken.
+var hostPort = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?$`)
 
 // Parse reads settings from JSON and checks them.
 func Parse(b []byte) (*Settings, error) {
@@ -102,6 +113,9 @@ func Parse(b []byte) (*Settings, error) {
 	}
 	if s.RequiredPrivilege == "" {
 		s.RequiredPrivilege = "Namespaces.Manage"
+	}
+	if s.DirectAddress != "" && !hostPort.MatchString(s.DirectAddress) {
+		return nil, fmt.Errorf("directAddress %q is not a host name or an address, with a port or without", s.DirectAddress)
 	}
 	roots, n := x509.NewCertPool(), 0
 	rest := []byte(s.VCenter.CABundle)

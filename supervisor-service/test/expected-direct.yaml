@@ -1,0 +1,304 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vks-terminal-vcenter
+  labels:
+    app.kubernetes.io/part-of: vks-terminal-vcenter
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: vks-terminal-vcenter
+  labels:
+    app.kubernetes.io/part-of: vks-terminal-vcenter
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - get
+  - list
+  - create
+  - delete
+- apiGroups:
+  - ""
+  resources:
+  - pods/log
+  verbs:
+  - get
+- apiGroups:
+  - ""
+  resources:
+  - pods/exec
+  verbs:
+  - create
+  - get
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  - configmaps
+  verbs:
+  - create
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  resourceNames:
+  - vks-terminal-vcenter-tls
+  verbs:
+  - get
+- apiGroups:
+  - ""
+  resources:
+  - configmaps
+  resourceNames:
+  - vks-terminal-vcenter-certificate
+  verbs:
+  - get
+  - update
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vks-terminal-vcenter
+  labels:
+    app.kubernetes.io/part-of: vks-terminal-vcenter
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: vks-terminal-vcenter
+subjects:
+- kind: ServiceAccount
+  name: vks-terminal-vcenter
+  namespace: svc-vks-terminal-vcenter-abcde
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vks-terminal-vcenter-settings
+  labels:
+    app.kubernetes.io/part-of: vks-terminal-vcenter
+data:
+  settings.json: '{"directAddress":"terminal.example.com","idleSignOutMinutes":60,"namespace":"svc-vks-terminal-vcenter-abcde","requiredPrivilege":"Namespaces.Manage","supervisor":{"endpoint":"192.0.2.10"},"toolboxImage":"ghcr.io/b-team-hq/vks-terminal/vks-terminal@sha256:e4c7155eded510559e87966bab6aa75738aba25b9db1120312040671eade4268","vcenter":{"address":"","caBundle":"-----BEGIN CERTIFICATE-----\nnot a certificate: the templates only pass it on\n-----END CERTIFICATE-----\n","host":"vcenter.example.com"}}'
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vks-terminal-vcenter
+  labels:
+    app.kubernetes.io/name: vks-terminal-vcenter
+    app.kubernetes.io/part-of: vks-terminal-vcenter
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: vks-terminal-vcenter
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: vks-terminal-vcenter
+        app.kubernetes.io/part-of: vks-terminal-vcenter
+      annotations:
+        vks-terminal-vcenter.b-team-hq.github.io/settings: 4065bf766e848a6a0b373bc8a778ae3b693450ef9f9289d711b71fc89d2ac243
+    spec:
+      serviceAccountName: vks-terminal-vcenter
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+      containers:
+      - name: server
+        image: registry.example.com/vks-terminal-vcenter@sha256:0000000000000000000000000000000000000000000000000000000000000000
+        env:
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        ports:
+        - name: https
+          containerPort: 8443
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: 8443
+            scheme: HTTPS
+          periodSeconds: 10
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: "0"
+            memory: "0"
+          limits:
+            cpu: 500m
+            memory: 256Mi
+        volumeMounts:
+        - name: settings
+          mountPath: /etc/vks-terminal-vcenter
+          readOnly: true
+      volumes:
+      - name: settings
+        configMap:
+          name: vks-terminal-vcenter-settings
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vks-terminal-vcenter
+  labels:
+    app.kubernetes.io/part-of: vks-terminal-vcenter
+spec:
+  type: LoadBalancer
+  selector:
+    app.kubernetes.io/name: vks-terminal-vcenter
+  ports:
+  - name: https
+    port: 443
+    targetPort: 8443
+    protocol: TCP
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: vks-terminal-vcenter-signpost
+  labels:
+    app.kubernetes.io/part-of: vks-terminal-vcenter
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - namespaces
+  verbs:
+  - list
+- apiGroups:
+  - apps
+  resources:
+  - deployments
+  verbs:
+  - create
+- apiGroups:
+  - apps
+  resources:
+  - deployments
+  resourceNames:
+  - open-vks-terminal
+  verbs:
+  - get
+  - update
+  - delete
+- apiGroups:
+  - admissionregistration.k8s.io
+  resources:
+  - validatingadmissionpolicies
+  resourceNames:
+  - vks-terminal-vcenter-signpost
+  verbs:
+  - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: vks-terminal-vcenter-signpost
+  labels:
+    app.kubernetes.io/part-of: vks-terminal-vcenter
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: vks-terminal-vcenter-signpost
+subjects:
+- kind: ServiceAccount
+  name: vks-terminal-vcenter
+  namespace: svc-vks-terminal-vcenter-abcde
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: vks-terminal-vcenter-signpost
+  labels:
+    app.kubernetes.io/part-of: vks-terminal-vcenter
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+      - key: vSphereClusterID
+        operator: Exists
+    resourceRules:
+    - apiGroups:
+      - apps
+      apiVersions:
+      - '*'
+      operations:
+      - CREATE
+      - UPDATE
+      resources:
+      - deployments
+      - deployments/scale
+  matchConditions:
+  - name: the-link
+    expression: object.metadata.name == "open-vks-terminal"
+  - name: not-kubernetes-itself
+    expression: '!(request.userInfo.username.startsWith("system:serviceaccount:kube-system:") || request.userInfo.username == "system:kube-controller-manager" || (has(request.userInfo.groups) && request.userInfo.groups.exists(g, g == "system:masters")))'
+  validations:
+  - expression: request.userInfo.username == "system:serviceaccount:svc-vks-terminal-vcenter-abcde:vks-terminal-vcenter"
+    message: 'open-vks-terminal is VKS Terminal''s link to the terminal: only VKS Terminal creates or changes a Deployment of that name'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: vks-terminal-vcenter-signpost
+  labels:
+    app.kubernetes.io/part-of: vks-terminal-vcenter
+spec:
+  policyName: vks-terminal-vcenter-signpost
+  validationActions:
+  - Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: vks-terminal-vcenter-signpost-publisher
+  labels:
+    app.kubernetes.io/part-of: vks-terminal-vcenter
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups:
+      - apps
+      apiVersions:
+      - '*'
+      operations:
+      - CREATE
+      - UPDATE
+      resources:
+      - deployments
+  matchConditions:
+  - name: the-server
+    expression: request.userInfo.username == "system:serviceaccount:svc-vks-terminal-vcenter-abcde:vks-terminal-vcenter"
+  validations:
+  - expression: object.metadata.name == "open-vks-terminal"
+    message: VKS Terminal creates and changes no Deployment but its link, open-vks-terminal
+  - expression: has(object.spec.replicas) && object.spec.replicas == 0
+    message: VKS Terminal's link has no replicas
+  - expression: has(object.metadata.annotations) && "vks-terminal-vcenter.b-team-hq.github.io/open" in object.metadata.annotations && object.metadata.annotations["vks-terminal-vcenter.b-team-hq.github.io/open"] == "https://terminal.example.com/"
+    message: VKS Terminal's link holds the address https://terminal.example.com/ and no other
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: vks-terminal-vcenter-signpost-publisher
+  labels:
+    app.kubernetes.io/part-of: vks-terminal-vcenter
+spec:
+  policyName: vks-terminal-vcenter-signpost-publisher
+  validationActions:
+  - Deny

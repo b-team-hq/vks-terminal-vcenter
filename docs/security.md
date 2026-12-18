@@ -24,6 +24,7 @@ parts work together is in [architecture.md](architecture.md).
 | The user's Supervisor token | The server's memory, and the user's toolbox pod | Ten hours from sign-in at most; until sign-out (which deletes the pod), or an idle hour (`idleSignOutMinutes`) | Whatever the user can on the Supervisor |
 | A token for each VKS cluster | The server's memory, and the user's toolbox pod | As the Supervisor token | Whatever the user can in that cluster |
 | A terminal ticket | The server's memory, and the websocket URL | One minute, used once | Open the user's terminal |
+| A direct session (only with `directAddress`) | The server's memory, and the page's memory | As the Supervisor token; a reload drops the page's copy | Act as the signed-in user on this server |
 | The server's TLS key | The Secret `vks-terminal-vcenter-tls` | Until `--remove` | Answer as the server to vCenter's plugin proxy |
 
 The pods keep tokens on a memory-backed volume, never on a disk. Credentials live in two places,
@@ -60,13 +61,62 @@ already paste a file in; uploads make bringing in a program easier, which the po
 privileges bounds. Nothing scans uploaded files. The Supervisor's audit log names the server's
 service account for the exec, not the user, so the server logs every upload by user name.
 
+## Direct sign-in
+
+Off unless `directAddress` is set ([how it works](architecture.md#direct-sign-in-for-the-users-of-vsphere-namespaces)).
+It opens the terminal to users vCenter does not vouch for, so it changes what is trusted:
+
+- **The Supervisor says who the user is**, once, at sign-in: the user is the subject of the token
+  it returns for the user name and password. After that the browser proves it with a session, 32
+  random bytes in a header, which the page keeps in memory only: no cookie, so another site cannot
+  make the browser send it, and nothing in the browser's storage.
+- **Who gets in:** a user who, with their own token, may list the clusters of at least one vSphere
+  Namespace. View is enough. The server asks again every minute and signs out a user who lost a
+  vSphere Namespace they had.
+- **The user still acts as themselves**, with the same toolbox pod and the same limits as above.
+- **The server's address is reachable by those users**, not only by vCenter: its sign-in form is
+  open to whoever can reach the address. Five failed sign-ins in five minutes lock a user name, at
+  most 16 sign-ins talk to the Supervisor at once, and at most 50 users are signed in this way.
+- **The link is as trustworthy as its name.** Users are told to open the Deployment
+  `open-vks-terminal`, and only the server can create or change one of that name in a vSphere
+  Namespace: an admission policy refuses everyone else, a vSphere administrator included. The
+  server's own rights to Deployments are limited by a second policy to that one, with no replicas
+  and the configured address.
+
+What it does not do yet, and what to weigh before turning it on:
+
+- **A page that asks for SSO passwords.** The password goes to the server, as it does in the
+  vSphere Client's way in, but here the user reached the page through a link, not through vCenter.
+  The server's certificate is self-signed, so browsers warn until it is given one they trust; a
+  user who learns to click through that warning can be sent to another page that looks the same.
+- **Password guesses reach SSO through it.** Whoever can reach the address can try a user name
+  and password, as they can at the Supervisor's own sign-in. The server counts failures by the name
+  typed (five in five minutes), apart from the vSphere Client's sign-ins, so nobody locks a vSphere
+  administrator out of the plugin from here; vCenter's own lockout policy for SSO users still
+  applies to every try that reaches it.
+- **A look-alike link.** Whoever may create Deployments in a vSphere Namespace (Edit) can create
+  one under another name with another address in it. Only the name `open-vks-terminal` is
+  protected: tell users that name.
+- **Tokens outlive the access.** A user who lost a vSphere Namespace is signed out and their pod
+  deleted within about a minute, but a cluster token they copied out before then still works until
+  it expires, ten hours from sign-in at most. The Supervisor offers no way to revoke it.
+- **Toolbox pods are not limited on the network.** They reach what pods in the service's vSphere
+  Namespace reach. With vSphere administrators only, that was theirs to reach anyway; a View user
+  now has a shell there.
+- **More users in the shared vSphere Namespace.** The boundary above holds, and matters more: a
+  user's tokens are only as safe as that vSphere Namespace.
+- **A service that installs admission policies.** The package holds cluster-wide rights it did not
+  need before: listing namespaces, and creating Deployments anywhere, held to the link by a policy
+  it ships itself. If that policy were removed while the ClusterRole stayed, the service account
+  could create any Deployment in any vSphere Namespace.
+
 ## The page
 
 - **Nothing secret in it.** The page holds no settings and no credentials. It reads the session
   token from the vSphere Client SDK, which it loads from vCenter, and sends it only in a header to
   its own server.
 - **Content-Security-Policy:** scripts and connections from the page's own origin only (vCenter's,
-  through its plugin proxy); styles and images from there, plus inline styles and `data:` images;
+  through its plugin proxy, or the server's own with direct sign-in); styles and images from there, plus inline styles and `data:` images;
   framed only by that origin; no form targets, no base URL. The page is served `no-store`.
 - **The ticket is in the websocket URL**, as browsers allow no headers there. It is valid for one
   minute and once. The server never logs a URL's query; vCenter's proxy may.

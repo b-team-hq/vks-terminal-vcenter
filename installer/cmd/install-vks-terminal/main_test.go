@@ -126,7 +126,7 @@ func TestParse(t *testing.T) {
 	t.Setenv("VSPHERE_USER", "someone@vsphere.local")
 	all := "--vcenter vc.example.com --supervisor one --ca ca.pem --files dir/ --registry registry.example.com/vks/ " +
 		"--resolve vc.example.com:443:192.0.2.1 --resolve sup.example.com:6443:192.0.2.2 --vcenter-address 192.0.2.3 --privilege Demo.Use " +
-		"--toolbox-image a/b@sha256:abc --idle-sign-out 5 --keep-service --reset-settings --yes --remove --remove"
+		"--toolbox-image a/b@sha256:abc --idle-sign-out 5 --direct-address terminal.example.com:8443 --keep-service --reset-settings --yes --remove --remove"
 	for _, c := range []struct {
 		args string
 		want options
@@ -137,7 +137,7 @@ func TestParse(t *testing.T) {
 		{all, options{
 			mode: "remove", vcenter: "vc.example.com", supervisor: "one", user: "someone@vsphere.local", ca: "ca.pem", files: "dir",
 			registry: "registry.example.com/vks", resolves: []string{"vc.example.com:443:192.0.2.1", "sup.example.com:6443:192.0.2.2"},
-			vcAddress: "192.0.2.3", privilege: "Demo.Use", toolboxImage: "a/b@sha256:abc", idle: "5", keepService: true, resetSettings: true, yes: true,
+			vcAddress: "192.0.2.3", privilege: "Demo.Use", toolboxImage: "a/b@sha256:abc", idle: "5", directAddress: "terminal.example.com:8443", keepService: true, resetSettings: true, yes: true,
 		}, ""},
 		// A value is the next argument, whatever it looks like.
 		{"--privilege --yes", options{user: "someone@vsphere.local", privilege: "--yes"}, ""},
@@ -213,6 +213,14 @@ func TestCheck(t *testing.T) {
 		{"minutes below none", base(func(o *options) { o.idle = "-1" }), "--idle-sign-out takes minutes, 0 to 600", nil},
 		{"minutes in words", base(func(o *options) { o.idle = "soon" }), "--idle-sign-out takes minutes, 0 to 600", nil},
 		{"minutes of four digits", base(func(o *options) { o.idle = "0060" }), "--idle-sign-out takes minutes, 0 to 600", nil},
+		{"a direct address", base(func(o *options) { o.directAddress = "terminal.example.com" }), "", nil},
+		{"a direct address with a port", base(func(o *options) { o.directAddress = "192.0.2.7:8443" }), "", nil},
+		{"a direct address as a browser has it", base(func(o *options) { o.directAddress = "https://terminal.example.com/" }),
+			"--direct-address takes a host name or an address, with a port or without, e.g. terminal.example.com", nil},
+		{"a direct address with a quote", base(func(o *options) { o.directAddress = `terminal.example.com"` }),
+			"--direct-address takes a host name or an address, with a port or without, e.g. terminal.example.com", nil},
+		{"a direct address with a blank", base(func(o *options) { o.directAddress = "terminal example.com" }),
+			"--direct-address takes a host name or an address, with a port or without, e.g. terminal.example.com", nil},
 		{"a pinned image", base(func(o *options) { o.toolboxImage = "registry.example.com/a/b" + digest }), "", nil},
 		{"an image by its tag", base(func(o *options) { o.toolboxImage = "registry.example.com/a/b:1.0" }),
 			"--toolbox-image registry.example.com/a/b:1.0 has no digest. Users' tokens go into pods of this image, so whoever can move its tag could change them: pin it as IMAGE@sha256:DIGEST.", nil},

@@ -100,6 +100,70 @@ deleted five minutes after it was asked to is logged on each pass ("could not re
 of ..."), so the server's log shows what is outstanding. A pod whose host never answers again keeps
 any tokens it was not wiped of until they expire or the pod is gone.
 
+## Direct sign-in, for the users of vSphere Namespaces
+
+Off unless `directAddress` is set. A user with only a role in a vSphere Namespace holds no vCenter
+privilege, so the vSphere Client shows them no plugin and vCenter cannot vouch for them. With the
+setting, the server also serves the page at its own address, `https://<directAddress>/`, and the
+Supervisor says who the user is instead:
+
+```text
+browser ──▶ server :443 (its own address) ──▶ Supervisor /wcp/login (who is this? and their token)
+                  │                       └──▶ Supervisor Kubernetes API, as the user (may they list clusters?)
+                  └──▶ Supervisor Kubernetes API ──▶ toolbox pod (exec)
+```
+
+1. The page, opened outside the vSphere Client, finds no vSphere Client SDK and asks the server
+   (`POST /api/session`, with no session). The server answers `direct`, and the page shows a form
+   for a user name and a password. Without the setting the server answers as before, and the page
+   says to open it from the vSphere Client.
+2. `POST /api/direct/signin` takes both. The server refuses a name with a colon or a control
+   character (the Supervisor reads the name and password as one `name:password` text), sends them
+   to `/wcp/login`, and clears the password as in the sign-in above. **The user is the subject of
+   the token the Supervisor returns**, never the name that was typed.
+3. The Supervisor signs in every SSO user, so the server then checks the user has a vSphere
+   Namespace: with the user's own token, it lists the vSphere Namespaces the Supervisor gives for
+   them (`/wcp/workloads`) and asks for the clusters of each
+   (`GET /apis/cluster.x-k8s.io/v1beta1/namespaces/<name>/clusters?limit=1`). One that answers is
+   enough. None: 403, and nothing is kept. An answer that cannot be read is neither: 502.
+4. The server keeps the token as for any signed-in user and answers with a **session**: 32 random
+   bytes, which the page keeps in memory only and sends in the `X-VKS-Terminal-Session` header on
+   every later call. No cookie, and nothing in the browser's storage: a reload asks for the
+   password again, and returns to the same shell. A user has at most 8 sessions (the oldest ends),
+   and at most 50 users are signed in this way at once.
+5. Every minute the server asks again, for every vSphere Namespace each such user had. A 403 where
+   there was a 200 signs the user out as **Sign out and delete toolbox** does: their terminals end
+   with the reason, their sessions end, and their pod is deleted. An answer that cannot be read
+   signs nobody out. Signing out, the idle time and expiry work as for the vSphere Client's users.
+
+From there on nothing differs: the same toolbox pod, in the service's vSphere Namespace, with the
+user's own tokens. The vSphere Client's way in is unchanged, and a call with an `X-VC-Session`
+header is always answered by it.
+
+**The link.** So that a user finds the address where they already are, the server
+([`internal/signpost`](../server/internal/signpost/signpost.go)) keeps a Deployment named
+`open-vks-terminal` in every vSphere Namespace of the Supervisor (a namespace with the label
+`vSphereClusterID`, that is not a Supervisor Service's): no replicas, so no pod ever runs, and the
+annotation `vks-terminal-vcenter.b-team-hq.github.io/open` with the address. The Local Consumption
+Interface lists Deployments and shows an address in their YAML as a link. The server puts the links
+right at start and every five minutes.
+
+Two ValidatingAdmissionPolicies in the package make the name worth trusting:
+
+- `vks-terminal-vcenter-signpost`: in a vSphere Namespace, only the server's service account
+  creates or changes a Deployment named `open-vks-terminal`, or its scale. Kubernetes' own
+  controllers are let through; deleting it is left to whoever may delete Deployments, and the
+  server puts it back.
+- `vks-terminal-vcenter-signpost-publisher`: the server's service account creates and changes no
+  Deployment but that one, with no replicas and with exactly this address. Kubernetes cannot limit
+  a create by name, so its ClusterRole allows creating any Deployment; this policy takes that back.
+
+Each link is owned by the first policy (an owner reference), so Kubernetes deletes the links when
+the policy goes, with the service or when the setting is emptied: no link outlasts what protects
+it, and the server places none while it cannot read that policy. A Deployment of that name that was
+there before and has no replicas is replaced; one with replicas is someone's workload, and is left
+alone and reported in the server's log.
+
 ## The toolbox pod
 
 The server's service account creates each user's pod (`toolbox-<user>-<hash>`) in the service's
@@ -224,6 +288,18 @@ The service's Role, in its own vSphere Namespace only:
 The server reads vCenter's and the Supervisor's APIs only as the user (their session, their
 tokens), never with credentials of its own.
 
+With `directAddress` set, the package adds a ClusterRole and its binding for the links, and the two
+policies above:
+
+| Resource | Verbs | Why |
+| --- | --- | --- |
+| namespaces | list | which namespaces are vSphere Namespaces |
+| deployments (apps) | create; get, update, delete on `open-vks-terminal` | the link; the publisher policy limits create to that name |
+| validatingadmissionpolicies | get on `vks-terminal-vcenter-signpost` | its UID, which owns the links |
+
+It reads no workload, Secret or ConfigMap of any vSphere Namespace, and the access checks of direct
+sign-in are made as the user, not with these rights.
+
 ## Certificates
 
 The server generates a self-signed RSA-3072 certificate on first start, keeps it in the Secret
@@ -250,6 +326,7 @@ The installer writes the service's settings; the Supervisor passes them to the p
 | `requiredPrivilege` | `Namespaces.Manage` | the privilege a user needs on the root folder (`--privilege`) |
 | `toolboxImage` | VKS Terminal's toolbox for Kubernetes 1.36, by digest | the toolbox pods' image (`--toolbox-image`) |
 | `idleSignOutMinutes` | 60 | minutes without opening a terminal or typing in one before a user is signed out; 0 never (`--idle-sign-out`) |
+| `directAddress` | none | the name or address, with a port if not 443, at which the users of vSphere Namespaces open the terminal and sign in to the Supervisor themselves; none leaves the terminal to the vSphere Client (`--direct-address`) |
 
 ## What the installer makes and removes
 
@@ -267,6 +344,12 @@ whole:
 | The vSphere Namespace | the TLS Secret and the certificate ConfigMap | the server | its type and its name: `vks-terminal-vcenter-tls`, `vks-terminal-vcenter-certificate` |
 | The vSphere Namespace | the users' toolbox pods | the server | the label `app.kubernetes.io/name: vks-terminal-vcenter-toolbox` with the annotation that names its user, as the server finds them itself |
 | The vSphere Namespace | a Package for each version of the service that vCenter has | vCenter | its type, `packages.data.packaging.carvel.dev` (or `packagemetadatas`), and a name that starts with the service's ID |
+
+With `directAddress` set there is a third place, which **`--status` and `--remove` do not read
+yet**: the ClusterRole, ClusterRoleBinding and the two policies with their bindings (all named
+`vks-terminal-vcenter-signpost…`, made by the Supervisor from the package and deleted by it when the
+service is uninstalled), and the links (a Deployment `open-vks-terminal` in each vSphere Namespace,
+made by the server and deleted by Kubernetes with the policy that owns them).
 
 `--status` shows all of it: whether each Supervisor has the service, the service and its versions in
 vCenter, the plugin, and every object in the vSphere Namespace, of every type the Supervisor's API
@@ -417,3 +500,6 @@ server also serves next to the page). The server's `make test-image` fails if a 
 
 The server logs requests (method, path, status, duration), sign-ins, terminal connections and
 uploads (the file's path in the home folder, its size and how the upload ended) by user name. It never logs passwords, tokens, session tokens, tickets or what the terminal carries.
+A direct sign-in is logged by the name the Supervisor gave, with how many vSphere Namespaces the
+user has; one that is refused is logged without the name that was typed, which may be a password
+typed into the wrong field. The links are logged when their count changes.

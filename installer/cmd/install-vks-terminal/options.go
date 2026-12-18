@@ -55,10 +55,15 @@ const usage = `usage: install-vks-terminal [options] [--install]
   --toolbox-image IMAGE   the users' toolbox image, by digest (default: the service's)
   --idle-sign-out MINUTES sign out a user who has not opened a terminal or typed in one for this
                           long, removing their tokens from their toolbox pod; 0 never (default 60)
+  --direct-address ADDR   also open the terminal to the users of vSphere Namespaces, who have no
+                          privilege in vCenter: they open https://ADDR/ and sign in to the
+                          Supervisor there, and every vSphere Namespace gets a link to it that the
+                          Local Consumption Interface shows. ADDR is the name or address (with a
+                          port, if not 443) at which they reach the server (default: off)
   --reset-settings        on an upgrade, use only this run's options and the new version's defaults
-                          (without it, --vcenter-address, --privilege, --idle-sign-out and a
-                          --toolbox-image from another repository, given at the last install or
-                          upgrade, are kept unless given again)
+                          (without it, --vcenter-address, --privilege, --idle-sign-out,
+                          --direct-address and a --toolbox-image from another repository, given at
+                          the last install or upgrade, are kept unless given again)
   --yes                   answer yes to every question, except whether to trust a CA
 
   --version               this installer's version
@@ -74,6 +79,7 @@ type options struct {
 	resolves                  []string
 
 	vcAddress, privilege, toolboxImage, idle string
+	directAddress                            string
 	keepService, resetSettings, yes          bool
 
 	// cas is the certificates in the file --ca names.
@@ -123,6 +129,8 @@ func parse(args []string) (*options, error) {
 			into = &o.toolboxImage
 		case "--idle-sign-out":
 			into = &o.idle
+		case "--direct-address":
+			into = &o.directAddress
 		case "--resolve":
 			v, err := value()
 			if err != nil {
@@ -164,9 +172,11 @@ func parse(args []string) (*options, error) {
 }
 
 var (
-	minutes      = regexp.MustCompile(`^[0-9]{1,3}$`)
-	digest       = regexp.MustCompile(`@sha256:[0-9a-f]{64}$`)
-	hostName     = regexp.MustCompile(`^[A-Za-z0-9.-]+(:[0-9]+)?$`)
+	minutes  = regexp.MustCompile(`^[0-9]{1,3}$`)
+	digest   = regexp.MustCompile(`@sha256:[0-9a-f]{64}$`)
+	hostName = regexp.MustCompile(`^[A-Za-z0-9.-]+(:[0-9]+)?$`)
+	// What the service takes for directAddress (its values schema, and the server's settings).
+	directName   = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?$`)
 	registryName = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?(:[0-9]+)?(/[a-z0-9]+([._-][a-z0-9]+)*)*$`)
 )
 
@@ -187,6 +197,9 @@ func (o *options) check(con *console.Console, dialer *trust.Dialer) error {
 		if n, _ := strconv.Atoi(o.idle); !minutes.MatchString(o.idle) || n > 600 {
 			return errors.New("--idle-sign-out takes minutes, 0 to 600")
 		}
+	}
+	if o.directAddress != "" && !directName.MatchString(o.directAddress) {
+		return errors.New("--direct-address takes a host name or an address, with a port or without, e.g. terminal.example.com")
 	}
 	if o.toolboxImage != "" && !digest.MatchString(o.toolboxImage) {
 		return fmt.Errorf("--toolbox-image %s has no digest. Users' tokens go into pods of this image, so whoever "+

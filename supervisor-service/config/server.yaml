@@ -7,6 +7,9 @@
 #! the ConfigMap that publishes its certificate.
 #! Everything here, and what the server makes, is labelled app.kubernetes.io/part-of:
 #! vks-terminal-vcenter, by which the installer's --status and --remove find it.
+#! With directAddress set, it also keeps a link to the terminal in every vSphere Namespace: the last
+#! part of this file is what that takes, outside the service's vSphere Namespace, and is left out
+#! otherwise.
 #@ load("@ytt:data", "data")
 #@ load("@ytt:json", "json")
 #@ load("@ytt:sha256", "sha256")
@@ -160,3 +163,138 @@ spec:
       port: 443
       targetPort: 8443
       protocol: TCP
+#@ if data.values.directAddress:
+#! The link to the terminal, for the users of vSphere Namespaces: a Deployment named
+#! open-vks-terminal with no replicas, in every vSphere Namespace, whose annotation holds the
+#! address. The Local Consumption Interface lists it and shows the address as a link. The server
+#! keeps the links (server/internal/signpost); this is what it may do for that, and what keeps
+#! anyone else from putting another address under that name.
+#@ link = "open-vks-terminal"
+#@ publisher = "system:serviceaccount:" + data.values.namespace + ":vks-terminal-vcenter"
+#@ address = "https://" + data.values.directAddress + "/"
+#@ annotation = "vks-terminal-vcenter.b-team-hq.github.io/open"
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: vks-terminal-vcenter-signpost
+  labels:
+    app.kubernetes.io/part-of: vks-terminal-vcenter
+rules:
+  #! Which namespaces of the Supervisor are vSphere Namespaces: their names and labels.
+  - apiGroups: [""]
+    resources: [namespaces]
+    verbs: [list]
+  #! The link itself. Kubernetes cannot limit create by name: the second policy below does.
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [create]
+  - apiGroups: [apps]
+    resources: [deployments]
+    resourceNames:
+      - #@ link
+    verbs: [get, update, delete]
+  #! The policy that protects the links, for its UID: each link is owned by it, so that Kubernetes
+  #! deletes the links when the policy goes (the service uninstalled, or directAddress emptied).
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [validatingadmissionpolicies]
+    resourceNames: [vks-terminal-vcenter-signpost]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: vks-terminal-vcenter-signpost
+  labels:
+    app.kubernetes.io/part-of: vks-terminal-vcenter
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: vks-terminal-vcenter-signpost
+subjects:
+  - kind: ServiceAccount
+    name: vks-terminal-vcenter
+    namespace: #@ data.values.namespace
+---
+#! Only the server creates or changes a Deployment of the link's name, in any vSphere Namespace:
+#! whoever may make Deployments there could otherwise put another address under the name users
+#! are told to trust. Deleting it stays with whoever may delete Deployments: the server puts it
+#! back, and a vSphere administrator is never locked out of removing one.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: vks-terminal-vcenter-signpost
+  labels:
+    app.kubernetes.io/part-of: vks-terminal-vcenter
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: vSphereClusterID
+          operator: Exists
+    resourceRules:
+      - apiGroups: [apps]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [deployments, deployments/scale]
+  matchConditions:
+    - name: the-link
+      expression: #@ 'object.metadata.name == "' + link + '"'
+    #! Kubernetes' own controllers, which keep a Deployment's bookkeeping.
+    - name: not-kubernetes-itself
+      expression: >-
+        !(request.userInfo.username.startsWith("system:serviceaccount:kube-system:")
+        || request.userInfo.username == "system:kube-controller-manager"
+        || (has(request.userInfo.groups) && request.userInfo.groups.exists(g, g == "system:masters")))
+  validations:
+    - expression: #@ 'request.userInfo.username == "' + publisher + '"'
+      message: #@ link + " is VKS Terminal's link to the terminal: only VKS Terminal creates or changes a Deployment of that name"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: vks-terminal-vcenter-signpost
+  labels:
+    app.kubernetes.io/part-of: vks-terminal-vcenter
+spec:
+  policyName: vks-terminal-vcenter-signpost
+  validationActions: [Deny]
+---
+#! What the server's service account may do with Deployments, anywhere: the link, with no replicas
+#! and this address, and nothing else. Its ClusterRole has to allow create for every name.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: vks-terminal-vcenter-signpost-publisher
+  labels:
+    app.kubernetes.io/part-of: vks-terminal-vcenter
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [apps]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [deployments]
+  matchConditions:
+    - name: the-server
+      expression: #@ 'request.userInfo.username == "' + publisher + '"'
+  validations:
+    - expression: #@ 'object.metadata.name == "' + link + '"'
+      message: #@ "VKS Terminal creates and changes no Deployment but its link, " + link
+    - expression: has(object.spec.replicas) && object.spec.replicas == 0
+      message: VKS Terminal's link has no replicas
+    - expression: #@ 'has(object.metadata.annotations) && "' + annotation + '" in object.metadata.annotations && object.metadata.annotations["' + annotation + '"] == "' + address + '"'
+      message: #@ "VKS Terminal's link holds the address " + address + " and no other"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: vks-terminal-vcenter-signpost-publisher
+  labels:
+    app.kubernetes.io/part-of: vks-terminal-vcenter
+spec:
+  policyName: vks-terminal-vcenter-signpost-publisher
+  validationActions: [Deny]
+#@ end

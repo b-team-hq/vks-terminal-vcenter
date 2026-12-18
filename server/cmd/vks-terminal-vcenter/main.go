@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Command vks-terminal-vcenter serves VKS Terminal for vCenter: a vSphere Client plugin that opens
-// a terminal with kubectl and k9s, acting as the signed-in vSphere administrator. It runs as a
-// Supervisor Service; see the repository's README.
+// a terminal with kubectl and k9s, acting as the signed-in vSphere administrator. With the
+// directAddress setting it also serves the users of vSphere Namespaces, who sign in to the
+// Supervisor on the page itself. It runs as a Supervisor Service; see the repository's README.
 package main
 
 import (
@@ -23,6 +24,7 @@ import (
 	"github.com/b-team-hq/vks-terminal-vcenter/server/internal/identity"
 	"github.com/b-team-hq/vks-terminal-vcenter/server/internal/kube"
 	"github.com/b-team-hq/vks-terminal-vcenter/server/internal/settings"
+	"github.com/b-team-hq/vks-terminal-vcenter/server/internal/signpost"
 	"github.com/b-team-hq/vks-terminal-vcenter/server/internal/tokens"
 	"github.com/b-team-hq/vks-terminal-vcenter/server/internal/toolbox"
 	"github.com/b-team-hq/vks-terminal-vcenter/server/internal/wcp"
@@ -70,8 +72,16 @@ func run() error {
 		Manifest:    webui.Manifest(),
 		Refresh:     10 * time.Minute,
 		IdleSignOut: s.IdleSignOut(),
+
+		DirectAddress: s.DirectAddress,
 	}
 	go a.Run(context.Background())
+	direct := "off"
+	if s.DirectAddress != "" {
+		links := &signpost.Publisher{Kube: k, Address: s.DirectAddress, Image: s.ToolboxImage}
+		go links.Run(context.Background())
+		direct = links.URL()
+	}
 	srv := &http.Server{
 		Addr:              env("LISTEN", ":8443"),
 		Handler:           a.Handler(),
@@ -83,8 +93,8 @@ func run() error {
 		MaxHeaderBytes: 64 << 10,
 		ErrorLog:       log.New(os.Stderr, "http: ", log.LstdFlags|log.LUTC),
 	}
-	log.Printf("vks-terminal-vcenter %s: vCenter %s, Supervisor %s, vSphere Namespace %s, toolbox %s, idle sign-out %s, listening on %s",
-		version, s.VCenter.Host, s.Supervisor.Endpoint, s.Namespace, s.ToolboxImage, a.IdleSignOut, srv.Addr)
+	log.Printf("vks-terminal-vcenter %s: vCenter %s, Supervisor %s, vSphere Namespace %s, toolbox %s, idle sign-out %s, direct sign-in %s, listening on %s",
+		version, s.VCenter.Host, s.Supervisor.Endpoint, s.Namespace, s.ToolboxImage, a.IdleSignOut, direct, srv.Addr)
 	return srv.ListenAndServeTLS("", "")
 }
 

@@ -8,6 +8,10 @@
 // Every API call carries the user's vSphere Client session token in the X-VC-Session header;
 // vCenter says who the user is (package identity). The password, sent once to sign in, goes to
 // the Supervisor and is dropped. The user's Supervisor token stays in memory (package tokens).
+//
+// Where DirectAddress is set, the users of vSphere Namespaces can sign in without the vSphere
+// Client (direct.go): the Supervisor says who they are, and their calls carry a session of this
+// server's instead.
 package app
 
 import (
@@ -76,8 +80,14 @@ type App struct {
 	// IdleSignOut signs out a user who has neither opened a terminal nor typed in one for this
 	// long (Run checks every minute), which deletes their toolbox pod. Zero never does.
 	IdleSignOut time.Duration
+	// DirectAddress, if set, turns on direct sign-in (direct.go): the name or address users open
+	// the page at, outside the vSphere Client.
+	DirectAddress string
 
-	uploading sync.Map // users with an upload under way: one at a time each
+	uploading   sync.Map      // users with an upload under way: one at a time each
+	direct      chan struct{} // MaxDirectSignIns slots
+	directOnce  sync.Once
+	directTries tries
 }
 
 // Every sign-out deletes the user's toolbox pod: a toolbox pod exists only while its user is
@@ -87,7 +97,8 @@ type App struct {
 // Run does the server's background work until ctx ends. Every minute (and at once) it signs out
 // the users whose sign-in has expired or who have been idle for IdleSignOut, and removes every
 // toolbox pod whose user is not signed in: after a restart (the tokens were in memory) that is
-// all of them, and later the pods whose removal at sign-out failed.
+// all of them, and later the pods whose removal at sign-out failed. With direct sign-in on, it
+// also signs out the directly signed-in users who lost a vSphere Namespace (CheckDirect).
 func (a *App) Run(ctx context.Context) {
 	a.RemoveOrphans(ctx)
 	tick := time.NewTicker(time.Minute)
@@ -100,6 +111,9 @@ func (a *App) Run(ctx context.Context) {
 			a.SignOutExpired(ctx)
 			if a.IdleSignOut > 0 {
 				a.SignOutIdle(ctx)
+			}
+			if a.DirectAddress != "" {
+				a.CheckDirect(ctx)
 			}
 			a.RemoveOrphans(ctx)
 		}
@@ -178,6 +192,7 @@ func (a *App) Handler() http.Handler {
 	})
 	mux.HandleFunc("POST /api/session", a.session)
 	mux.HandleFunc("POST /api/signin", a.signin)
+	mux.HandleFunc("POST /api/direct/signin", a.directSignin)
 	mux.HandleFunc("POST /api/signout", a.signout)
 	mux.HandleFunc("POST /api/ticket", a.ticket)
 	mux.HandleFunc("POST /api/upload", a.upload)
@@ -255,7 +270,8 @@ type apiError struct {
 	Error string `json:"error"`
 	// Code tells the page what to do: "session" (reload), "privilege", "signin" (ask for the
 	// password), "pending" (signed out, but the toolbox pod is not deleted yet: offer to try
-	// again) or "" (show it).
+	// again), "direct" (outside the vSphere Client: ask for the user name and the password),
+	// "access" (signed in to the Supervisor, but with no vSphere Namespace) or "" (show it).
 	Code string `json:"code,omitempty"`
 }
 
@@ -266,8 +282,12 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 
-// user checks the request's vSphere Client session. It writes the error itself.
+// user checks the request's vSphere Client session, or its direct session where direct sign-in is
+// on. It writes the error itself.
 func (a *App) user(w http.ResponseWriter, r *http.Request) (identity.User, bool) {
+	if u, ok, handled := a.directUser(w, r); handled {
+		return u, ok
+	}
 	u, err := a.Identity.Check(r.Context(), r.Header.Get("X-VC-Session"), a.Privilege)
 	var pe *identity.PrivilegeError
 	switch {

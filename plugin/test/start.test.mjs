@@ -9,12 +9,15 @@ import { message, open, test, until } from './harness.mjs';
 
 const PRIVILEGE = 'You need the privilege VKS Terminal.Use on vCenter to open a terminal.';
 
-test('opened outside the vSphere Client, it says so and calls nothing', async (t) => {
-  const s = await open(t, { sdk: 'none' });
+test('opened outside the vSphere Client, where the server offers no direct sign-in, it says so', async (t) => {
+  const s = await open(t, { sdk: 'none', api: { session: [401, { error: 'vCenter did not accept the vSphere Client session; reload the page', code: 'session' }] } });
   await message(s.page).filter({ hasText: 'Open VKS Terminal from the vSphere Client' }).waitFor();
   assert.ok(await s.page.locator('#signin').isHidden());
   assert.ok(await s.page.locator('#terminal').isHidden());
-  assert.deepEqual(s.calls, []);
+  // It asked the server once, with neither a vSphere Client session nor one of the server's.
+  assert.deepEqual(s.calls, ['session']);
+  assert.equal(s.headers.session[0]['x-vc-session'], undefined);
+  assert.equal(s.headers.session[0]['x-vks-terminal-session'], undefined);
 });
 
 test('a vSphere Client without a session says to reload, and calls nothing', async (t) => {

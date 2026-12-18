@@ -84,8 +84,8 @@ installer holds the two versions against each other first, and stops before it c
 the installed one is newer. To go back, remove it first.
 
 An upgrade keeps the settings given at the last install or upgrade that it is not given again:
-`--vcenter-address`, `--privilege`, `--idle-sign-out`, and a `--toolbox-image` from another
-repository than the release's (a private one, say). It says which it keeps. A toolbox image from
+`--vcenter-address`, `--privilege`, `--idle-sign-out`, `--direct-address`, and a `--toolbox-image`
+from another repository than the release's (a private one, say). It says which it keeps. A toolbox image from
 the release's own repository may be the last release's default, so the installer asks whether to
 move it to the new release's (with `--yes`, it does). Pass an option again to change it, or
 `--reset-settings` to start from the new release's defaults. If it cannot read a setting vCenter
@@ -107,6 +107,7 @@ every system; `--help` lists them.
 | `--privilege PRIVILEGE` | Users need another vCenter privilege than `Namespaces.Manage` |
 | `--toolbox-image IMAGE` | The users' toolbox pods should run another [VKS Terminal](https://github.com/b-team-hq/vks-terminal-vcfa) toolbox image, pinned by digest |
 | `--idle-sign-out MINUTES` | Sign users out after another idle time than 60 minutes; `0` never does |
+| `--direct-address ADDR` | Also open the terminal to the users of vSphere Namespaces, who have no privilege in vCenter: they open `https://ADDR/` and sign in to the Supervisor there. Off unless given ([what it adds](#for-the-users-of-vsphere-namespaces)) |
 | `--yes` | Answer yes to every question, except whether to trust a CA |
 | `--version`, `--licenses` | The installer's version, which is the release it installs; the licences of what is in it |
 
@@ -156,6 +157,33 @@ anything is sent. Uploaded files are deleted with the pod when you sign out; to 
 with git. There is no download yet. Uploads need a toolbox image with `vks-terminal-files`
 ([VKS Terminal](https://github.com/b-team-hq/vks-terminal-vcfa) 0.13.0 or later); an earlier one
 says so.
+
+### For the users of vSphere Namespaces
+
+A user who has only a role in a vSphere Namespace (View is enough) has no privilege in vCenter, and
+so no VKS Terminal in the vSphere Client. Installed with `--direct-address ADDR`, the service also
+serves them, without anything installed in a VKS cluster and without any right added to any user:
+
+1. In the Local Consumption Interface, in their vSphere Namespace, they open the Deployment
+   **open-vks-terminal** and its YAML. Its annotation
+   `vks-terminal-vcenter.b-team-hq.github.io/open` holds the terminal's address, which the YAML view
+   shows as a link (Ctrl+click, or Cmd+click, opens it). The service keeps that Deployment, with no
+   replicas, in every vSphere Namespace, and only the service can create or change a Deployment of
+   that name.
+2. At that address they sign in with the user name and password they use for the Local Consumption
+   Interface and `kubectl vsphere login`.
+3. The terminal is theirs as above: kubectl acts as them, on the vSphere Namespaces and VKS
+   clusters they have, and on nothing else.
+
+Who may sign in there: any user who can list the clusters of at least one vSphere Namespace of the
+Supervisor. The server checks that again every minute, and a user who has lost a vSphere Namespace
+they had is signed out, which deletes their toolbox pod.
+
+`ADDR` is the name or address at which those users reach the server: the external address of the
+Service `vks-terminal-vcenter` in the service's vSphere Namespace, or a DNS name for it. The server's
+certificate is its own, self-signed, so their browsers warn about it until you give the server a
+certificate they trust: **this is a preview**, and [the security notes](docs/security.md#direct-sign-in)
+list what it does not do yet.
 
 ## Components
 

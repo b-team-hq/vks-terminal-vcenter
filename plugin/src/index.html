@@ -9,7 +9,10 @@
     <meta charset="utf-8" />
     <title>VKS Terminal</title>
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <!-- The vSphere Client SDK, from vCenter: this page is served through vCenter's plugin proxy. -->
+    <!--
+      The vSphere Client SDK, from vCenter: this page is served through vCenter's plugin proxy. Opened
+      at the server's own address instead, where the server offers direct sign-in, there is none.
+    -->
     <script src="/api/ui/htmlClientSdk.js"></script>
     <link rel="stylesheet" href="app.css" />
   </head>
@@ -34,11 +37,18 @@
       <p id="message" hidden></p>
       <form id="signin" hidden autocomplete="off">
         <h1>Sign in to the Supervisor</h1>
-        <p>
+        <p id="signin-vcenter">
           You are signed in to vCenter as <strong id="signin-user"></strong>. Enter your password once to give
           your terminal your access to the Supervisor, its vSphere Namespaces and their VKS clusters, for about
           ten hours.
         </p>
+        <p id="signin-direct" hidden>
+          Sign in with the user name and password you use for the Local Consumption Interface and
+          <code>kubectl vsphere login</code>, to give your terminal your access to your vSphere Namespaces and
+          their VKS clusters, for about ten hours.
+        </p>
+        <label for="username" id="username-label" hidden>User name</label>
+        <input id="username" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="user@domain" hidden />
         <label for="password">Password</label>
         <input id="password" type="password" autocomplete="off" required />
         <button id="signin-button" type="submit">Sign in</button>

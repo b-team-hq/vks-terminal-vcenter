@@ -91,3 +91,25 @@ func TestIdleSignOut(t *testing.T) {
 		t.Error("-1 accepted")
 	}
 }
+
+// TestDirectAddress: the address users open goes into a link and into an admission policy, so only
+// a host name or an address is taken, with a port or without.
+func TestDirectAddress(t *testing.T) {
+	if s, err := parse(t, valid()); err != nil || s.DirectAddress != "" {
+		t.Errorf("unset: %q, %v", s.DirectAddress, err)
+	}
+	for _, good := range []string{"terminal.example.com", "192.0.2.32", "terminal.example.com:8443", "t"} {
+		m := valid()
+		m["directAddress"] = good
+		if s, err := parse(t, m); err != nil || s.DirectAddress != good {
+			t.Errorf("%q: %v", good, err)
+		}
+	}
+	for _, bad := range []string{"https://terminal.example.com", "terminal.example.com/", "a b", `a"b`, "a:b", "-a", "a.", "[::1]", "a:123456"} {
+		m := valid()
+		m["directAddress"] = bad
+		if _, err := parse(t, m); err == nil || !strings.Contains(err.Error(), "directAddress") {
+			t.Errorf("%q: %v", bad, err)
+		}
+	}
+}

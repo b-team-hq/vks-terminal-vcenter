@@ -275,6 +275,7 @@ func TestServiceConfig(t *testing.T) {
 		t.Errorf("the least:\n%s\nwant:\n%s", got, want)
 	}
 	in.o.vcAddress, in.o.privilege, in.o.toolboxImage, in.o.idle = "192.0.2.3", "Demo.Use<&>", "registry.example.com/a/b@sha256:abc", "0"
+	in.o.directAddress = "terminal.example.com:8443"
 	want = `{
   "vcenter": {
     "host": "vcenter.example.com",
@@ -286,7 +287,8 @@ func TestServiceConfig(t *testing.T) {
   },
   "requiredPrivilege": "Demo.Use<&>",
   "toolboxImage": "registry.example.com/a/b@sha256:abc",
-  "idleSignOutMinutes": 0
+  "idleSignOutMinutes": 0,
+  "directAddress": "terminal.example.com:8443"
 }
 `
 	got := text()
@@ -294,7 +296,8 @@ func TestServiceConfig(t *testing.T) {
 		t.Errorf("everything:\n%s\nwant:\n%s", got, want)
 	}
 	// And it reads back what it wrote.
-	for key, want := range map[string]string{"vcenter.address": "192.0.2.3", "requiredPrivilege": "Demo.Use<&>", "toolboxImage": "registry.example.com/a/b@sha256:abc", "idleSignOutMinutes": "0"} {
+	for key, want := range map[string]string{"vcenter.address": "192.0.2.3", "requiredPrivilege": "Demo.Use<&>", "toolboxImage": "registry.example.com/a/b@sha256:abc", "idleSignOutMinutes": "0",
+		"directAddress": "terminal.example.com:8443"} {
 		if value, ok := installedSetting([]byte(got), key); !ok || value != want {
 			t.Errorf("%s reads back as %q, %v", key, value, ok)
 		}

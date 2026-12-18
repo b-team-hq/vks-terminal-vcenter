@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package tokens holds the signed-in users' Supervisor tokens, in memory only: a restart signs
-// everyone out. It also issues the one-time tickets that open a terminal connection, and limits
-// failed sign-ins.
+// everyone out. It also issues the one-time tickets that open a terminal connection and the direct
+// sessions of users who signed in outside the vSphere Client, and limits failed sign-ins.
 package tokens
 
 import (
@@ -28,6 +28,9 @@ const (
 	// FailedLimit sign-in failures in FailedWindow lock a user's sign-in for the rest of it.
 	FailedLimit  = 5
 	FailedWindow = 5 * time.Minute
+	// MaxSessions is how many direct sessions (see NewSession) a user may have: a new one ends the
+	// oldest.
+	MaxSessions = 8
 )
 
 // Store is safe for concurrent use.
@@ -37,7 +40,9 @@ type Store struct {
 	mu      sync.Mutex
 	users   map[string]*user
 	tickets map[string]ticket
-	nextID  uint64
+	// sessions are the direct sessions, by their id: the name of the user each was issued to.
+	sessions map[string]string
+	nextID   uint64
 }
 
 type user struct {
@@ -53,6 +58,11 @@ type user struct {
 	// them (a sign-out), so that a setup under way when the user signs out cannot write the old
 	// tokens back afterwards.
 	pod sync.Mutex
+	// sessions are the ids of the user's direct sessions, oldest first: the user signed in with a
+	// user name and password, not through the vSphere Client.
+	sessions []string
+	// reach is the vSphere Namespaces a user with direct sessions could use when last checked.
+	reach []string
 }
 
 type ticket struct {
@@ -77,7 +87,7 @@ func New(now func() time.Time) *Store {
 	if now == nil {
 		now = time.Now
 	}
-	return &Store{now: now, users: map[string]*user{}, tickets: map[string]ticket{}}
+	return &Store{now: now, users: map[string]*user{}, tickets: map[string]ticket{}, sessions: map[string]string{}}
 }
 
 func key(name string) string { return strings.ToLower(name) }
@@ -110,8 +120,8 @@ func (s *Store) Get(name string) (wcp.Token, bool) {
 	return u.token, true
 }
 
-// Delete forgets a user's token and setup. It returns the closers of the user's open terminals
-// (see Track), which the caller should call once it holds no lock.
+// Delete forgets a user's token, setup and direct sessions. It returns the closers of the user's
+// open terminals (see Track), which the caller should call once it holds no lock.
 func (s *Store) Delete(name string) []func(reason string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -120,6 +130,10 @@ func (s *Store) Delete(name string) []func(reason string) {
 		return nil
 	}
 	u.token, u.setup = wcp.Token{}, Setup{}
+	for _, id := range u.sessions {
+		delete(s.sessions, id)
+	}
+	u.sessions, u.reach = nil, nil
 	var closers []func(string)
 	for _, c := range u.terminals {
 		closers = append(closers, c)
@@ -227,6 +241,74 @@ func recent(ts []time.Time, now time.Time) []time.Time {
 	return out
 }
 
+// NewSession issues a direct session to a signed-in user: an id that stands for the user on later
+// requests, for as long as the user stays signed in (see SessionUser). reach is the vSphere
+// Namespaces the user can use now (see Reach). A user's sessions beyond MaxSessions end, oldest
+// first.
+func (s *Store) NewSession(name string, reach []string) string {
+	id := random()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u := s.entry(name)
+	u.sessions = append(u.sessions, id)
+	for len(u.sessions) > MaxSessions {
+		delete(s.sessions, u.sessions[0])
+		u.sessions = u.sessions[1:]
+	}
+	u.reach = append([]string(nil), reach...)
+	s.sessions[id] = name
+	return id
+}
+
+// SessionUser returns the user a direct session was issued to, while that user is signed in (see
+// Get).
+func (s *Store) SessionUser(id string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	name, ok := s.sessions[id]
+	if !ok {
+		return "", false
+	}
+	u := s.users[key(name)]
+	if u == nil || u.token.Value == "" || u.token.Expires.Sub(s.now()) < MinValid {
+		return "", false
+	}
+	return name, true
+}
+
+// Direct returns the signed-in users who have a direct session.
+func (s *Store) Direct() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var names []string
+	for _, u := range s.users {
+		if u.token.Value != "" && len(u.sessions) > 0 {
+			names = append(names, s.sessions[u.sessions[0]])
+		}
+	}
+	return names
+}
+
+// Reach returns the vSphere Namespaces a user with direct sessions could use when last checked.
+func (s *Store) Reach(name string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if u := s.users[key(name)]; u != nil {
+		return append([]string(nil), u.reach...)
+	}
+	return nil
+}
+
+// SetReach records the vSphere Namespaces the user can use, only if token is still the user's
+// current token: a check that began before the user signed out, or in again, records nothing.
+func (s *Store) SetReach(name, token string, reach []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if u := s.users[key(name)]; u != nil && token != "" && u.token.Value == token && len(u.sessions) > 0 {
+		u.reach = append([]string(nil), reach...)
+	}
+}
+
 // Setup returns what the user's pod was last given.
 func (s *Store) Setup(name string) Setup {
 	s.mu.Lock()
@@ -265,13 +347,18 @@ func (s *Store) CommitSetup(name, token string, st Setup) bool {
 	return true
 }
 
-// Ticket issues a one-time ticket for a user's terminal connection.
-func (s *Store) Ticket(name string) string {
+// random is 32 random bytes as text: a ticket, or a direct session's id.
+func random() string {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
 		panic(err)
 	}
-	t := base64.RawURLEncoding.EncodeToString(b)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// Ticket issues a one-time ticket for a user's terminal connection.
+func (s *Store) Ticket(name string) string {
+	t := random()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()

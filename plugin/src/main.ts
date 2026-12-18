@@ -6,6 +6,10 @@
 // (the session token from the vSphere Client SDK goes with every call); the user types their
 // password once, which the server passes to the Supervisor and drops; then a terminal opens in the
 // user's toolbox pod.
+//
+// Opened at the server's own address, outside the vSphere Client, where the server offers direct
+// sign-in: the user types their user name too, the Supervisor says who they are, and the session
+// the server answers with goes with every call instead.
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { Unicode11Addon } from '@xterm/addon-unicode11';
@@ -80,12 +84,28 @@ function sessionToken(): Promise<string> {
   });
 }
 
-/** Calls the server's API with the user's vSphere Client session. */
+/** Outside the vSphere Client: the page was opened at the server's own address. */
+const DIRECT = !window.htmlClientSdk;
+
+/**
+ * The direct session the server answered a sign-in with. It is kept here only, never in the
+ * browser's storage: a reload asks for the password again.
+ */
+let directSession = '';
+
+/** The header that says who is calling: the vSphere Client's session, or the direct session. */
+async function credentials(): Promise<Record<string, string>> {
+  if (DIRECT) {
+    return directSession ? { 'X-VKS-Terminal-Session': directSession } : {};
+  }
+  return { 'X-VC-Session': await sessionToken() };
+}
+
+/** Calls the server's API as the user. */
 async function api<T>(path: string, body?: unknown): Promise<T> {
-  const token = await sessionToken();
   const resp = await fetch(new URL(path, location.href), {
     method: 'POST',
-    headers: { 'X-VC-Session': token, 'Content-Type': 'application/json' },
+    headers: { ...(await credentials()), 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const out = await resp.json().catch(() => ({}));
@@ -309,12 +329,14 @@ class Uploads {
 
   /** POSTs api/upload with query Q and BODY, with the user's session; resolves to the answer. */
   private async post(q: URLSearchParams, body: File | null, progress?: (sent: number) => void): Promise<UploadAnswer> {
-    const token = await sessionToken();
+    const who = await credentials();
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       this.xhr = xhr;
       xhr.open('POST', new URL(`api/upload?${q}`, location.href));
-      xhr.setRequestHeader('X-VC-Session', token);
+      for (const [name, value] of Object.entries(who)) {
+        xhr.setRequestHeader(name, value);
+      }
       xhr.setRequestHeader('Content-Type', 'application/octet-stream');
       xhr.responseType = 'json';
       if (progress) {
@@ -515,7 +537,7 @@ class Console {
     this.events.state(text);
     // The reason stays in the status line: it says already that nothing is sent.
     this.told = true;
-    if (code === 'signin') {
+    if (code === 'signin' || code === 'direct') {
       this.events.signin();
     }
   }
@@ -599,7 +621,14 @@ class Page {
     try {
       this.show(await api<Info>('api/session'));
     } catch (e) {
-      this.fail(errorText(e));
+      if (DIRECT && e instanceof ApiError && e.code === 'direct') {
+        // The server offers direct sign-in, and nobody is signed in on this page yet.
+        this.askPassword();
+      } else if (DIRECT && e instanceof ApiError && e.code === 'session') {
+        this.fail('Open VKS Terminal from the vSphere Client: this page needs its session.');
+      } else {
+        this.fail(errorText(e));
+      }
       return;
     }
     if (this.info?.signedIn) {
@@ -634,7 +663,9 @@ class Page {
 
   /**
    * Asks for the password: the user is signed out (by hand, after idle time or at expiry, which all
-   * delete the toolbox pod) or never signed in. The earlier session's output is cleared.
+   * delete the toolbox pod) or never signed in. The earlier session's output is cleared. Outside
+   * the vSphere Client it asks for the user name too, and the session of before is dropped: a
+   * sign-out ended it on the server.
    */
   private askPassword(): void {
     this.uploads.cancel();
@@ -645,22 +676,38 @@ class Page {
       this.show({ ...this.info, signedIn: false, expires: undefined });
       $('signin-user').textContent = this.info.user;
     }
+    const name = $<HTMLInputElement>('username');
+    if (DIRECT) {
+      directSession = '';
+      $('signin-vcenter').hidden = true;
+      $('signin-direct').hidden = false;
+      $('username-label').hidden = false;
+      name.hidden = false;
+      name.value ||= this.info?.user ?? '';
+    }
     $('signin').hidden = false;
-    $('password').focus();
+    (DIRECT && !name.value ? name : $('password')).focus();
   }
 
   private async signIn(): Promise<void> {
     const input = $<HTMLInputElement>('password');
     const button = $<HTMLButtonElement>('signin-button');
     const password = input.value;
+    const user = $<HTMLInputElement>('username').value.trim();
     input.value = '';
-    if (!password) {
+    if (!password || (DIRECT && !user)) {
       return;
     }
     button.disabled = true;
     $('signin-error').textContent = '';
     try {
-      this.show(await api<Info>('api/signin', { password: base64(password) }));
+      if (DIRECT) {
+        const { session, ...info } = await api<Info & { session: string }>('api/direct/signin', { user, password: base64(password) });
+        directSession = session;
+        this.show(info);
+      } else {
+        this.show(await api<Info>('api/signin', { password: base64(password) }));
+      }
       $('signin').hidden = true;
       void this.console.connect();
     } catch (e) {
@@ -702,7 +749,16 @@ class Page {
       this.status('Signed out, and your toolbox pod was deleted with its files and shell. Sign in to start a new one.');
       this.askPassword();
     } catch (e) {
-      if (e instanceof ApiError && e.code === 'pending') {
+      if (e instanceof ApiError && e.code === 'pending' && DIRECT) {
+        // Signed out all the same, and with that this page's session ended: only the server can
+        // try the deletion again, which it does every minute.
+        this.status(e.message);
+        this.askPassword();
+      } else if (e instanceof ApiError && e.code === 'direct') {
+        // Signed out already (idle, expired, or access that ended): there is nothing to end.
+        this.status('You are signed out.');
+        this.askPassword();
+      } else if (e instanceof ApiError && e.code === 'pending') {
         // Signed out all the same.
         this.deletePending = true;
         this.status(e.message);
@@ -722,6 +778,6 @@ const sdk = window.htmlClientSdk;
 if (sdk) {
   sdk.initialize(() => void page.start());
 } else {
-  $('message').textContent = 'Open VKS Terminal from the vSphere Client: this page needs its session.';
-  $('message').hidden = false;
+  // Outside the vSphere Client: the server says whether it offers direct sign-in.
+  void page.start();
 }

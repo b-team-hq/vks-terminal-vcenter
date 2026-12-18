@@ -88,8 +88,8 @@ function sdkScript(sdk, theme) {
 /**
  * Opens the page with a made-up server. `api` holds the answers by path, each [status, body] or a
  * function (of the request's JSON body) that returns one or a promise of one, or nothing to abort
- * the request; every path has a working default. `calls` are the API paths called, in order, and
- * `bodies` their JSON bodies. `shells` are the terminal connections, newest last, each with the
+ * the request; every path has a working default. `calls` are the API paths called, in order,
+ * `bodies` their JSON bodies and `headers` their request headers. `shells` are the terminal connections, newest last, each with the
  * bytes it got in `typed` and how many frames in `frames`. A connection opens at once, unless `hold`
  * is set: then it waits for open().
  *
@@ -144,7 +144,7 @@ export async function open(
     });
   });
 
-  const s = { page, api, shells: [], calls: [], bodies: {}, hold: false, signedIn };
+  const s = { page, api, shells: [], calls: [], bodies: {}, headers: {}, hold: false, signedIn };
   const info = () => [
     200,
     {
@@ -159,6 +159,12 @@ export async function open(
   const defaults = {
     session: info,
     signin: () => ((s.signedIn = true), info()),
+    // Direct sign-in: the answer carries the session.
+    'direct/signin': () => {
+      s.signedIn = true;
+      const [status, body] = info();
+      return [status, { ...body, session: 'direct-session-1' }];
+    },
     signout: () => ((s.signedIn = false), info()),
     ticket: () => [200, { ticket: 'one' }],
   };
@@ -183,6 +189,7 @@ export async function open(
       }
       s.calls.push(name);
       (s.bodies[name] ??= []).push(body);
+      (s.headers[name] ??= []).push(request.headers());
       const answer = s.api[name] ?? defaults[name];
       const out = await (typeof answer === 'function' ? answer(body) : answer);
       if (!out) {

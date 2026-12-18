@@ -711,6 +711,21 @@ func TestApplied(t *testing.T) {
 			t.Errorf("%s: %q (lasting: %t), want %q (%t)", name, unmet, lasting, c.unmet, c.lasting)
 		}
 	}
+	// directAddress is off unless an install sends it: one the server still has is not this install's.
+	direct := strings.Replace(now, `{`, `{"directAddress":"terminal.example.com",`, 1)
+	in.kube = (&running{direct, direct, 4, 4, 1, 1, 1, 0}).kube()
+	if unmet, lasting := in.applied(context.Background()); lasting || !strings.Contains(unmet, "directAddress is still set, which this install leaves off") {
+		t.Errorf("a direct address from before: %q (lasting: %t)", unmet, lasting)
+	}
+	in.o.directAddress = "terminal.example.com"
+	if unmet, _ := in.applied(context.Background()); unmet != "" {
+		t.Errorf("this install's direct address: %s", unmet)
+	}
+	in.kube = (&running{now, now, 4, 4, 1, 1, 1, 0}).kube()
+	if unmet, _ := in.applied(context.Background()); !strings.Contains(unmet, "directAddress is (none), not terminal.example.com") && !strings.Contains(unmet, "directAddress is") {
+		t.Errorf("a direct address not taken up yet: %q", unmet)
+	}
+	in.o.directAddress = ""
 	// A setting that is not given is the package's default, whatever it is: nothing to hold against.
 	in.o.idle = ""
 	in.kube = (&running{before, before, 3, 3, 1, 1, 1, 0}).kube()
@@ -961,5 +976,37 @@ func TestReviewQuotedAddress(t *testing.T) {
 		if in.o.vcAddress != "" {
 			t.Errorf("%q: an address %q was kept from settings that cannot be read", settings, in.o.vcAddress)
 		}
+	}
+}
+
+// An upgrade keeps the direct address, so that it does not close the terminal to the users of
+// vSphere Namespaces without a word; --reset-settings turns it off, and an option replaces it.
+func TestKeepDirectAddress(t *testing.T) {
+	keep := func(o *options, settings string) (*installer, error) {
+		con, _ := quiet()
+		in := &installer{o: o, con: con}
+		record, _ := json.Marshal(map[string]string{"yaml_service_config": base64.StdEncoding.EncodeToString([]byte(settings))})
+		return in, in.keepSettings(vsphere.Answer{Code: 200, Body: record})
+	}
+	const privilege = `"requiredPrivilege":"Demo.Use","idleSignOutMinutes":5,"toolboxImage":"registry.example.com/a/b@sha256:abc"`
+	set := `{"vcenter":{"host":"vc.example.test","address":""},` + privilege + `,"directAddress":"terminal.example.com:8443"}`
+	if in, err := keep(&options{}, set); err != nil || in.o.directAddress != "terminal.example.com:8443" {
+		t.Errorf("kept %q, with the error %v", in.o.directAddress, err)
+	}
+	if in, err := keep(&options{directAddress: "other.example.com"}, set); err != nil || in.o.directAddress != "other.example.com" {
+		t.Errorf("with the option: %q, with the error %v", in.o.directAddress, err)
+	}
+	if in, err := keep(&options{resetSettings: true}, set); err != nil || in.o.directAddress != "" {
+		t.Errorf("with --reset-settings: %q, with the error %v", in.o.directAddress, err)
+	}
+	// An install from before the setting has none to keep.
+	if in, err := keep(&options{}, `{"vcenter":{"host":"vc.example.test","address":""},`+privilege+`}`); err != nil || in.o.directAddress != "" {
+		t.Errorf("none set: %q, with the error %v", in.o.directAddress, err)
+	}
+	// One that is not an address is not sent on.
+	in, err := keep(&options{}, `{"vcenter":{"host":"vc.example.test","address":""},`+privilege+`,"directAddress":"https://terminal.example.com/"}`)
+	says(t, err, "the installed service's directAddress is https://terminal.example.com/, not a host name or an address")
+	if in.o.directAddress != "" {
+		t.Errorf("kept %q", in.o.directAddress)
 	}
 }

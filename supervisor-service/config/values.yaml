@@ -31,6 +31,12 @@ requiredPrivilege: Namespaces.Manage
 #@schema/desc "Minutes without opening a terminal or typing in one before a user is signed out and their tokens leave their toolbox pod; 0 never"
 #@schema/validation min=0, max=600
 idleSignOutMinutes: 60
+#! Off unless set. Set, the users of vSphere Namespaces, who have no privilege in vCenter, open the
+#! terminal at https://<directAddress>/ and sign in to the Supervisor there, and every vSphere
+#! Namespace gets a link to it that the Local Consumption Interface shows (config/server.yaml).
+#@schema/desc "A name or address (with a port, if not 443) where the users of vSphere Namespaces open the terminal and sign in to the Supervisor themselves; empty leaves the terminal to the vSphere Client"
+#@schema/validation ("a host name or an address, with a port or without", lambda v: v == "" or regexp.match("^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?$", v))
+directAddress: ""
 #! Pinned by digest: every user's tokens go into pods of this image, so a moved tag must not change it.
 #! Without a tag: the Supervisor asks the registry for the tag if there is one, and a private registry
 #! that got the image by digest does not have it. This is vks-terminal:1.36-0.13.1.
