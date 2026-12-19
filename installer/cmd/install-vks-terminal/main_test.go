@@ -126,7 +126,8 @@ func TestParse(t *testing.T) {
 	t.Setenv("VSPHERE_USER", "someone@vsphere.local")
 	all := "--vcenter vc.example.com --supervisor one --ca ca.pem --files dir/ --registry registry.example.com/vks/ " +
 		"--resolve vc.example.com:443:192.0.2.1 --resolve sup.example.com:6443:192.0.2.2 --vcenter-address 192.0.2.3 --privilege Demo.Use " +
-		"--toolbox-image a/b@sha256:abc --idle-sign-out 5 --keep-service --reset-settings --yes --remove --remove"
+		"--toolbox-image a/b@sha256:abc --idle-sign-out 5 --supervisor-address api.example.com --supervisor-ca sup.pem " +
+		"--keep-service --reset-settings --yes --remove --remove"
 	for _, c := range []struct {
 		args string
 		want options
@@ -138,6 +139,7 @@ func TestParse(t *testing.T) {
 			mode: "remove", vcenter: "vc.example.com", supervisor: "one", user: "someone@vsphere.local", ca: "ca.pem", files: "dir",
 			registry: "registry.example.com/vks", resolves: []string{"vc.example.com:443:192.0.2.1", "sup.example.com:6443:192.0.2.2"},
 			vcAddress: "192.0.2.3", privilege: "Demo.Use", toolboxImage: "a/b@sha256:abc", idle: "5", keepService: true, resetSettings: true, yes: true,
+			supervisorAddress: "api.example.com", supervisorCA: "sup.pem",
 		}, ""},
 		// A value is the next argument, whatever it looks like.
 		{"--privilege --yes", options{user: "someone@vsphere.local", privilege: "--yes"}, ""},

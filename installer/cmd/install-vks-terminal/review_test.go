@@ -711,6 +711,25 @@ func TestApplied(t *testing.T) {
 			t.Errorf("%s: %q (lasting: %t), want %q (%t)", name, unmet, lasting, c.unmet, c.lasting)
 		}
 	}
+	// supervisorAddress is off unless an install sends it: one the server still has, as after
+	// --reset-settings, is not this install's. The package writes it empty when it is off.
+	named := strings.Replace(now, `{`, `{"supervisorAddress":"supervisor.example.com","supervisorCA":"",`, 1)
+	in.kube = (&running{named, named, 4, 4, 1, 1, 1, 0}).kube()
+	if unmet, lasting := in.applied(context.Background()); lasting || !strings.Contains(unmet, "supervisorAddress is still set, which this install leaves off") {
+		t.Errorf("a name for the Supervisor from before: %q (lasting: %t)", unmet, lasting)
+	}
+	in.o.supervisorAddress = "supervisor.example.com"
+	sent := rendered(t, in, 61)
+	in.kube = (&running{sent, sent, 4, 4, 1, 1, 1, 0}).kube()
+	if unmet, _ := in.applied(context.Background()); unmet != "" {
+		t.Errorf("this install's name for the Supervisor: %s", unmet)
+	}
+	in.o.supervisorAddress = ""
+	off := strings.Replace(now, `{`, `{"supervisorAddress":"","supervisorCA":"",`, 1)
+	in.kube = (&running{off, off, 4, 4, 1, 1, 1, 0}).kube()
+	if unmet, _ := in.applied(context.Background()); unmet != "" {
+		t.Errorf("no name for the Supervisor, as the package writes it: %s", unmet)
+	}
 	// A setting that is not given is the package's default, whatever it is: nothing to hold against.
 	in.o.idle = ""
 	in.kube = (&running{before, before, 3, 3, 1, 1, 1, 0}).kube()
