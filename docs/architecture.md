@@ -10,7 +10,8 @@ VKS Terminal for vCenter has three parts at run time:
   xterm.js and embedded in the server. The vSphere Client shows it in an iframe and proxies its
   requests through vCenter.
 - **The toolbox pods**: one per user, from a
-  [VKS Terminal](https://github.com/b-team-hq/vks-terminal-vcfa) toolbox image, in the service's
+  [VKS Terminal toolbox](https://github.com/b-team-hq/vks-terminal-toolbox) image, or one of the
+  administrator's own that keeps the [toolbox contract](https://github.com/b-team-hq/vks-terminal-toolbox/blob/main/docs/contract.md), in the service's
   vSphere Namespace. The user's shell runs there.
 
 The installer, [`install-vks-terminal`](../README.md#what-the-installer-does), installs the
@@ -257,7 +258,7 @@ The installer writes the service's settings; the Supervisor passes them to the p
 | `supervisorAddress` | none | the name to sign users in at instead, where the endpoint's certificate is for a DNS name alone (`--supervisor-address`) |
 | `supervisorCA` | none | CA certificates that verify the endpoint besides vCenter's trusted roots, and nothing else (`--supervisor-ca`) |
 | `requiredPrivilege` | `Namespaces.Manage` | the privilege a user needs on the root folder (`--privilege`) |
-| `toolboxImage` | VKS Terminal's toolbox for Kubernetes 1.36, by digest | the toolbox pods' image (`--toolbox-image`) |
+| `toolboxImage` | the VKS Terminal toolbox for Kubernetes 1.36, by digest | the toolbox pods' image (`--toolbox-image`): that one, another of vks-terminal-toolbox's, or one of your own ([Build your own toolbox image](https://github.com/b-team-hq/vks-terminal-toolbox/blob/main/docs/build-your-own.md)) |
 | `idleSignOutMinutes` | 60 | minutes without opening a terminal or typing in one before a user is signed out; 0 never (`--idle-sign-out`) |
 
 ## What the installer makes and removes

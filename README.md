@@ -2,9 +2,10 @@
 
 A terminal for the Supervisor, its vSphere Namespaces and their VKS clusters, inside the vSphere
 Client. A vSphere administrator opens **VKS Terminal** in vCenter, signs in once, and gets a shell
-with kubectl, k9s, helm and the other CLIs of
-[VKS Terminal](https://github.com/b-team-hq/vks-terminal-vcfa)'s toolbox images, acting as that
-administrator. It is the vCenter counterpart of VKS Terminal, which does the same for tenants in
+with kubectl, k9s, helm and the other CLIs of the
+[VKS Terminal toolbox](https://github.com/b-team-hq/vks-terminal-toolbox) images, acting as that
+administrator. It is the vCenter counterpart of
+[VKS Terminal](https://github.com/b-team-hq/vks-terminal-vcfa), which does the same for tenants in
 the VCF Automation portal.
 
 ![Opening VKS Terminal in the vSphere Client, signing in to the Supervisor, running kubectl and k9s, then signing out](docs/images/demo.gif)
@@ -132,7 +133,7 @@ every system; `--help` lists them.
 | `--supervisor-address NAME` | The Supervisor's API endpoint has a certificate for a DNS name alone: the name to reach it at ([above](#a-supervisor-with-a-dns-name-and-a-certificate-of-its-own)) |
 | `--supervisor-ca FILE` | The Supervisor's API endpoint has a certificate from a CA that vCenter does not list: the CA's certificates, as PEM |
 | `--privilege PRIVILEGE` | Users need another vCenter privilege than `Namespaces.Manage` |
-| `--toolbox-image IMAGE` | The users' toolbox pods should run another [VKS Terminal toolbox](https://github.com/b-team-hq/vks-terminal-toolbox) image, pinned by digest |
+| `--toolbox-image IMAGE` | The users' toolbox pods should run another image, named by its digest (`IMAGE@sha256:...`): another [VKS Terminal toolbox](https://github.com/b-team-hq/vks-terminal-toolbox) image, or one of your own that keeps the [toolbox contract](https://github.com/b-team-hq/vks-terminal-toolbox/blob/main/docs/contract.md). [Build your own toolbox image](https://github.com/b-team-hq/vks-terminal-toolbox/blob/main/docs/build-your-own.md) says how to build one, how to check it before anyone uses it, and what the Supervisor needs to pull it |
 | `--idle-sign-out MINUTES` | Sign users out after another idle time than 60 minutes; `0` never does |
 | `--yes` | Answer yes to every question, except whether to trust a CA |
 | `--version`, `--licenses` | The installer's version, which is the release it installs; the licences of what is in it |
@@ -181,8 +182,8 @@ and click **Upload**. Files only, not folders; a file of the same name is replac
 click **Replace**. The home folder holds 2 GiB: an upload that does not fit is refused before
 anything is sent. Uploaded files are deleted with the pod when you sign out; to keep work, push it
 with git. There is no download yet. Uploads need a toolbox image with `vks-terminal-files`
-([VKS Terminal](https://github.com/b-team-hq/vks-terminal-vcfa) 0.13.0 or later); an earlier one
-says so.
+(the [VKS Terminal toolbox](https://github.com/b-team-hq/vks-terminal-toolbox) images from 0.13.0 on); an earlier
+one says so.
 
 ## Components
 
