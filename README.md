@@ -84,12 +84,37 @@ installer holds the two versions against each other first, and stops before it c
 the installed one is newer. To go back, remove it first.
 
 An upgrade keeps the settings given at the last install or upgrade that it is not given again:
-`--vcenter-address`, `--privilege`, `--idle-sign-out`, and a `--toolbox-image` from another
-repository than the release's (a private one, say). It says which it keeps. A toolbox image from
+`--vcenter-address`, `--supervisor-address`, `--supervisor-ca`, `--privilege`, `--idle-sign-out`,
+and a `--toolbox-image` from another repository than the release's (a private one, say). It says which it keeps. A toolbox image from
 the release's own repository may be the last release's default, so the installer asks whether to
 move it to the new release's (with `--yes`, it does). Pass an option again to change it, or
 `--reset-settings` to start from the new release's defaults. If it cannot read a setting vCenter
 keeps for the installed service, it stops before it changes anything and says which option to pass.
+
+### A Supervisor with a DNS name and a certificate of its own
+
+vCenter gives a Supervisor's API endpoint as an address, and signs its certificate for that
+address with its own CA. The installer signs in to the Supervisor there, and the server signs its
+users in there, both verifying it with vCenter's trusted roots. That goes on working where the
+endpoint was given DNS names (vCenter: the Supervisor's API server DNS names) and a certificate
+(its **Workload Platform Management** certificate) that still names the address, from a CA
+among vCenter's trusted roots.
+
+Where the endpoint's certificate names a DNS name alone, as one from a public CA does (it signs
+none for a private address), or comes from a CA that vCenter does not list, say so:
+
+```
+./install-vks-terminal --supervisor-address supervisor.example.com --supervisor-ca ca.pem
+```
+
+`--supervisor-address` is the name to reach the endpoint at, and `--supervisor-ca` a file of the
+CA certificates that verify it, as PEM, unless vCenter lists them. The installer and the server
+then reach the Supervisor at the name, verified by vCenter's roots and by those CAs. The CAs
+verify the Supervisor only: vCenter is verified as before. Give the smallest set that verifies
+the endpoint, since whatever they sign for that name receives your users' passwords. Without the
+options, an install on such a Supervisor stops at the Supervisor's sign-in, with nothing
+changed, and says to pass them. An upgrade, `--register`, `--status` and `--remove` find the
+Supervisor where the last install did.
 
 Options go after its name, for example `./install-vks-terminal --status`, and are the same on
 every system; `--help` lists them.
@@ -104,6 +129,8 @@ every system; `--help` lists them.
 | `--resolve HOST:443:IP` | This machine cannot resolve vCenter's name: the address to connect to for it |
 | `--files DIR` | Install the `supervisor-service.yaml` in DIR instead of downloading it, for example one you built. It must be this service's file: its one Package and PackageMetadata, named for the service and its version. Any other file is refused before vCenter is given it |
 | `--vcenter-address ADDR` | The Supervisor cannot resolve vCenter's name: an address to reach it at |
+| `--supervisor-address NAME` | The Supervisor's API endpoint has a certificate for a DNS name alone: the name to reach it at ([above](#a-supervisor-with-a-dns-name-and-a-certificate-of-its-own)) |
+| `--supervisor-ca FILE` | The Supervisor's API endpoint has a certificate from a CA that vCenter does not list: the CA's certificates, as PEM |
 | `--privilege PRIVILEGE` | Users need another vCenter privilege than `Namespaces.Manage` |
 | `--toolbox-image IMAGE` | The users' toolbox pods should run another [VKS Terminal toolbox](https://github.com/b-team-hq/vks-terminal-toolbox) image, pinned by digest |
 | `--idle-sign-out MINUTES` | Sign users out after another idle time than 60 minutes; `0` never does |

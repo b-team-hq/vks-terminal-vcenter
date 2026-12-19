@@ -74,6 +74,9 @@ service account for the exec, not the user, so the server logs every upload by u
 ## The server
 
 - Verifies vCenter and the Supervisor with vCenter's trusted roots, and serves TLS 1.2 or later.
+  With `supervisorCA`, those CAs verify the Supervisor's API endpoint as well, at the name
+  `supervisorAddress` gives, and nothing else: not vCenter. A user's password goes to whatever
+  they sign for that name, so the setting takes the smallest set that verifies the endpoint.
 - Limits requests: ten seconds for headers, thirty for a request, 64 KiB of headers, 8 KiB for a
   sign-in. A terminal clears the time limit once it opens.
 - Limits load on vCenter and the Supervisor: at most 16 identity checks at once, and five failed
@@ -132,7 +135,9 @@ itself. What it verifies is the same:
   signs vCenter's certificate, and trusts it only once you have checked its name and SHA-256
   fingerprint. `--yes` does not answer that question.
 - The Supervisor with vCenter's trusted root certificates, read from vCenter's API once vCenter is
-  verified.
+  verified; and with the CA certificates of `--supervisor-ca`, if it is given or the installed
+  service has them, at the name of `--supervisor-address`. The administrator's password goes
+  there, as it goes to the endpoint's address without them.
 - The server by pinning the key of the certificate the server published in its vSphere Namespace.
   It finds that vSphere Namespace in vCenter's record of the installed service and checks the
   Supervisor labels it as the service's, rather than trusting a name.

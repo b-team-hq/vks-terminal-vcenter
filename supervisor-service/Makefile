@@ -9,7 +9,9 @@
 #                  a vSphere administrator adds to vCenter (the install script does). ytt writes it
 #                  only once everything renders, so a failed build leaves no file
 #   make test      renders the templates as the Supervisor would, with test/values.yaml, and
-#                  compares them with test/expected.yaml; then checks the build renders
+#                  compares them with test/expected.yaml; checks that a name to reach the
+#                  Supervisor at gets to the server's settings, and that one that is no host
+#                  name is refused; then checks the build renders
 #   make expected  writes test/expected.yaml anew, after an intended change: review its diff
 #
 # The version is the project's, in ../VERSION. ytt checks the values and the version.
@@ -31,6 +33,8 @@ release:
 
 test:
 	$(RENDER) | diff -u test/expected.yaml -
+	$(RENDER) -v supervisorAddress=supervisor.example.com | grep -q '"supervisorAddress":"supervisor.example.com"'
+	! $(RENDER) -v 'supervisorAddress=https://supervisor.example.com/' > /dev/null 2>&1
 	$(BUILD) -v image=$(TEST_IMAGE) > /dev/null
 	@echo "test: ok"
 

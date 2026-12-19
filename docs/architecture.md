@@ -235,7 +235,14 @@ vSphere Namespace in vCenter's record of the installed service, and checks the S
 that namespace with the service's ID (`appplatform.vmware.com/serviceId`).
 
 The server verifies vCenter and the Supervisor's API endpoint with vCenter's trusted root
-certificates, which the installer reads from vCenter and puts in the settings.
+certificates, which the installer reads from vCenter and puts in the settings. It reaches the
+Supervisor at the address vCenter gives for its API endpoint. Where that endpoint has a
+certificate for a DNS name alone, or from a CA that vCenter does not list, `supervisorAddress`
+is the name to reach it at and `supervisorCA` the CA certificates that verify it there besides
+vCenter's. They cover the server's one call to the endpoint, the sign-in at `/wcp/login`, and
+do not verify vCenter. The installer signs in to the Supervisor the same way, and reads both
+from vCenter's record of the installed service on an upgrade, `--register`, `--status` and
+`--remove`.
 
 ## Settings
 
@@ -247,6 +254,8 @@ The installer writes the service's settings; the Supervisor passes them to the p
 | `vcenter.address` | none | where to reach vCenter, if the Supervisor cannot resolve its name (`--vcenter-address`) |
 | `vcenter.caBundle` | vCenter's trusted roots | verifies vCenter and the Supervisor's API endpoint |
 | `supervisor.endpoint` | the Supervisor's API endpoint | where to sign users in |
+| `supervisorAddress` | none | the name to sign users in at instead, where the endpoint's certificate is for a DNS name alone (`--supervisor-address`) |
+| `supervisorCA` | none | CA certificates that verify the endpoint besides vCenter's trusted roots, and nothing else (`--supervisor-ca`) |
 | `requiredPrivilege` | `Namespaces.Manage` | the privilege a user needs on the root folder (`--privilege`) |
 | `toolboxImage` | VKS Terminal's toolbox for Kubernetes 1.36, by digest | the toolbox pods' image (`--toolbox-image`) |
 | `idleSignOutMinutes` | 60 | minutes without opening a terminal or typing in one before a user is signed out; 0 never (`--idle-sign-out`) |
