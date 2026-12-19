@@ -214,3 +214,15 @@ Service file for it by digest, and makes the GitHub release with that file, the 
 system (each of that version, so that it downloads that file) and `SHA256SUMS`. It also pushes
 those files as an imgpkg bundle, `ghcr.io/b-team-hq/vks-terminal-vcenter/release:<version>`, which
 lists both images by digest, for [a private registry](docs/air-gap.md). A version is released once.
+
+The toolbox image is not built here. [vks-terminal-toolbox](https://github.com/b-team-hq/vks-terminal-toolbox)
+builds and releases the toolbox images under a version of its own
+([its releases](https://github.com/b-team-hq/vks-terminal-toolbox#releases)), and `toolboxImage` in
+[supervisor-service/config/values.yaml](supervisor-service/config/values.yaml) pins the one a
+version of VKS Terminal for vCenter starts, by digest. So a version with a newer toolbox takes two
+releases: the toolbox's first, then, once a pull request here has moved `toolboxImage` to that
+release's digest (its `toolbox-images.json` names one for each Kubernetes minor version), this
+one. An upgrade keeps a `--toolbox-image` from another repository than the release's
+([what the installer does](#what-the-installer-does)).
+[The toolbox images' security page](https://github.com/b-team-hq/vks-terminal-toolbox/blob/main/docs/security.md)
+says what their build checks and how to verify one.
