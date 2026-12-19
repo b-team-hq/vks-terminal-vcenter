@@ -116,6 +116,15 @@ vSphere Namespace. The pod:
   image does): the page says so, and **Sign out and delete toolbox**, then signing in again, moves
   the user to the current image.
 
+The server waits until the toolbox says that it is ready: the line `vks-terminal: ready` in the
+pod's log. A toolbox image from 0.14.0 on also names the
+[toolbox contract](https://github.com/b-team-hq/vks-terminal-toolbox/blob/main/docs/contract.md)
+it keeps, in a line `vks-terminal: contract N` before that one. This server runs toolboxes of
+contract 1, and the images from before the contract had a number, which print no such line. A
+ready toolbox of another contract (a `--toolbox-image` made for a newer VKS Terminal for vCenter)
+gets no tokens and no shell: the page says which contract the image keeps, and that whoever manages
+the service has to upgrade it or use a toolbox image made for this version.
+
 Before a shell starts, and whenever the user's tokens changed, the server execs a setup script in
 the pod and sends the files over the exec's stdin: the Supervisor token and CA, each cluster's
 token and CA, and a kubeconfig whose users point at those files (`tokenFile`), so the kubeconfig
