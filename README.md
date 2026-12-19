@@ -84,6 +84,12 @@ upgrade, run the new release's installer. vCenter upgrades a service only to a n
 installer holds the two versions against each other first, and stops before it changes anything if
 the installed one is newer. To go back, remove it first.
 
+**An upgrade, or an install that changes a setting, ends every user's toolbox.** The Supervisor
+starts the server again, a server that starts knows no sign-in, and it deletes every toolbox pod
+whose user is not signed in, with the files in it
+([why](docs/security.md#what-it-holds)). The installer says so before its question. Tell your users first, as
+before a `--remove`.
+
 An upgrade keeps the settings given at the last install or upgrade that it is not given again:
 `--vcenter-address`, `--supervisor-address`, `--supervisor-ca`, `--privilege`, `--idle-sign-out`,
 and a `--toolbox-image` from another repository than the release's (a private one, say). It says which it keeps. A toolbox image from

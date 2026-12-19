@@ -240,3 +240,13 @@ func TestCheck(t *testing.T) {
 		}
 	}
 }
+
+// What an install over an installed service says before its question: what a restart of the server
+// costs the users.
+func TestRestartNote(t *testing.T) {
+	for _, want := range []string{"changes the version or a setting", "signs every user out", "permanently deletes every user's toolbox pod", "Tell your users first"} {
+		if !strings.Contains(restart, want) {
+			t.Errorf("the note lacks %q: %s", want, restart)
+		}
+	}
+}
