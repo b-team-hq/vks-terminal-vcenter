@@ -81,7 +81,7 @@ metadata:
   labels:
     app.kubernetes.io/part-of: vks-terminal-vcenter
 data:
-  settings.json: '{"idleSignOutMinutes":60,"namespace":"svc-vks-terminal-vcenter-abcde","requiredPrivilege":"Namespaces.Manage","supervisor":{"endpoint":"192.0.2.10"},"supervisorAddress":"","supervisorCA":"","toolboxImage":"ghcr.io/b-team-hq/vks-terminal/vks-terminal@sha256:e4c7155eded510559e87966bab6aa75738aba25b9db1120312040671eade4268","vcenter":{"address":"","caBundle":"-----BEGIN CERTIFICATE-----\nnot a certificate: the templates only pass it on\n-----END CERTIFICATE-----\n","host":"vcenter.example.com"}}'
+  settings.json: '{"idleSignOutMinutes":60,"namespace":"svc-vks-terminal-vcenter-abcde","requiredPrivilege":"Namespaces.Manage","supervisor":{"endpoint":"192.0.2.10"},"supervisorAddress":"","supervisorCA":"","toolboxImage":"ghcr.io/b-team-hq/vks-terminal/vks-terminal@sha256:15d93dd5429f09d812be9e3c9daf2539a5f057bc354cf7f297745f15bb8e05da","vcenter":{"address":"","caBundle":"-----BEGIN CERTIFICATE-----\nnot a certificate: the templates only pass it on\n-----END CERTIFICATE-----\n","host":"vcenter.example.com"}}'
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -103,7 +103,7 @@ spec:
         app.kubernetes.io/name: vks-terminal-vcenter
         app.kubernetes.io/part-of: vks-terminal-vcenter
       annotations:
-        vks-terminal-vcenter.b-team-hq.github.io/settings: 401e1532c2b5b67b57c53da2091b3146f44ef4025d4c3ca3b4c0f2ee3ce8a0c0
+        vks-terminal-vcenter.b-team-hq.github.io/settings: 305ec50d26b777791e858e1c5aa16ca6b46c9fa4843b2f32cac1dfa5df323d77
     spec:
       serviceAccountName: vks-terminal-vcenter
       securityContext:

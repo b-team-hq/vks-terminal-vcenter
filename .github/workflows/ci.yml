@@ -46,7 +46,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      TOOLBOX_REF: ea570c25578dc37df14eaf714a847a2d534e9979 # vks-terminal-toolbox as of VKS Terminal 0.13.1
+      TOOLBOX_REF: 10d3caf6c2ede528f4153df1f74015c7b45516d7 # vks-terminal-toolbox 0.14.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -62,7 +62,7 @@ jobs:
           go_image=$(sed -n 's/^GO_IMAGE := //p' toolbox/auth/Makefile)
           mkdir -p "$RUNNER_TEMP/helper"
           podman run --rm --network none -e GOTOOLCHAIN=local -e CGO_ENABLED=0 \
-            -v "$PWD/toolbox/image/vks-terminal-kubeconfig:/src:ro,z" -v "$RUNNER_TEMP/helper:/out:z" -w /src \
+            -v "$PWD/toolbox/runtime/vks-terminal-kubeconfig:/src:ro,z" -v "$RUNNER_TEMP/helper:/out:z" -w /src \
             "$go_image" go build -trimpath -o /out/vks-terminal-kubeconfig .
       - name: Download kubectl
         run: |
@@ -85,7 +85,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      TOOLBOX_REF: ea570c25578dc37df14eaf714a847a2d534e9979 # vks-terminal-toolbox as of VKS Terminal 0.13.1
+      TOOLBOX_REF: 10d3caf6c2ede528f4153df1f74015c7b45516d7 # vks-terminal-toolbox 0.14.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
