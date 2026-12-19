@@ -44,6 +44,15 @@ var settingsCases = []struct {
 	{"a flow mapping over lines", "vcenter: {host: vc.example.com,\n  address: 192.0.2.3,\n  caBundle: ''}\nidleSignOutMinutes: 5\n",
 		map[string]string{"vcenter.address": "192.0.2.3", "idleSignOutMinutes": "5"}},
 	{"a flow mapping without an address", "vcenter: {host: vc.example.com}\n", nil},
+	// The Supervisor's CAs, as vCenter keeps them: in a literal block.
+	{"a CA as vCenter keeps it", "namespace: svc-a\nsupervisor:\n  endpoint: 192.0.2.1\nsupervisorAddress: supervisor.example.com\nsupervisorCA: |-\n  -----BEGIN CERTIFICATE-----\n  MIIB\n  -----END CERTIFICATE-----\n" +
+		"toolboxImage: registry.example.com:5000/a/b@sha256:abc\nvcenter:\n  address: \"\"\n  caBundle: |-\n    -----BEGIN CERTIFICATE-----\n    MIIC\n    -----END CERTIFICATE-----\n  host: vc.example.com\n",
+		map[string]string{"supervisorAddress": "supervisor.example.com", "supervisorCA": "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----", "toolboxImage": "registry.example.com:5000/a/b@sha256:abc"}},
+	{"a CA that ends with a line break", "supervisorCA: |\n  a\n\n   b\n  # c\n\n\nrequiredPrivilege: Demo.Use\n", map[string]string{"supervisorCA": "a\n\n b\n# c\n", "requiredPrivilege": "Demo.Use"}},
+	{"a CA at the end, as Windows writes it", "supervisorCA: |-\r\n    a\r\n    b\r\n", map[string]string{"supervisorCA": "a\nb"}},
+	{"a CA of no lines", "supervisorCA: |-\nrequiredPrivilege: Demo.Use\n", map[string]string{"requiredPrivilege": "Demo.Use"}},
+	{"a CA on its line", "supervisorCA: abc\n", map[string]string{"supervisorCA": "abc"}},
+	{"a CA in JSON", `{"supervisorCA": "a\nb", "supervisorAddress": "supervisor.example.com"}`, map[string]string{"supervisorCA": "a\nb", "supervisorAddress": "supervisor.example.com"}},
 	{"an empty flow mapping", "vcenter: {}\n", nil},
 
 	// What it does not read, so that an upgrade does not lose a setting without a word.
@@ -80,11 +89,19 @@ var settingsCases = []struct {
 	{"an alias", "requiredPrivilege: *p\n", map[string]string{"requiredPrivilege": unreadable}},
 	{"a tag", "requiredPrivilege: !!str Demo.Use\n", map[string]string{"requiredPrivilege": unreadable}},
 	{"a block scalar", "requiredPrivilege: |\n  Demo.Use\n", map[string]string{"requiredPrivilege": unreadable}},
+	{"a block scalar, stripped", "supervisorAddress: |-\n  supervisor.example.com\n", map[string]string{"supervisorAddress": unreadable}},
+	{"a CA that is folded", "supervisorCA: >-\n  a\n  b\n", map[string]string{"supervisorCA": unreadable}},
+	{"a CA that keeps its line breaks", "supervisorCA: |+\n  a\n", map[string]string{"supervisorCA": unreadable}},
+	{"a CA with an indentation given", "supervisorCA: |2\n    a\n", map[string]string{"supervisorCA": unreadable}},
+	{"a CA whose lines step back", "supervisorCA: |-\n    a\n  b\n", map[string]string{"supervisorCA": unreadable}},
+	{"a CA twice", "supervisorCA: |-\n  a\nsupervisorCA: |-\n  b\n", map[string]string{"supervisorCA": unreadable}},
+	{"a CA twice, once on its line", "supervisorCA: a\nsupervisorCA: |-\n  b\n", map[string]string{"supervisorCA": unreadable}},
+	{"a CA with a tab under it", "supervisorCA: |-\n\ta\n", map[string]string{"*": unreadable}},
 }
 
 func TestInstalledSetting(t *testing.T) {
 	for _, c := range settingsCases {
-		for _, key := range []string{"requiredPrivilege", "toolboxImage", "idleSignOutMinutes", "vcenter.address"} {
+		for _, key := range []string{"requiredPrivilege", "toolboxImage", "idleSignOutMinutes", "vcenter.address", "supervisorAddress", "supervisorCA"} {
 			want, named := c.want[key]
 			if !named {
 				want = c.want["*"]

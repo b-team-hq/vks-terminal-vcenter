@@ -51,14 +51,25 @@ const usage = `usage: install-vks-terminal [options] [--install]
                           from REGISTRY/<path> instead of ghcr.io/<owner>/<path>, same digests
   --vcenter-address ADDR  an address for the server to reach vCenter at, if the Supervisor cannot
                           resolve vCenter's name
+  --supervisor-address NAME
+                          the name at which to reach the Supervisor's API endpoint, where its
+                          certificate is for a DNS name alone, as one from a public CA is (vCenter:
+                          the Supervisor's API server DNS names, and its Workload Platform
+                          Management certificate). This installer signs in to the Supervisor
+                          there, and the server signs its users in there (default: the endpoint's
+                          address as vCenter has it)
+  --supervisor-ca FILE    CA certificates, as PEM, that verify the Supervisor's API endpoint
+                          besides vCenter's trusted roots: for an endpoint whose certificate is
+                          from a CA that vCenter does not list (default: vCenter's roots alone)
   --privilege PRIVILEGE   the vCenter privilege users need (default Namespaces.Manage)
   --toolbox-image IMAGE   the users' toolbox image, by digest (default: the service's)
   --idle-sign-out MINUTES sign out a user who has not opened a terminal or typed in one for this
                           long, removing their tokens from their toolbox pod; 0 never (default 60)
   --reset-settings        on an upgrade, use only this run's options and the new version's defaults
-                          (without it, --vcenter-address, --privilege, --idle-sign-out and a
-                          --toolbox-image from another repository, given at the last install or
-                          upgrade, are kept unless given again)
+                          (without it, --vcenter-address, --supervisor-address, --supervisor-ca,
+                          --privilege, --idle-sign-out and a --toolbox-image from another
+                          repository, given at the last install or upgrade, are kept unless given
+                          again)
   --yes                   answer yes to every question, except whether to trust a CA
 
   --version               this installer's version
@@ -75,6 +86,11 @@ type options struct {
 
 	vcAddress, privilege, toolboxImage, idle string
 	keepService, resetSettings, yes          bool
+	// Where the Supervisor is reached, if not at its endpoint as vCenter has it, and the file of
+	// CAs that verify it there besides vCenter's (supervisor.go). supervisorCAs is what the file
+	// holds, or what the last install kept, as PEM.
+	supervisorAddress, supervisorCA string
+	supervisorCAs                   string
 
 	// cas is the certificates in the file --ca names.
 	cas []*x509.Certificate
@@ -117,6 +133,10 @@ func parse(args []string) (*options, error) {
 			into = &o.registry
 		case "--vcenter-address":
 			into = &o.vcAddress
+		case "--supervisor-address":
+			into = &o.supervisorAddress
+		case "--supervisor-ca":
+			into = &o.supervisorCA
 		case "--privilege":
 			into = &o.privilege
 		case "--toolbox-image":
@@ -218,6 +238,17 @@ func (o *options) check(con *console.Console, dialer *trust.Dialer) error {
 		if o.cas = trust.Certificates(text); len(o.cas) == 0 {
 			return fmt.Errorf("--ca %s is not a PEM certificate file", o.ca)
 		}
+	}
+	if o.supervisorAddress != "" && !hostName.MatchString(o.supervisorAddress) {
+		return errors.New("--supervisor-address takes the host name at which the Supervisor's API endpoint is reached, e.g. supervisor.example.com")
+	}
+	if o.supervisorCA != "" {
+		text, _ := os.ReadFile(o.supervisorCA)
+		cas := trust.Certificates(text)
+		if len(cas) == 0 {
+			return fmt.Errorf("--supervisor-ca %s is not a PEM certificate file", o.supervisorCA)
+		}
+		o.supervisorCAs = pemOf(cas)
 	}
 	if o.registry != "" && !registryName.MatchString(o.registry) {
 		return errors.New("--registry must look like registry.example.com[:port][/path], in lower case")

@@ -98,6 +98,9 @@ func (in *installer) run(ctx context.Context) error {
 	if in.trusted, err = in.vc.TrustedRoots(ctx); err != nil {
 		return err
 	}
+	if err := in.reach(ctx); err != nil {
+		return err
+	}
 	switch in.o.mode {
 	case "install":
 		return in.install(ctx)
@@ -372,11 +375,16 @@ func (in *installer) oneSupervisor(ctx context.Context) error {
 }
 
 // supervisorLogin signs the administrator in to the Supervisor's Kubernetes API (proxied on its
-// endpoint's port 443, which vCenter's roots verify, and nothing else does).
+// endpoint's port 443, which vCenter's roots verify, and the CAs of --supervisor-ca if there are
+// any, and nothing else does), where reach settled that it is reached.
 func (in *installer) supervisorLogin(ctx context.Context) error {
-	client := in.dialer.Client(trust.Only(trust.Certificates([]byte(in.trusted))), supervisorTime)
+	client := in.dialer.Client(trust.Only(in.supervisorRoots()), supervisorTime)
 	var err error
-	in.kube, err = kube.Login(ctx, client, in.sup.Endpoint, in.o.user, in.password)
+	in.kube, err = kube.Login(ctx, client, in.supervisorAt(), in.o.user, in.password)
+	if err != nil && in.kube == nil && in.o.supervisorAddress == "" && strings.Contains(err.Error(), "could not reach the Supervisor") {
+		return fmt.Errorf("%w. If its API endpoint has a DNS name, and a certificate for that name alone or from another CA than vCenter's, "+
+			"pass --supervisor-address NAME, and --supervisor-ca FILE for the CA", err)
+	}
 	return err
 }
 

@@ -17,6 +17,10 @@ import (
 // (JSON as this installer sends it, or YAML): requiredPrivilege, toolboxImage, idleSignOutMinutes
 // or vcenter.address. It is empty if the configuration has none; ok is false if it cannot tell.
 //
+// vCenter keeps what an install sent as YAML of its own writing, with a value of several lines in
+// a literal block ("|-" or "|", and its lines under it). supervisorCA is such a value, and the
+// only setting that is read from a block: its certificates are written back as they were read.
+//
 // It is not a YAML parser, on purpose. It reads YAML with each setting on a line of its own, and
 // its value there too (vcenter may also be a flow mapping, {host: a, address: b}; a name under
 // vcenter may be in quotes), and takes anything else for unreadable: a parser would read a folded or continued value, an anchor or a
@@ -67,6 +71,9 @@ var (
 	singleQuoted = regexp.MustCompilePOSIX(`^'[^']*' *( #.*)?$`)
 	comment      = regexp.MustCompilePOSIX(` +#.*`)
 	plainStart   = regexp.MustCompilePOSIX(`^[A-Za-z0-9~_.:/-]`)
+
+	// A literal block's start: what follows a top-level name whose value is the lines under it.
+	literalStart = regexp.MustCompilePOSIX(`^ *\|-? *$`)
 
 	flowStart  = regexp.MustCompilePOSIX(`^ *{`)
 	flowOpen   = regexp.MustCompilePOSIX(`^ *{ *`)
@@ -171,6 +178,13 @@ func yamlSetting(text, key string) (string, bool) {
 		top    string // its name
 		flow   string // vcenter's flow mapping, so far
 		indent int    // of the lines under vcenter
+
+		// The setting as a literal block: whether its lines are being read, whether it was one,
+		// how far its lines are indented, the lines, and whether it ends with a line break ("|").
+		inBlock, literal bool
+		blockIndent      int
+		block            []string
+		lineBreak        bool
 	)
 	// done reads the flow mapping that the lines so far make up, if any.
 	done := func() bool {
@@ -184,6 +198,26 @@ func yamlSetting(text, key string) (string, bool) {
 	}
 	for i, line := range lines {
 		line = strings.TrimSuffix(line, "\r")
+		if inBlock {
+			// The block's lines are all indented as its first one is, or more, and it ends at a
+			// line that is not indented. An empty line is one of its lines.
+			depth := len(line) - len(strings.TrimLeft(line, " "))
+			switch {
+			case strings.Trim(line, " ") == "":
+				block = append(block, "")
+				continue
+			case depth > 0:
+				if blockIndent == 0 {
+					blockIndent = depth
+				}
+				if depth < blockIndent {
+					return "", false
+				}
+				block = append(block, line[blockIndent:])
+				continue
+			}
+			inBlock = false
+		}
 		switch {
 		case blankLine.MatchString(line) || (i == 0 && firstMarker.MatchString(line)):
 		case topLine.MatchString(line):
@@ -193,6 +227,13 @@ func yamlSetting(text, key string) (string, bool) {
 			var rest string
 			top, rest, _ = strings.Cut(line, ":")
 			seen, r.whole, indent = true, false, 0
+			if top == key && key == "supervisorCA" && literalStart.MatchString(rest) {
+				if r.found++; r.found > 1 {
+					return "", false
+				}
+				inBlock, literal, lineBreak = true, true, !strings.Contains(rest, "-")
+				continue
+			}
 			if top == key && !r.take(rest) {
 				return "", false
 			}
@@ -240,6 +281,16 @@ func yamlSetting(text, key string) (string, bool) {
 	}
 	if !done() || !seen {
 		return "", false
+	}
+	if literal {
+		// The empty lines after its last line are not part of it.
+		for len(block) > 0 && block[len(block)-1] == "" {
+			block = block[:len(block)-1]
+		}
+		r.value = strings.Join(block, "\n")
+		if lineBreak && len(block) > 0 {
+			r.value += "\n"
+		}
 	}
 	return r.value, true
 }

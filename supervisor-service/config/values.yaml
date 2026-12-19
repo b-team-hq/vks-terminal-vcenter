@@ -19,13 +19,23 @@ vcenter:
   host: ""
   #@schema/desc "An address to reach vCenter at, if the Supervisor cannot resolve its name"
   address: ""
-  #@schema/desc "vCenter's trusted root certificates (PEM): they must verify vCenter and the Supervisor's API endpoint"
+  #@schema/desc "vCenter's trusted root certificates (PEM): they must verify vCenter, and the Supervisor's API endpoint unless supervisorCA does"
   #@schema/validation min_len=1
   caBundle: ""
 supervisor:
   #@schema/desc "The Supervisor's API endpoint, as kubectl vsphere login uses it"
   #@schema/validation min_len=1
   endpoint: ""
+#! Where the Supervisor's API endpoint has a certificate for a DNS name alone, as one from a public
+#! CA is (it signs none for a private address), the server reaches the Supervisor at that name:
+#! users are signed in to the Supervisor there.
+#@schema/desc "The name at which the server reaches the Supervisor's API endpoint, if not at its address as vCenter has it"
+#@schema/validation ("a host name or an address, with a port or without", lambda v: v == "" or regexp.match("^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?$", v))
+supervisorAddress: ""
+#! For an endpoint whose certificate is from a CA that vCenter does not list. These verify the
+#! call that signs a user in to the Supervisor, and nothing else: not vCenter.
+#@schema/desc "CA certificates (PEM) that verify the Supervisor's API endpoint besides vCenter's trusted roots"
+supervisorCA: ""
 #@schema/desc "The vCenter privilege, on the root folder, that users need to open a terminal"
 requiredPrivilege: Namespaces.Manage
 #@schema/desc "Minutes without opening a terminal or typing in one before a user is signed out and their tokens leave their toolbox pod; 0 never"

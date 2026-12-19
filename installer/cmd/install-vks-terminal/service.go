@@ -357,12 +357,16 @@ func (in *installer) serviceValues() ([]byte, error) {
 	values := struct {
 		VCenter    vcenter    `json:"vcenter"`
 		Supervisor supervisor `json:"supervisor"`
+		SupAt      string     `json:"supervisorAddress,omitempty"`
+		SupCA      string     `json:"supervisorCA,omitempty"`
 		Privilege  string     `json:"requiredPrivilege,omitempty"`
 		Image      string     `json:"toolboxImage,omitempty"`
 		Idle       *int       `json:"idleSignOutMinutes,omitempty"`
 	}{
 		VCenter:    vcenter{in.o.vcenter, in.o.vcAddress, strings.TrimRight(in.trusted, "\n")},
 		Supervisor: supervisor{in.sup.Endpoint},
+		SupAt:      in.o.supervisorAddress,
+		SupCA:      strings.TrimRight(in.o.supervisorCAs, "\n"),
 		Privilege:  in.o.privilege,
 		Image:      in.o.toolboxImage,
 	}
@@ -389,6 +393,29 @@ var (
 	controlOrLine = func(r rune) bool { return r < ' ' || r == 0x7f }
 )
 
+// settingsOf is the settings that vCenter keeps for the installed service, from its answer about
+// the service. known is false if the answer is not one this installer knows, and none is true if
+// vCenter keeps no settings. Settings that are not base64 come back empty: nothing can be read
+// from them.
+func settingsOf(record vsphere.Answer) (installed []byte, none, known bool) {
+	value, ok := doc.Parse(record.Body)
+	object, isObject := value.(map[string]any)
+	config, isText := object["yaml_service_config"].(string)
+	if recorded := object["yaml_service_config"]; !ok || !isObject || (!isText && recorded != nil && recorded != false) {
+		return nil, false, false
+	}
+	config = strings.Join(strings.Fields(config), "")
+	if config == "" {
+		return nil, true, true
+	}
+	if base64Text.MatchString(config) && len(config)%4 == 0 {
+		if decoded, err := base64.StdEncoding.DecodeString(config); err == nil {
+			installed = decoded
+		}
+	}
+	return installed, false, true
+}
+
 // keepSettings: on an upgrade, the settings given at the last install or upgrade that this run
 // does not give again are kept, rather than reset to the new version's defaults without a word.
 // The toolbox image is kept only if it comes from another repository than the new version's: one
@@ -400,23 +427,13 @@ func (in *installer) keepSettings(record vsphere.Answer) error {
 		in.con.Note("--reset-settings: this run's options and the new version's defaults only")
 		return nil
 	}
-	value, ok := doc.Parse(record.Body)
-	object, isObject := value.(map[string]any)
-	config, isText := object["yaml_service_config"].(string)
-	if recorded := object["yaml_service_config"]; !ok || !isObject || (!isText && recorded != nil && recorded != false) {
+	installed, none, known := settingsOf(record)
+	switch {
+	case !known:
 		return errors.New("vCenter's answer about the service is not one this installer knows: nothing changed")
-	}
-	config = strings.Join(strings.Fields(config), "")
-	if config == "" {
+	case none:
 		in.con.Note("vCenter keeps no settings for the installed service")
 		return nil
-	}
-	// What is not base64 leaves nothing, which kept cannot read.
-	var installed []byte
-	if base64Text.MatchString(config) && len(config)%4 == 0 {
-		if installed, err = base64.StdEncoding.DecodeString(config); err != nil {
-			installed = nil
-		}
 	}
 	// kept is the installed service's key. If it cannot be read, the run ends here, with nothing
 	// changed, rather than reset it without a word.
@@ -782,6 +799,14 @@ func (in *installer) applied(ctx context.Context) (unmet string, lasting bool) {
 			return "the server's settings are not this install's yet: " + key + " is not this version's default, which this install leaves it at", false
 		default:
 			return fmt.Sprintf("the server's settings are not this install's yet: %s is %s, not this version's default, %s", key, orNone(got), orNone(want)), false
+		}
+	}
+	// supervisorAddress and supervisorCA are off unless an install sends them, in every version:
+	// one that the server's settings still have from before, as after --reset-settings, is not
+	// this install's.
+	for _, key := range []string{"supervisorAddress", "supervisorCA"} {
+		if _, got, _, plain := held("", doc.At(has, key)); doc.At(sent, key) == nil && (got != "" || !plain) {
+			return "the server's settings are not this install's yet: " + key + " is still set, which this install leaves off", false
 		}
 	}
 	deployment, unmet, lasting := read("/apis/apps/v1/namespaces/"+in.ns+"/deployments/"+serviceName, "the server's Deployment")

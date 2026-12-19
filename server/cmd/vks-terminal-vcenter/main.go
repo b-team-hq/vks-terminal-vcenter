@@ -62,7 +62,7 @@ func run() error {
 		Version:     version,
 		Privilege:   s.RequiredPrivilege,
 		Identity:    identity.New(s.VCenter.Host, client(s.Roots(), s.VCenter.Host, s.VCenter.Address)),
-		WCP:         wcp.New(s.Supervisor.Endpoint, client(s.Roots(), "", "")),
+		WCP:         wcp.New(s.SupervisorAt(), client(s.SupervisorRoots(), "", "")),
 		Kube:        k,
 		Toolbox:     &toolbox.Manager{Kube: k, Namespace: s.Namespace, Image: s.ToolboxImage},
 		Store:       tokens.New(nil),
@@ -84,7 +84,7 @@ func run() error {
 		ErrorLog:       log.New(os.Stderr, "http: ", log.LstdFlags|log.LUTC),
 	}
 	log.Printf("vks-terminal-vcenter %s: vCenter %s, Supervisor %s, vSphere Namespace %s, toolbox %s, idle sign-out %s, listening on %s",
-		version, s.VCenter.Host, s.Supervisor.Endpoint, s.Namespace, s.ToolboxImage, a.IdleSignOut, srv.Addr)
+		version, s.VCenter.Host, s.SupervisorAt(), s.Namespace, s.ToolboxImage, a.IdleSignOut, srv.Addr)
 	return srv.ListenAndServeTLS("", "")
 }
 
