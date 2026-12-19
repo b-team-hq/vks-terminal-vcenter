@@ -132,7 +132,7 @@ every system; `--help` lists them.
 | `--supervisor-address NAME` | The Supervisor's API endpoint has a certificate for a DNS name alone: the name to reach it at ([above](#a-supervisor-with-a-dns-name-and-a-certificate-of-its-own)) |
 | `--supervisor-ca FILE` | The Supervisor's API endpoint has a certificate from a CA that vCenter does not list: the CA's certificates, as PEM |
 | `--privilege PRIVILEGE` | Users need another vCenter privilege than `Namespaces.Manage` |
-| `--toolbox-image IMAGE` | The users' toolbox pods should run another [VKS Terminal](https://github.com/b-team-hq/vks-terminal-vcfa) toolbox image, pinned by digest |
+| `--toolbox-image IMAGE` | The users' toolbox pods should run another [VKS Terminal toolbox](https://github.com/b-team-hq/vks-terminal-toolbox) image, pinned by digest |
 | `--idle-sign-out MINUTES` | Sign users out after another idle time than 60 minutes; `0` never does |
 | `--yes` | Answer yes to every question, except whether to trust a CA |
 | `--version`, `--licenses` | The installer's version, which is the release it installs; the licences of what is in it |

@@ -11,11 +11,11 @@
 #   make test-image  checks the image: its version, and a licence for everything in it
 #   make check-setup KUBECTL=... [HELPER=...]
 #                    the setup script's tests (internal/toolbox), with that kubectl, and with that
-#                    build of the toolbox image's vks-terminal-kubeconfig (vks-terminal-vcfa) if given:
+#                    build of the toolbox image's vks-terminal-kubeconfig (vks-terminal-toolbox) if given:
 #                    make check skips the ones that need kubectl, as the Go image has none
 #   make check-shell SHELL_PROGRAM=... DTACH=...
 #                    runs the shell's command (internal/toolbox) with that build of the toolbox image's
-#                    vks-terminal-shell (vks-terminal-vcfa) and that dtach, on a pseudo-terminal: make
+#                    vks-terminal-shell (vks-terminal-toolbox) and that dtach, on a pseudo-terminal: make
 #                    check skips it, as the Go image has neither
 #
 # The version is the project's, in ../VERSION.
