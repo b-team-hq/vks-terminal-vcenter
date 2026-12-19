@@ -199,4 +199,8 @@ change them.
 - **No VMware or Broadcom SDK code.** The vSphere Client SDK (`htmlClientSdk.js`) is loaded from
   vCenter at run time and is not in this repository or its image. The server talks to vCenter's
   and the Supervisor's HTTP APIs directly, with no vSphere SDK.
-- **The toolbox image** is VKS Terminal's, with its own licences and third-party notices.
+- **The toolbox image** is the VKS Terminal toolbox's
+  ([vks-terminal-toolbox](https://github.com/b-team-hq/vks-terminal-toolbox)), with its own licences and
+  third-party notices. An image of your own (`--toolbox-image`) is yours to vouch for: its pods get
+  each user's Supervisor and cluster tokens, and nothing here checks what is in it, who built it,
+  or that it has an attestation. It is named by its digest, so a later push cannot change what runs.
