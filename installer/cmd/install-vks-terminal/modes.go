@@ -50,6 +50,7 @@ func (in *installer) install(ctx context.Context) error {
 		if err := in.keepSettings(record); err != nil {
 			return err
 		}
+		in.con.Note("%s", restart)
 	}
 	in.con.Note("%s is not signed by Broadcom: vCenter installs it as an unverified Supervisor Service.", product)
 	question := fmt.Sprintf("Install %s %s on Supervisor %s, and register its plugin in vCenter %s?",
@@ -567,6 +568,12 @@ func (in *installer) removal(ns string, installed, registered, fromVCenter bool,
 	}
 	return question
 }
+
+// restart is what an install over an installed service can cost the users, said before its
+// question: the Supervisor starts the server again when the version or a setting changes, a server
+// that starts knows no sign-in, and it deletes every toolbox pod whose user is not signed in.
+const restart = "If this changes the version or a setting, the Supervisor restarts the server: that signs every user out " +
+	"and permanently deletes every user's toolbox pod, with the files in it. Tell your users first."
 
 // losses is what a remove costs the users, for its question: pods is their toolbox pods now. It is
 // said whatever is there now: a toolbox made before the remove ends goes too.

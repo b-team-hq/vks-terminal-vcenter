@@ -118,6 +118,13 @@ func (c *Checker) Check(ctx context.Context, sessionToken, privilege string) (Us
 	_, body, err = c.vim(ctx, "/AuthorizationManager/AuthorizationManager/HasPrivilegeOnEntity", session, map[string]any{
 		"entity": sc.RootFolder, "sessionId": us.Key, "privId": []string{privilege},
 	})
+	var fault *faultError
+	if errors.As(err, &fault) && fault.Type == "NoPermission" {
+		// vCenter answers the question only for a user who may see the entity (System.View, which
+		// every role but "No access" holds). One with no role on the root folder gets this fault
+		// in place of an answer, and so does not hold the privilege there.
+		return user, &PrivilegeError{User: user.Name, Privilege: privilege}
+	}
 	if err != nil {
 		return User{}, fmt.Errorf("vCenter HasPrivilegeOnEntity: %w", err)
 	}
@@ -227,7 +234,15 @@ func (c *Checker) vim(ctx context.Context, path, session string, body any) (*htt
 			Message string `json:"faultMessage"`
 		}
 		_ = json.Unmarshal(b, &fault)
-		return resp, b, fmt.Errorf("HTTP %d %s", resp.StatusCode, fault.Type)
+		return resp, b, &faultError{Status: resp.StatusCode, Type: fault.Type}
 	}
 	return resp, b, nil
 }
+
+// faultError is vCenter's refusal of a VI/JSON call: the HTTP status and the fault's type.
+type faultError struct {
+	Status int
+	Type   string
+}
+
+func (e *faultError) Error() string { return fmt.Sprintf("HTTP %d %s", e.Status, e.Type) }

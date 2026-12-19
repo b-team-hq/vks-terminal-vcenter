@@ -20,6 +20,7 @@ import (
 type fakeVCenter struct {
 	mu        sync.Mutex
 	has       bool
+	fault     string // HasPrivilegeOnEntity answers HTTP 500 with a fault of this type
 	loggedOut bool
 	calls     []string
 }
@@ -61,6 +62,11 @@ func (f *fakeVCenter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		if f.fault != "" {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]any{"_typeName": f.fault, "privilegeId": "System.View"})
+			return
+		}
 		json.NewEncoder(w).Encode([]bool{f.has})
 	case "/sdk/vim25/" + Release + "/SessionManager/SessionManager/Logout":
 		f.loggedOut = r.Header.Get("vmware-api-session-id") == "cloned"
@@ -99,6 +105,26 @@ func TestCheckNoPrivilege(t *testing.T) {
 	}
 	if !f.loggedOut {
 		t.Error("the cloned session was not logged out")
+	}
+}
+
+// A user with no role on vCenter's root folder may not even ask: vCenter answers NoPermission in
+// place of false. That user lacks the privilege, and is told so; any other fault stays an error.
+func TestCheckNoPermissionToAsk(t *testing.T) {
+	f := &fakeVCenter{has: true, fault: "NoPermission"}
+	_, err := checker(t, f).Check(context.Background(), "good-session", "Namespaces.Manage")
+	var pe *PrivilegeError
+	if !errors.As(err, &pe) || pe.User != "Administrator@vsphere.local" || pe.Privilege != "Namespaces.Manage" {
+		t.Fatalf("NoPermission: got %v", err)
+	}
+	if !f.loggedOut {
+		t.Error("the cloned session was not logged out")
+	}
+
+	f = &fakeVCenter{has: true, fault: "ManagedObjectNotFound"}
+	_, err = checker(t, f).Check(context.Background(), "good-session", "Namespaces.Manage")
+	if err == nil || errors.As(err, &pe) || err.Error() != "vCenter HasPrivilegeOnEntity: HTTP 500 ManagedObjectNotFound" {
+		t.Fatalf("another fault: got %v", err)
 	}
 }
 

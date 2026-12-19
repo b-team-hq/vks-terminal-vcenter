@@ -54,7 +54,7 @@ func TestContractMismatch(t *testing.T) {
 	}
 	why := contractMismatch(NewestContract+1, OldestContract, NewestContract, "0.7.0")
 	for _, want := range []string{"keeps toolbox contract 2", "newer than this version of VKS Terminal for vCenter (0.7.0)",
-		"toolboxes of contract 1.", "to upgrade it, or to use a toolbox image made for this version"} {
+		"toolboxes of contracts up to 1.", "to upgrade it, or to use a toolbox image made for this version"} {
 		if !strings.Contains(why, want) {
 			t.Errorf("a newer contract: %q lacks %q", why, want)
 		}

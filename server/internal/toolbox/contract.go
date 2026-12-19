@@ -49,13 +49,10 @@ func contractMismatch(contract, oldest, newest int, version string) string {
 		version = "dev"
 	}
 	if contract > newest {
-		upTo := "contract " + strconv.Itoa(newest)
-		if newest > 1 {
-			upTo = "contracts up to " + strconv.Itoa(newest)
-		}
 		return fmt.Sprintf("the toolbox image keeps toolbox contract %d, which is newer than this version of "+
-			"VKS Terminal for vCenter (%s) knows: it runs toolboxes of %s. Ask whoever manages VKS Terminal for "+
-			"vCenter to upgrade it, or to use a toolbox image made for this version.", contract, version, upTo)
+			"VKS Terminal for vCenter (%s) knows: it runs toolboxes of contracts up to %d. Ask whoever manages "+
+			"VKS Terminal for vCenter to upgrade it, or to use a toolbox image made for this version.",
+			contract, version, newest)
 	}
 	image := "keeps toolbox contract " + strconv.Itoa(contract)
 	if contract == 0 {
