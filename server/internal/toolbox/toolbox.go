@@ -394,6 +394,8 @@ type Manager struct {
 	Image     string
 	// Ready is how long a new pod may take to start (pulling the image, the first time).
 	Ready time.Duration
+	// Version is the server's version, for a message about a toolbox image it cannot run.
+	Version string
 
 	shellsMu sync.Mutex
 	shells   map[string]bool // whether each pod, by UID, has ShellProgram
@@ -559,18 +561,15 @@ func (m *Manager) waitReady(ctx context.Context, name string, progress func(stri
 			last = state
 		}
 		if p.Status.Phase == "Running" {
-			log, err := m.Kube.Raw(ctx, "GET", m.path(name)+"/log?container="+Container+"&tailLines=50", nil)
+			log, err := m.Kube.Raw(ctx, "GET", fmt.Sprintf("%s/log?container=%s&tailLines=%d", m.path(name), Container, logTail), nil)
 			if err == nil && bytes.Contains(log, []byte(failedLine)) {
 				return PodInfo{}, fmt.Errorf("toolbox pod %s did not start: %s", name, lastLines(log, 3))
 			}
 			if err == nil && bytes.Contains(log, []byte(ReadyLine)) {
-				if outdated(p, m.Image) {
-					return PodInfo{Name: name, UID: p.Metadata.UID, Outdated: true}, nil
+				// If the whole log is needed and cannot be read, the next round tries again.
+				if contract, err := m.contract(ctx, name, log); err == nil {
+					return m.ready(p, name, contract)
 				}
-				if !m.runsImage(p) {
-					return PodInfo{}, fmt.Errorf("toolbox pod %s does not run image %s", name, m.Image)
-				}
-				return PodInfo{Name: name, UID: p.Metadata.UID}, nil
 			}
 		}
 		if p.Status.Phase == "Failed" {
@@ -582,6 +581,25 @@ func (m *Manager) waitReady(ctx context.Context, name string, progress func(stri
 		case <-time.After(2 * time.Second):
 		}
 	}
+}
+
+// ready is the answer for pod p, whose toolbox says that it is ready and names contract. A toolbox
+// of a contract this server does not know gets no tokens and no shell, whichever image the pod
+// was made for.
+func (m *Manager) ready(p *pod, name string, contract int) (PodInfo, error) {
+	if why := contractMismatch(contract, OldestContract, NewestContract, m.Version); why != "" {
+		if outdated(p, m.Image) {
+			why += " This pod was made before the toolbox image changed: Sign out and delete toolbox, then sign in again, to move to the current image."
+		}
+		return PodInfo{}, fmt.Errorf("toolbox pod %s cannot be used: %s", name, why)
+	}
+	if outdated(p, m.Image) {
+		return PodInfo{Name: name, UID: p.Metadata.UID, Outdated: true}, nil
+	}
+	if !m.runsImage(p) {
+		return PodInfo{}, fmt.Errorf("toolbox pod %s does not run image %s", name, m.Image)
+	}
+	return PodInfo{Name: name, UID: p.Metadata.UID}, nil
 }
 
 func lastLines(b []byte, n int) string {

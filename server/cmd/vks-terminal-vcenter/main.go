@@ -64,7 +64,7 @@ func run() error {
 		Identity:    identity.New(s.VCenter.Host, client(s.Roots(), s.VCenter.Host, s.VCenter.Address)),
 		WCP:         wcp.New(s.SupervisorAt(), client(s.SupervisorRoots(), "", "")),
 		Kube:        k,
-		Toolbox:     &toolbox.Manager{Kube: k, Namespace: s.Namespace, Image: s.ToolboxImage},
+		Toolbox:     &toolbox.Manager{Kube: k, Namespace: s.Namespace, Image: s.ToolboxImage, Version: version},
 		Store:       tokens.New(nil),
 		Web:         webui.Files(),
 		Manifest:    webui.Manifest(),
