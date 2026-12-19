@@ -276,7 +276,7 @@ func TestSetupScript(t *testing.T) {
 
 // podPath is the PATH of a pod, as far as the setup script needs it, with kubectl. The tests run the
 // script as in a toolbox image without vks-terminal-kubeconfig, or, with the path of that program (a
-// build of image/vks-terminal-kubeconfig in vks-terminal-vcfa) in $VKS_TERMINAL_KUBECONFIG, as in an
+// build of image/vks-terminal-kubeconfig in vks-terminal-toolbox) in $VKS_TERMINAL_KUBECONFIG, as in an
 // image with it.
 func podPath(kubectl string) string {
 	path := filepath.Dir(kubectl) + ":/usr/bin:/bin"

@@ -89,7 +89,7 @@ func TestHasShell(t *testing.T) {
 }
 
 // TestShellProgram runs ShellCommand's command with the real vks-terminal-shell, its path in
-// $VKS_TERMINAL_SHELL (a build of auth/cmd/vks-terminal-shell in vks-terminal-vcfa), dtach and bash,
+// $VKS_TERMINAL_SHELL (a build of auth/cmd/vks-terminal-shell in vks-terminal-toolbox), dtach and bash,
 // on a pseudo-terminal as the exec API would: the shell starts at its size, and a second connection
 // ends the first and gets the same shell at its own size. make check-shell runs it; make check,
 // without the program, skips it.

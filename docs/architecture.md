@@ -137,7 +137,7 @@ kubeconfig, such as a context renamed with `kubectx new=old`, do not survive the
 
 The script has the toolbox image's `vks-terminal-kubeconfig replace` carry these choices over and
 rename the new kubeconfig into place
-([what it does](https://github.com/b-team-hq/vks-terminal-vcfa/blob/main/docs/toolbox.md#vks-terminal-kubeconfig)).
+([what it does](https://github.com/b-team-hq/vks-terminal-toolbox/blob/main/docs/toolbox.md#vks-terminal-kubeconfig)).
 It holds kubectl's lock on the kubeconfig meanwhile, so a `kubectl config` command the user runs
 during a setup either fails (`file exists`) or is kept; it never writes the old contexts back over the
 new ones. kubectx and kubens take no lock, so it reads the old kubeconfig again if they changed it. A
@@ -145,7 +145,7 @@ toolbox image from before that program (the default one still is, and a `--toolb
 or one whose program has no `replace` (exit status 2), works as before: the script then does it
 itself, with kubectl, without the lock. If the program is there and fails, the setup fails and the
 old kubeconfig stays. Neither reads the user's kuberc, whose defaults could hide contexts. CI runs the
-script's tests both ways, with the program built from the vks-terminal-vcfa commit that
+script's tests both ways, with the program built from the vks-terminal-toolbox commit that
 `.github/workflows/ci.yml` names.
 
 Only an answer takes a context away: a vSphere Namespace the Supervisor no longer lists, or one
@@ -188,7 +188,7 @@ otherwise give the shell the end of a word whose start was dropped.
 ## Uploads
 
 **Upload files**, or files dropped on the terminal, go through the server to
-`vks-terminal-files put` in the user's pod (the toolbox image's, from VKS Terminal's
+`vks-terminal-files put` in the user's pod (the toolbox image's, from vks-terminal-toolbox's
 `auth/cmd/vks-terminal-files`; [its protocol](https://github.com/b-team-hq/vks-terminal-vcfa/blob/main/docs/architecture.md#uploads)):
 
 1. For each file, the page first asks `POST /api/upload?name=…&dir=…&check=true&size=…` with no

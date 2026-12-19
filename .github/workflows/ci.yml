@@ -39,36 +39,36 @@ jobs:
         run: make -C server check
 
   # The setup script, with kubectl, as in a toolbox image without vks-terminal-kubeconfig and as in
-  # one with it. The program is built from the release of vks-terminal-vcfa below, and kubectl is the
-  # one its newest toolbox image carries, checked against that release's checksum.
+  # one with it. The program is built from the vks-terminal-toolbox commit below, and kubectl is the
+  # one its newest toolbox image carries, checked against that commit's checksum.
   setup:
     name: setup script
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      VCFA_REF: ecfcb0413510ee0119d2c8b2d70d05ac9a842fe1 # vks-terminal-vcfa v0.13.1
+      TOOLBOX_REF: ea570c25578dc37df14eaf714a847a2d534e9979 # vks-terminal-toolbox as of VKS Terminal 0.13.1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: b-team-hq/vks-terminal-vcfa
-          ref: ${{ env.VCFA_REF }}
-          path: vcfa
+          repository: b-team-hq/vks-terminal-toolbox
+          ref: ${{ env.TOOLBOX_REF }}
+          path: toolbox
           persist-credentials: false
-      - name: Build vks-terminal-kubeconfig, offline in the Go image vks-terminal-vcfa pins
+      - name: Build vks-terminal-kubeconfig, offline in the Go image vks-terminal-toolbox pins
         run: |
-          go_image=$(sed -n 's/^GO_IMAGE := //p' vcfa/auth/Makefile)
+          go_image=$(sed -n 's/^GO_IMAGE := //p' toolbox/auth/Makefile)
           mkdir -p "$RUNNER_TEMP/helper"
           podman run --rm --network none -e GOTOOLCHAIN=local -e CGO_ENABLED=0 \
-            -v "$PWD/vcfa/image/vks-terminal-kubeconfig:/src:ro,z" -v "$RUNNER_TEMP/helper:/out:z" -w /src \
+            -v "$PWD/toolbox/image/vks-terminal-kubeconfig:/src:ro,z" -v "$RUNNER_TEMP/helper:/out:z" -w /src \
             "$go_image" go build -trimpath -o /out/vks-terminal-kubeconfig .
       - name: Download kubectl
         run: |
-          k=$(find vcfa/image/clis -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' -printf '%f\n' | sort -V | tail -1)
+          k=$(find toolbox/image/clis -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' -printf '%f\n' | sort -V | tail -1)
           read -r id sum < <(jq -r '.checksums[] | select(.id | endswith("/kubectl")) | "\(.id) \(.checksum)"' \
-            "vcfa/image/clis/$k/aqua-checksums.json")
+            "toolbox/image/clis/$k/aqua-checksums.json")
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/kubectl" "https://${id#http/}"
           echo "${sum,,}  $RUNNER_TEMP/kubectl" | sha256sum -c
           chmod +x "$RUNNER_TEMP/kubectl"
@@ -79,29 +79,29 @@ jobs:
         run: make -C server check-setup KUBECTL="$RUNNER_TEMP/kubectl" HELPER="$RUNNER_TEMP/helper/vks-terminal-kubeconfig"
 
   # The shell's command, as the server execs it, with the toolbox image's vks-terminal-shell, built
-  # from the vks-terminal-vcfa commit below, and Ubuntu 24.04's dtach (the image's).
+  # from the vks-terminal-toolbox commit below, and Ubuntu 24.04's dtach (the image's).
   shell:
     name: shell command
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      VCFA_REF: ecfcb0413510ee0119d2c8b2d70d05ac9a842fe1 # vks-terminal-vcfa v0.13.1
+      TOOLBOX_REF: ea570c25578dc37df14eaf714a847a2d534e9979 # vks-terminal-toolbox as of VKS Terminal 0.13.1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: b-team-hq/vks-terminal-vcfa
-          ref: ${{ env.VCFA_REF }}
-          path: vcfa
+          repository: b-team-hq/vks-terminal-toolbox
+          ref: ${{ env.TOOLBOX_REF }}
+          path: toolbox
           persist-credentials: false
-      - name: Build vks-terminal-shell, offline in the Go image vks-terminal-vcfa pins
+      - name: Build vks-terminal-shell, offline in the Go image vks-terminal-toolbox pins
         run: |
-          go_image=$(sed -n 's/^GO_IMAGE := //p' vcfa/auth/Makefile)
+          go_image=$(sed -n 's/^GO_IMAGE := //p' toolbox/auth/Makefile)
           mkdir -p "$RUNNER_TEMP/shell"
           podman run --rm --network none -e GOTOOLCHAIN=local -e CGO_ENABLED=0 \
-            -v "$PWD/vcfa/auth:/src:ro,z" -v "$RUNNER_TEMP/shell:/out:z" -w /src \
+            -v "$PWD/toolbox/auth:/src:ro,z" -v "$RUNNER_TEMP/shell:/out:z" -w /src \
             "$go_image" go build -trimpath -o /out/vks-terminal-shell ./cmd/vks-terminal-shell
       - name: Install dtach
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends dtach

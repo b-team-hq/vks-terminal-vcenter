@@ -281,7 +281,7 @@ func Files(a Access) ([]File, error) {
 // read the old one at all (the user broke it), the new one takes its place with no current context.
 //
 // The toolbox image's vks-terminal-kubeconfig does this, and the rename (docs/toolbox.md in
-// vks-terminal-vcfa): it holds kubectl's lock on the old kubeconfig meanwhile, so that a kubectl
+// vks-terminal-toolbox): it holds kubectl's lock on the old kubeconfig meanwhile, so that a kubectl
 // config command never writes the old one over the new, and reads the old one again if kubectx or
 // kubens changed it. An image from before it has none, and a later one could drop its replace (exit
 // status 2): there, and only there, choices and keep_choices below do the same with kubectl, without
