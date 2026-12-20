@@ -73,6 +73,8 @@ type App struct {
 	// Endpoint is the Supervisor's API endpoint as vCenter has it, and SignInAt where users sign in
 	// to it: the same, unless the settings name another address.
 	Endpoint, SignInAt string
+	// WatchEvery is how often the server looks for new VKS clusters while a terminal is open (watch).
+	WatchEvery time.Duration
 	// IdleSignOut signs out a user who has neither opened a terminal nor typed in one for this
 	// long (Run checks every minute), which deletes their toolbox pod. Zero never does.
 	IdleSignOut time.Duration
@@ -371,8 +373,7 @@ func (a *App) signin(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), accessTime)
 	defer cancel()
 	prev, _ := a.Store.Get(u.Name)
-	access, missed := a.access(ctx, u.Name, in.Password, r.Header.Get("X-VC-Session"), t, prev.Access)
-	a.Store.Put(u.Name, tokens.SignIn{Token: t, Access: access, Missed: missed})
+	a.Store.Put(u.Name, a.access(ctx, u.Name, in.Password, r.Header.Get("X-VC-Session"), t, prev))
 	log.Printf("signed in %s until %s", u.Name, t.Expires.UTC().Format(time.RFC3339))
 	writeJSON(w, http.StatusOK, a.info(u))
 }
@@ -554,7 +555,9 @@ type message struct {
 	// ping.
 	Type string `json:"type"`
 	Text string `json:"text,omitempty"`
-	Code string `json:"code,omitempty"` // with exit: "signin" when the sign-in has expired
+	// Code is "signin" with an exit when the sign-in has expired, and with a notice that "Sign in
+	// again" in its Text answers: the page makes a link of those words.
+	Code string `json:"code,omitempty"`
 	// With notice. ID says which warning this is: it takes the place of the one before it with that
 	// ID, and one without Text takes it away. Details are what the page shows when asked for more.
 	ID      string   `json:"id,omitempty"`
@@ -624,7 +627,11 @@ func (a *App) terminal(ws *websocket.Conn) {
 	}
 	// Sent on every connection, with or without Text: the page keeps them until it is told otherwise.
 	send(ws, outdated)
-	send(ws, message{Type: "notice", ID: "missed", Text: in.Missed.Text, Details: in.Missed.Details})
+	missed := message{Type: "notice", ID: "missed", Code: "signin"}
+	if !pod.Outdated {
+		missed.Text, missed.Details = in.Missed.Text, in.Missed.Details
+	}
+	send(ws, missed)
 	rows, _ := strconv.Atoi(q.Get("rows"))
 	cols, _ := strconv.Atoi(q.Get("cols"))
 	shell, err := a.Toolbox.Shell(ctx, name, pod, rows, cols)
@@ -648,6 +655,9 @@ func (a *App) terminal(ws *websocket.Conn) {
 	}
 	log.Printf("terminal for %s: connected to pod %s", name, pod.Name)
 	send(ws, message{Type: "open"})
+	if !pod.Outdated {
+		go a.watch(ctx, name, func(m message) { send(ws, m) })
+	}
 	reason := relay(ws, shell, func() { a.Store.Touch(name) })
 	log.Printf("terminal for %s: %s", name, reason)
 }
