@@ -46,10 +46,11 @@ interface Message {
   details?: string[];
 }
 
-/** A warning from the server, and what it opens to. */
+/** A warning from the server, and what it opens to. With signin, its text says to sign in again. */
 interface Notice {
   text: string;
   details: string[];
+  signin: boolean;
 }
 
 class ApiError extends Error {
@@ -61,6 +62,9 @@ class ApiError extends Error {
     super(message);
   }
 }
+
+/** The words of a notice that become a link to the sign-in form. */
+const AGAIN = 'Sign in again';
 
 /** The sign-out button's label. */
 const SIGN_OUT = 'Sign out and delete toolbox';
@@ -489,7 +493,7 @@ class Console {
           this.events.state(this.note);
           break;
         case 'notice':
-          this.notice(m.id ?? '', m.text ?? '', m.details ?? []);
+          this.notice(m.id ?? '', { text: m.text ?? '', details: m.details ?? [], signin: m.code === 'signin' });
           break;
         case 'open':
           this.connected = true;
@@ -533,14 +537,15 @@ class Console {
 
   /**
    * Takes in a warning. The server sends those that still hold on every connection, so they stay on
-   * show through a reconnection, and the terminal says only a new one.
+   * show through a reconnection, and the terminal says only a new one, before the shell opens.
    */
-  private notice(id: string, text: string, details: string[]): void {
-    if (text && text !== this.notices.get(id)?.text) {
-      this.term.write(`\x1b[33m${text}\x1b[0m\r\n`);
+  private notice(id: string, n: Notice): void {
+    // Not into the shell's own screen once it is open.
+    if (n.text && n.text !== this.notices.get(id)?.text && !this.connected) {
+      this.term.write(`\x1b[33m${n.text}\x1b[0m\r\n`);
     }
-    if (text) {
-      this.notices.set(id, { text, details });
+    if (n.text) {
+      this.notices.set(id, n);
     } else {
       this.notices.delete(id);
     }
@@ -634,6 +639,9 @@ class Page {
     $('reconnect').addEventListener('click', () => void this.console.connect());
     this.uploads = new Uploads(() => !!this.info?.signedIn && !$('terminal').hidden);
     $('signout').addEventListener('click', () => void this.signOut());
+    $('again').addEventListener('click', () => this.form('over'));
+    $('signin-cancel').addEventListener('click', () => this.form('hidden'));
+    $('signin').addEventListener('keydown', (ev) => ev.key === 'Escape' && $('signin').classList.contains('over') && this.form('hidden'));
     $('more').addEventListener('click', () => this.details($('details').hidden));
     $('details-close').addEventListener('click', () => this.details(false));
     $('details').addEventListener('keydown', (ev) => ev.key === 'Escape' && this.details(false));
@@ -661,6 +669,7 @@ class Page {
     $('user').title = `${info.fullName || info.user} · toolbox pod ${info.pod} · VKS Terminal for vCenter ${info.version}`;
     const until = info.expires ? new Date(info.expires) : undefined;
     $('expires').textContent = until ? `signed in until ${until.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : '';
+    $<HTMLButtonElement>('again').hidden = !info.signedIn;
     $<HTMLButtonElement>('reconnect').hidden = !info.signedIn;
     $<HTMLButtonElement>('upload').hidden = !info.signedIn;
     // Shown signed out too: it deletes a toolbox pod that is still there.
@@ -673,7 +682,20 @@ class Page {
 
   /** Shows the server's warnings, and offers what they open to. */
   private notices(all: Notice[]): void {
-    $('notices').textContent = all.map((n) => n.text).join(' ');
+    $('notices').replaceChildren(
+      ...all.flatMap((n) => {
+        const [before, ...after] = n.signin ? n.text.split(AGAIN) : [n.text];
+        if (after.length === 0) {
+          return [`${before} `];
+        }
+        const link = document.createElement('button');
+        link.type = 'button';
+        link.className = 'link';
+        link.textContent = AGAIN;
+        link.addEventListener('click', () => this.form('over'));
+        return [before, link, `${after.join(AGAIN)} `];
+      }),
+    );
     const more = all.filter((n) => n.details.length > 0);
     $('details-text').replaceChildren(
       ...more.flatMap((n) => [n.text, ...n.details].map((text, i) => {
@@ -692,7 +714,33 @@ class Page {
   private details(open: boolean): void {
     $('details').hidden = !open;
     $('more').setAttribute('aria-expanded', String(open));
-    (open ? $('details-close') : $('terminal').querySelector<HTMLElement>('textarea'))?.focus();
+    if (open) {
+      $('details-close').focus();
+    } else {
+      this.console.term.focus();
+    }
+  }
+
+  /**
+   * Shows the sign-in form: alone, for a user who is signed out, or over the terminal, for one who
+   * signs in again. The server then keeps the toolbox pod and gives it the new tokens, and the shell
+   * goes on; what is typed goes to the form meanwhile.
+   */
+  private form(show: 'alone' | 'over' | 'hidden'): void {
+    const form = $('signin');
+    form.hidden = show === 'hidden';
+    form.classList.toggle('over', show === 'over');
+    $('terminal').inert = show === 'over';
+    $('signin-error').textContent = '';
+    $<HTMLInputElement>('password').value = '';
+    if (show === 'hidden') {
+      this.console.term.focus();
+      return;
+    }
+    if (!$('details').hidden) {
+      this.details(false);
+    }
+    $('password').focus();
   }
 
   private fail(text: string): void {
@@ -715,8 +763,7 @@ class Page {
       this.show({ ...this.info, signedIn: false, expires: undefined });
       $('signin-user').textContent = this.info.user;
     }
-    $('signin').hidden = false;
-    $('password').focus();
+    this.form('alone');
   }
 
   private async signIn(): Promise<void> {
@@ -734,7 +781,7 @@ class Page {
       this.show(await api<Info>('api/signin', { password: base64(password) }));
       // Whatever the button was about to do was about the toolbox before this sign-in.
       this.resetSignOut();
-      $('signin').hidden = true;
+      this.form('hidden');
       void this.console.connect();
     } catch (e) {
       if (e instanceof ApiError && (e.code === 'session' || e.code === 'privilege')) {

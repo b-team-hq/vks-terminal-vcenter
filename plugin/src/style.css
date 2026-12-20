@@ -63,11 +63,12 @@ header {
 }
 
 /*
- * The warnings and the status have a row of their own, always there and always one line high: the
- * terminal below reconnects when its size changes, so nothing that comes and goes may move it.
+ * What comes and goes has a row of its own, always there and always one line high: the terminal below
+ * reconnects when its size changes, so none of it may move the terminal.
  */
 #line {
   flex: 0 0 100%;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 0.5rem;
@@ -135,6 +136,16 @@ main {
   overflow-wrap: anywhere;
 }
 
+#line > button,
+#expires {
+  flex: none;
+}
+
+#details-close {
+  float: right;
+  margin: 0.25rem 0 0 1rem;
+}
+
 #details-text strong {
   color: var(--warning);
 }
@@ -148,6 +159,27 @@ main {
   max-width: 34rem;
   margin: 2rem;
   min-width: 0;
+}
+
+/* For a user who is signed in: over the terminal, which stays connected and keeps its size. */
+#signin.over {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  max-width: none;
+  margin: 0;
+  padding: 1rem 2rem;
+  overflow: auto;
+  background: var(--bg);
+}
+
+#signin.over > p {
+  max-width: 34rem;
+}
+
+#signin.over .first-only,
+#signin:not(.over) .over-only {
+  display: none;
 }
 
 #signin h1 {

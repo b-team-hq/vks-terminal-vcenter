@@ -63,6 +63,9 @@ type SignIn struct {
 	Access toolbox.Access
 	// Missed says what the sign-in could not get. It has no Text if it got everything.
 	Missed Note
+	// Known has the UIDs of the VKS clusters that the sign-in, or one before it, dealt with: the user
+	// has a token for them, or has been told why not. Any other cluster is new to the user.
+	Known map[string]bool
 }
 
 // Note is something to tell the user: a short line, and what it opens to.
