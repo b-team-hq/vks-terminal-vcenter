@@ -19,15 +19,22 @@ parts work together is in [architecture.md](architecture.md).
 
 | What | Where | For how long | What it can do |
 | --- | --- | --- | --- |
-| The user's vSphere password | The server's memory, during one sign-in request | Until the request ends (cleared, best effort) | Sign in as the user anywhere |
+| The user's vSphere password | The server's memory, during one sign-in | Until the sign-in ends: some seconds, 45 at most once the password is accepted (cleared, best effort) | Sign in as the user anywhere |
 | The vSphere Client session token | Each API request's header | One request; the clone made from it is logged out | Whatever the user can in vCenter, until the vSphere Client session ends |
 | The user's Supervisor token | The server's memory, and the user's toolbox pod | Ten hours from sign-in at most; until sign-out (which deletes the pod), or an idle hour (`idleSignOutMinutes`) | Whatever the user can on the Supervisor |
 | A token for each VKS cluster | The server's memory, and the user's toolbox pod | As the Supervisor token | Whatever the user can in that cluster |
 | A terminal ticket | The server's memory, and the websocket URL | One minute, used once | Open the user's terminal |
 | The server's TLS key | The Secret `vks-terminal-vcenter-tls` | Until `--remove` | Answer as the server to vCenter's plugin proxy |
 
+During that one sign-in the server sends the password to the Supervisor's `/wcp/login` more than once:
+first for the user's Supervisor token, then, only if that was accepted, once for each VKS cluster, and
+to list the vSphere Namespaces if vCenter does not. It goes nowhere else, and a wrong password is sent
+once. Afterwards the server has tokens only, and cannot get another: a cluster made later, or one whose
+token could not be had, needs a new sign-in
+([why](architecture.md#signing-in-to-the-supervisor)).
+
 The pods keep tokens on a memory-backed volume, never on a disk. Credentials live in two places,
-the server (the sign-in, which can supply new tokens) and the pod (the tokens kubectl uses), so
+the server (the sign-in's tokens, which it gives any toolbox pod of the user's) and the pod (the tokens kubectl uses), so
 signing out ends both: by hand (**Sign out and delete toolbox**), after the idle time or at expiry,
 the server forgets the sign-in, ends the user's open terminals, removes the tokens from the pod and
 deletes the pod, which ends any program that had read them. A toolbox pod exists only while its
@@ -80,7 +87,8 @@ service account for the exec, not the user, so the server logs every upload by u
 - Limits requests: ten seconds for headers, thirty for a request, 64 KiB of headers, 8 KiB for a
   sign-in. A terminal clears the time limit once it opens.
 - Limits load on vCenter and the Supervisor: at most 16 identity checks at once, and five failed
-  sign-ins per user in five minutes, counting those under way.
+  sign-ins per user in five minutes, counting those under way. A sign-in asks for at most four
+  clusters' tokens at a time.
 - Logs requests by method, path and status, and sign-ins, terminals and uploads by user name:
   never passwords, tokens, session tokens, tickets, what the terminal carries or what a file holds.
 - Takes an upload's body as it streams, with no size limit of its own (the pod's room is the
@@ -159,7 +167,8 @@ Pod reports none: its `imageID` is not a digest (on VCF 9.1 it reads like
 
 The Supervisor's `/wcp/login` and `/wcp/workloads` are not documented for clients other than
 VMware's own ([architecture.md](architecture.md#interfaces-it-depends-on)). A later release may
-change them.
+change them. The server uses them as VMware's clients do, with the password, and only during a sign-in;
+when one fails, the page gives the command of the VCF CLI that does the same.
 
 ## Building and releasing
 

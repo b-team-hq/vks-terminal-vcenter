@@ -68,7 +68,8 @@ func run() error {
 		Store:       tokens.New(nil),
 		Web:         webui.Files(),
 		Manifest:    webui.Manifest(),
-		Refresh:     10 * time.Minute,
+		Endpoint:    s.Supervisor.Endpoint,
+		SignInAt:    s.SupervisorAt(),
 		IdleSignOut: s.IdleSignOut(),
 	}
 	go a.Run(context.Background())

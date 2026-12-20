@@ -3,8 +3,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package wcp signs users in to the Supervisor and its VKS clusters, as kubectl vsphere login does:
-// the Supervisor's /wcp/login takes the user's password once and returns the user's Supervisor
-// token; the same endpoint, given that token, returns the user's token for a VKS cluster.
+// the Supervisor's /wcp/login takes the user's password and returns the user's Supervisor token or,
+// if the request names a VKS cluster, the user's token for that.
+//
+// Every call takes the password. The login service would take the Supervisor token in its place,
+// but only for some minutes, and only in the one of its pods (it has one on each control plane
+// node) that signed the user in: the others do not know the sign-in.
 package wcp
 
 import (
@@ -22,7 +26,7 @@ import (
 	"time"
 )
 
-// ErrUnauthorized means the Supervisor refused the password or the token.
+// ErrUnauthorized means the Supervisor refused the password (Login only).
 var ErrUnauthorized = errors.New("the Supervisor refused the user name and password")
 
 // Token is a user's Supervisor or VKS cluster token: a JWT that vCenter issued.
@@ -50,26 +54,36 @@ func New(endpoint string, client *http.Client) *Client {
 	return &Client{base: "https://" + endpoint, http: client}
 }
 
-// Login signs user in with password and returns the user's Supervisor token. The password is
-// used for this one request.
+// StatusError is an answer other than 2xx from the Supervisor's login service.
+type StatusError struct {
+	Path   string
+	Code   int
+	Answer string // its first line
+}
+
+func (e *StatusError) Error() string {
+	return strings.TrimSpace(fmt.Sprintf("the Supervisor's %s answered HTTP %d %s", e.Path, e.Code, e.Answer))
+}
+
+// Login signs user in with password and returns the user's Supervisor token.
 func (c *Client) Login(ctx context.Context, user string, password []byte) (Token, error) {
-	cred := make([]byte, 0, len(user)+1+len(password))
-	cred = append(append(append(cred, user...), ':'), password...)
-	auth := "Basic " + base64.StdEncoding.EncodeToString(cred)
-	clear(cred)
 	var answer loginAnswer
-	if err := c.post(ctx, "/wcp/login", auth, nil, &answer); err != nil {
+	err := c.do(ctx, http.MethodPost, "/wcp/login", user, password, nil, &answer)
+	var se *StatusError
+	if errors.As(err, &se) && se.Code == http.StatusUnauthorized {
+		return Token{}, fmt.Errorf("%w (%s)", ErrUnauthorized, se)
+	}
+	if err != nil {
 		return Token{}, err
 	}
 	return Parse(answer.SessionID)
 }
 
-// Cluster returns the user's access to VKS cluster name in vSphere Namespace namespace, from the
-// user's Supervisor token.
-func (c *Client) Cluster(ctx context.Context, supervisor Token, namespace, name string) (Cluster, error) {
+// Cluster signs user in to VKS cluster name in vSphere Namespace namespace.
+func (c *Client) Cluster(ctx context.Context, user string, password []byte, namespace, name string) (Cluster, error) {
 	body := map[string]string{"guest_cluster_name": name, "guest_cluster_namespace": namespace}
 	var answer loginAnswer
-	if err := c.post(ctx, "/wcp/login", "Bearer "+supervisor.Value, body, &answer); err != nil {
+	if err := c.do(ctx, http.MethodPost, "/wcp/login", user, password, body, &answer); err != nil {
 		return Cluster{}, err
 	}
 	t, err := Parse(answer.SessionID)
@@ -91,29 +105,12 @@ func (c *Client) Cluster(ctx context.Context, supervisor Token, namespace, name 
 }
 
 // Namespaces returns the vSphere Namespaces the user may use, as kubectl vsphere login lists them.
-func (c *Client) Namespaces(ctx context.Context, supervisor Token) ([]string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+"/wcp/workloads", nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+supervisor.Value)
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("could not reach the Supervisor: %w", err)
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if resp.StatusCode == http.StatusUnauthorized {
-		return nil, ErrUnauthorized
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("the Supervisor's /wcp/workloads: HTTP %d", resp.StatusCode)
-	}
+func (c *Client) Namespaces(ctx context.Context, user string, password []byte) ([]string, error) {
 	var workloads []struct {
 		Namespace string `json:"namespace"`
 	}
-	if err := json.Unmarshal(body, &workloads); err != nil {
-		return nil, fmt.Errorf("the Supervisor's /wcp/workloads: %w", err)
+	if err := c.do(ctx, http.MethodGet, "/wcp/workloads", user, password, nil, &workloads); err != nil {
+		return nil, err
 	}
 	var names []string
 	for _, w := range workloads {
@@ -130,7 +127,9 @@ type loginAnswer struct {
 	CA        string `json:"guest_cluster_ca"`
 }
 
-func (c *Client) post(ctx context.Context, path, auth string, body any, out any) error {
+// do makes one request as user, with password, and reads the JSON answer into out. The copies of the
+// password that it makes itself are cleared; net/http's own are not its to clear.
+func (c *Client) do(ctx context.Context, method, path, user string, password []byte, body, out any) error {
 	var rd io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -139,11 +138,14 @@ func (c *Client) post(ctx context.Context, path, auth string, body any, out any)
 		}
 		rd = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+path, rd)
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, rd)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", auth)
+	cred := make([]byte, 0, len(user)+1+len(password))
+	cred = append(append(append(cred, user...), ':'), password...)
+	req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString(cred))
+	clear(cred)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -152,12 +154,9 @@ func (c *Client) post(ctx context.Context, path, auth string, body any, out any)
 		return fmt.Errorf("could not reach the Supervisor: %w", err)
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	switch {
-	case resp.StatusCode == http.StatusUnauthorized:
-		return ErrUnauthorized
-	case resp.StatusCode/100 != 2:
-		return fmt.Errorf("the Supervisor's %s: HTTP %d %s", path, resp.StatusCode, firstLine(b))
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode/100 != 2 {
+		return &StatusError{Path: path, Code: resp.StatusCode, Answer: firstLine(b)}
 	}
 	if err := json.Unmarshal(b, out); err != nil {
 		return fmt.Errorf("the Supervisor's %s: %w", path, err)

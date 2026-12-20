@@ -11,6 +11,7 @@
   /* Text on --accent: 5.3:1 here, 5.9:1 in the dark theme (WCAG AA asks 4.5:1). */
   --on-accent: #ffffff;
   --error: #c21d00;
+  --warning: #8f5a00;
   font-family: 'Clarity City', 'Segoe UI', system-ui, -apple-system, sans-serif;
   font-size: 14px;
 }
@@ -23,6 +24,7 @@ body.dark {
   --accent: #49afd9;
   --on-accent: #1b2a32;
   --error: #f27963;
+  --warning: #efc006;
 }
 
 html,
@@ -58,10 +60,28 @@ header {
 
 #status {
   flex: 1;
-  min-width: 8rem;
+}
+
+/*
+ * The warnings and the status have a row of their own, always there and always one line high: the
+ * terminal below reconnects when its size changes, so nothing that comes and goes may move it.
+ */
+#line {
+  flex: 0 0 100%;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  height: 1.5rem;
+}
+
+#notices {
+  color: var(--warning);
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .actions {
+  margin-left: auto;
   display: flex;
   flex-wrap: wrap;
   gap: 0.5rem;
@@ -77,6 +97,12 @@ button {
   cursor: pointer;
 }
 
+button.link {
+  padding: 0;
+  border: 0;
+  text-decoration: underline;
+}
+
 button[type='submit'] {
   background: var(--accent);
   color: var(--on-accent);
@@ -88,10 +114,29 @@ button:disabled {
 }
 
 main {
+  position: relative;
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
+}
+
+/* Over the terminal, which keeps its size (see #line). Above xterm.js's own layers. */
+#details {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 20;
+  max-height: 70%;
+  box-sizing: border-box;
+  overflow: auto;
+  padding: 0.5rem 1rem 1rem;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+  overflow-wrap: anywhere;
+}
+
+#details-text strong {
+  color: var(--warning);
 }
 
 #message {
