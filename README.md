@@ -171,6 +171,12 @@ that you are yourself:
 kubectl auth whoami
 ```
 
+While a terminal is open, the page says when you have a new VKS cluster, within a few minutes of its
+control plane coming up. Click **Sign in again** and type your password to add it: only your password can
+get kubectl a token for it. Your toolbox stays as it is, with its files, shell and running programs, and
+another ten hours start. If a cluster cannot be added, the page says so, and **Details** has what the
+Supervisor answered.
+
 Leaving the page keeps your shell running in its pod: open the page again to return to it.
 **Sign out and delete toolbox** ends your session in both places it lives. The server keeps your
 sign-in and could hand fresh tokens to any new toolbox, so it forgets you: nobody at this browser can

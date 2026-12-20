@@ -75,6 +75,15 @@ and the VCF CLI's command for a cluster (`vcf context create`), which is the doc
 to one. The log has the answers too. Signing in again, which `POST /api/signin` allows at any time, asks
 for everything anew and keeps the toolbox pod.
 
+**New clusters.** While a terminal is open, the server looks for VKS clusters that the user's sign-in does
+not know: once as it opens, then every three minutes, at the Supervisor's Kubernetes API with the user's
+Supervisor token. It reads the clusters of every vSphere Namespace if the user may list them so, as an
+administrator may, or those of the vSphere Namespaces the sign-in listed. So another user hears of a
+cluster in a vSphere Namespace made since only after signing in again. It knows clusters by UID, so one
+made again under the same name is new, and it waits for a cluster's control plane to come up. It cannot get
+the cluster's token without the password: the page offers **Sign in again**, whose form opens over the
+terminal, and the shell goes on meanwhile.
+
 Five failed sign-ins in five minutes lock a user's sign-in for the rest of the five minutes; sign-ins
 still under way count as failures until they end, so parallel tries cannot get past the limit.
 **Sign out and delete toolbox.** A user's credentials live in two places, so ending a session takes

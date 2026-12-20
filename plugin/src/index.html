@@ -17,7 +17,6 @@
     <header>
       <strong>VKS Terminal</strong>
       <span id="user"></span>
-      <span id="expires"></span>
       <span class="actions">
         <input id="upload-input" type="file" multiple hidden />
         <button id="upload" type="button" hidden title="Put files from this computer into your toolbox's home folder (or drop them on the terminal). They last as long as the toolbox pod">
@@ -28,21 +27,29 @@
           Sign out and delete toolbox
         </button>
       </span>
-      <div id="line" role="status">
-        <span id="notices"></span>
+      <div id="line">
+        <span id="notices" role="status"></span>
         <button id="more" type="button" class="link" hidden aria-controls="details" aria-expanded="false">Details</button>
-        <span id="status"></span>
+        <span id="status" role="status"></span>
+        <span id="expires"></span>
+        <button id="again" type="button" class="link" hidden title="Starts another ten hours and adds your new clusters. Your toolbox pod stays, with its files, shell and running programs">
+          Sign in again
+        </button>
       </div>
     </header>
     <main>
       <section id="details" hidden aria-label="Details">
-        <div id="details-text"></div>
         <button id="details-close" type="button">Close</button>
+        <div id="details-text"></div>
       </section>
       <p id="message" hidden></p>
       <form id="signin" hidden autocomplete="off">
         <h1>Sign in to the Supervisor</h1>
-        <p>
+        <p class="over-only">
+          Enter your password to add your new clusters and start another ten hours. Your toolbox stays as it is, with
+          its files, shell and running programs.
+        </p>
+        <p class="first-only">
           You are signed in to vCenter as <strong id="signin-user"></strong>. Enter your password once to give
           your terminal your access to the Supervisor, its vSphere Namespaces and their VKS clusters, for about
           ten hours.
@@ -50,6 +57,7 @@
         <label for="password">Password</label>
         <input id="password" type="password" autocomplete="off" required />
         <button id="signin-button" type="submit">Sign in</button>
+        <button id="signin-cancel" type="button" class="over-only">Cancel</button>
         <p id="signin-error" role="alert"></p>
         <p class="note">
           The password goes to the Supervisor, to sign you in there and in your VKS clusters, and is not kept.

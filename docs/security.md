@@ -33,6 +33,10 @@ once. Afterwards the server has tokens only, and cannot get another: a cluster m
 token could not be had, needs a new sign-in
 ([why](architecture.md#signing-in-to-the-supervisor)).
 
+While a user's terminal is open, the server lists VKS clusters with the user's Supervisor token every three
+minutes, to say when there is a new one. The Supervisor's audit log names the user for that. It does not
+count as use: the idle sign-out comes all the same.
+
 The pods keep tokens on a memory-backed volume, never on a disk. Credentials live in two places,
 the server (the sign-in's tokens, which it gives any toolbox pod of the user's) and the pod (the tokens kubectl uses), so
 signing out ends both: by hand (**Sign out and delete toolbox**), after the idle time or at expiry,

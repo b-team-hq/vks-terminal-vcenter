@@ -43,25 +43,46 @@ type supervisor struct {
 	listErr  map[string]int      // the Kubernetes API's answer for a vSphere Namespace's clusters
 	loginErr map[string]int      // the login service's answer for a cluster, by <namespace>/<name>
 	nsErr    int                 // the login service's answer for the list of vSphere Namespaces
+	wide     bool                // the user may list the clusters of every vSphere Namespace
+	unready  map[string]bool     // clusters still being made, by <namespace>/<name>
+	remade   map[string]bool     // clusters deleted and made again under the same name
+}
+
+// items are a vSphere Namespace's clusters as the Kubernetes API lists them.
+func (s *supervisor) items(ns string) []any {
+	items := []any{}
+	for _, c := range s.clusters[ns] {
+		name := ns + "/" + c
+		items = append(items, map[string]any{
+			"metadata": map[string]string{"namespace": ns, "name": c, "uid": fmt.Sprintf("uid of %s, %v", name, s.remade[name])},
+			"status":   map[string]bool{"controlPlaneReady": !s.unready[name]},
+		})
+	}
+	return items
 }
 
 func (s *supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if r.URL.Path == "/apis/cluster.x-k8s.io/v1beta1/clusters" {
+		if !s.wide {
+			http.Error(w, `{"kind":"Status","code":403}`, http.StatusForbidden)
+			return
+		}
+		items := []any{}
+		for ns := range s.clusters {
+			items = append(items, s.items(ns)...)
+		}
+		json.NewEncoder(w).Encode(map[string]any{"items": items})
+		return
+	}
 	if ns, ok := strings.CutPrefix(r.URL.Path, "/apis/cluster.x-k8s.io/v1beta1/namespaces/"); ok {
 		ns = strings.TrimSuffix(ns, "/clusters")
 		if code := s.listErr[ns]; code != 0 {
 			http.Error(w, `{"kind":"Status","message":"made up"}`, code)
 			return
 		}
-		type meta struct {
-			Name string `json:"name"`
-		}
-		items := []map[string]meta{}
-		for _, c := range s.clusters[ns] {
-			items = append(items, map[string]meta{"metadata": {c}})
-		}
-		json.NewEncoder(w).Encode(map[string]any{"items": items})
+		json.NewEncoder(w).Encode(map[string]any{"items": s.items(ns)})
 		return
 	}
 	pod := s.nodes[s.next%len(s.nodes)]
@@ -216,7 +237,7 @@ func TestSignInAgain(t *testing.T) {
 			t.Errorf("%s: has its earlier token: %v, want %v", name, c.Token == token[name], keeps)
 		}
 	}
-	if in.Missed.Text != "1 cluster could not be signed in to again. The clusters in 1 vSphere Namespace could not be listed." ||
+	if in.Missed.Text != "1 cluster could not be signed in to again. The clusters in 1 vSphere Namespace could not be listed. Sign in again to try once more." ||
 		!strings.Contains(strings.Join(in.Missed.Details, "\n"), "ns1/b: the Supervisor's /wcp/login answered HTTP 500 made up") {
 		t.Errorf("missed %+v", in.Missed)
 	}
@@ -247,7 +268,7 @@ func TestMissed(t *testing.T) {
 		t.Errorf("signed in %v, clusters %q", ok, got)
 	}
 	details := strings.Join(in.Missed.Details, "\n")
-	if in.Missed.Text != "2 clusters could not be added." {
+	if in.Missed.Text != "2 clusters could not be added. Sign in again to try once more." {
 		t.Errorf("text %q", in.Missed.Text)
 	}
 	for _, want := range []string{
@@ -280,7 +301,7 @@ func TestMissed(t *testing.T) {
 	}
 	again, _ := a.Store.Get(admin)
 	if got := gotClusters(again.Access, false); got != "ns1/a" || again.Value == in.Value ||
-		again.Missed.Text != "Your vSphere Namespaces and clusters could not be listed." {
+		again.Missed.Text != "Your vSphere Namespaces and clusters could not be listed. Sign in again to try once more." {
 		t.Errorf("clusters %q, missed %+v", got, again.Missed)
 	}
 }
@@ -320,6 +341,80 @@ func TestNamespacesFromVCenter(t *testing.T) {
 			}
 			if fmt.Sprint(asked) != fmt.Sprintf("[%s 192.0.2.10]", session) {
 				t.Errorf("vCenter was asked %v", asked)
+			}
+		})
+	}
+}
+
+// TestWatch: while a terminal is open, the page hears of clusters made since the sign-in once they are
+// ready, and of nothing the sign-in dealt with; signing in again adds them. The login service is not
+// asked meanwhile.
+func TestWatch(t *testing.T) {
+	for _, wide := range []bool{false, true} {
+		t.Run(fmt.Sprintf("every vSphere Namespace %v", wide), func(t *testing.T) {
+			s := &supervisor{wide: wide, clusters: map[string][]string{"ns1": {"a", "b", "made"}, "svc-x": {"its-own"}},
+				loginErr: map[string]int{"ns1/b": 500, "ns1/made": 500}, unready: map[string]bool{"ns1/made": true}}
+			a := onSupervisor(t, s)
+			a.WatchEvery = 5 * time.Millisecond
+			h := a.Handler()
+			call(t, h, "/api/signin", session, signinBody(password))
+			// A cluster still being made is nothing to warn of.
+			in, _ := a.Store.Get(admin)
+			if got := gotClusters(in.Access, false); got != "ns1/a" || in.Missed.Text != "1 cluster could not be added. Sign in again to try once more." {
+				t.Errorf("clusters %q, missed %q", got, in.Missed.Text)
+			}
+			change := func(f func()) { s.mu.Lock(); defer s.mu.Unlock(); f() }
+			var logins int
+			change(func() { logins = s.next })
+
+			ctx, cancel := context.WithCancel(context.Background())
+			told, ended := make(chan message, 100), make(chan struct{})
+			go func() { a.watch(ctx, admin, func(m message) { told <- m }); close(ended) }()
+			next := func(want string, names ...string) {
+				t.Helper()
+				select {
+				case m := <-told:
+					if m.Type != "notice" || m.ID != "new" || m.Code != "signin" || m.Text != want || !slices.Equal(m.Details, names) {
+						t.Errorf("told %+v, want %q %q", m, want, names)
+					}
+				case <-time.After(5 * time.Second):
+					t.Errorf("told nothing, want %q", want)
+				}
+			}
+			next("") // at once, so that the page drops what an earlier connection said
+			change(func() { delete(s.unready, "ns1/made"); delete(s.loginErr, "ns1/made") })
+			next("1 new cluster. Sign in again to add it. Your toolbox and files stay.", "ns1/made")
+			change(func() { s.remade = map[string]bool{"ns1/a": true} })
+			next("2 new clusters. Sign in again to add them. Your toolbox and files stay.", "ns1/a", "ns1/made")
+			if wide {
+				change(func() { s.clusters["ns2"] = []string{"c"} })
+				next("3 new clusters. Sign in again to add them. Your toolbox and files stay.", "ns1/a", "ns1/made", "ns2/c")
+			} else {
+				// What cannot be read is not taken to be gone.
+				change(func() { s.listErr = map[string]int{"ns1": 503} })
+				time.Sleep(50 * time.Millisecond)
+				change(func() { s.listErr = nil })
+			}
+			change(func() {
+				if s.next != logins {
+					t.Errorf("the watch asked the login service %d times", s.next-logins)
+				}
+			})
+			call(t, h, "/api/signin", session, signinBody(password))
+			next("")
+			in, _ = a.Store.Get(admin)
+			want := "ns1/a ns1/made"
+			if wide {
+				want += " ns2/c"
+			}
+			if got := gotClusters(in.Access, false); got != want {
+				t.Errorf("clusters after signing in again %q, want %q", got, want)
+			}
+			time.Sleep(50 * time.Millisecond)
+			cancel()
+			<-ended
+			if len(told) != 0 {
+				t.Errorf("told more: %+v", <-told)
 			}
 		})
 	}
