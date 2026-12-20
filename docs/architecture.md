@@ -213,9 +213,9 @@ in the pod.
    (`vks-terminal-shell --version`); a toolbox image from before it gets the script that did the
    same job with `ps`, `setsid` and `stty`.
 3. Binary frames carry the terminal's bytes both ways; text frames carry JSON messages from the
-   server (`progress`, `notice`, `open`, `exit`, `ping`); a `notice` is a
-   warning with an id, which the page keeps on show, with its details a click away, until the server
-   sends that id without a text. Both sides send a keepalive every 30 seconds.
+   server (`progress`, `notice`, `open`, `exit`, `ping`). A `notice` is a warning with an id, which
+   the page keeps on show, with its details a click away, until the server sends that id without a
+   text. Both sides send a keepalive every 30 seconds.
 
 A vSphere Pod cannot resize a connected exec, so the page reconnects at the new size when its frame
 changes size, back to the same shell.
