@@ -70,6 +70,7 @@ func run() error {
 		Manifest:    webui.Manifest(),
 		Endpoint:    s.Supervisor.Endpoint,
 		SignInAt:    s.SupervisorAt(),
+		WatchEvery:  3 * time.Minute,
 		IdleSignOut: s.IdleSignOut(),
 	}
 	go a.Run(context.Background())
