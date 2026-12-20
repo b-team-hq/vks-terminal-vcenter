@@ -127,30 +127,45 @@ interface UploadAnswer {
 }
 
 /**
+ * Files chosen together. An upload checks and sends one batch from start to end, so that what was
+ * checked is what is sent, whatever else happens on the page meanwhile.
+ */
+interface Batch {
+  readonly files: readonly File[];
+  /** The folder in the home folder they go to, as it was when the user clicked Upload. */
+  dir: string;
+  /** The names that exist in the toolbox: Replace sends the batch all the same. */
+  readonly replace: Set<string>;
+  cancelled: boolean;
+}
+
+/**
  * Upload files, and files dropped on the terminal: each file goes to the server's api/upload, which
  * passes it to vks-terminal-files put in the user's toolbox pod. The server is asked first whether
  * the files would be taken (check=true: their names, files they would replace, the room), because
  * a refusal halfway through a large request may reach the browser only as a broken connection;
  * then each file is sent as the request's body, streamed from disk by the browser, with progress.
- * A file that would replace one is sent only after the user clicks Replace.
+ * A file that would replace one is sent only after the user clicks Replace. While a batch is
+ * checked or sent, no other can be chosen.
  */
 class Uploads {
-  private files: File[] = [];
-  private replace = new Set<string>();
+  private batch?: Batch;
   private xhr?: XMLHttpRequest;
-  private cancelled = false;
-  busy = false;
+  private busy = false;
 
   constructor(private readonly ok: () => boolean) {
     const input = $<HTMLInputElement>('upload-input');
     $('upload').addEventListener('click', () => input.click());
     input.addEventListener('change', () => {
-      this.stage(Array.from(input.files ?? []), '');
+      // The button is off while busy, but the browser's file dialog may have been open already.
+      if (!this.busy) {
+        this.stage(Array.from(input.files ?? []), '');
+      }
       input.value = ''; // the same file can be chosen again
     });
     $('upload-go').addEventListener('click', () => void this.check());
     $<HTMLInputElement>('upload-dir').addEventListener('keydown', (ev) => ev.key === 'Enter' && void this.check());
-    $('upload-replace').addEventListener('click', () => void this.send());
+    $('upload-replace').addEventListener('click', () => void (this.batch && !this.busy && this.send(this.batch)));
     $('upload-cancel').addEventListener('click', () => this.cancel());
     const term = $('terminal');
     const over = (ev: DragEvent) => {
@@ -197,15 +212,21 @@ class Uploads {
     $('upload-cancel').textContent = close;
   }
 
+  /** Notes whether a batch is being checked or sent, and turns Upload files off meanwhile. */
+  private setBusy(busy: boolean): void {
+    this.busy = busy;
+    $<HTMLButtonElement>('upload').disabled = busy;
+  }
+
   private result(ok: boolean, text: string): void {
-    this.busy = false;
+    this.setBusy(false);
     this.bar(text, { close: 'Dismiss' });
     $('upload-bar').classList.toggle('failed', !ok);
   }
 
-  private filesText(): string {
-    const total = this.files.reduce((n, f) => n + f.size, 0);
-    return this.files.length === 1 ? `${this.files[0].name} (${sizeText(total)})` : `${this.files.length} files (${sizeText(total)})`;
+  private filesText({ files }: Batch): string {
+    const total = files.reduce((n, f) => n + f.size, 0);
+    return files.length === 1 ? `${files[0].name} (${sizeText(total)})` : `${files.length} files (${sizeText(total)})`;
   }
 
   private stage(files: File[], skipped: string): void {
@@ -215,9 +236,8 @@ class Uploads {
       }
       return;
     }
-    this.files = files;
-    this.replace.clear();
-    this.bar(`Upload ${this.filesText()}${skipped ? ` (${skipped})` : ''}`, { where: true, go: true });
+    this.batch = { files, dir: '', replace: new Set(), cancelled: false };
+    this.bar(`Upload ${this.filesText(this.batch)}${skipped ? ` (${skipped})` : ''}`, { where: true, go: true });
     $('upload-dir').focus();
   }
 
@@ -230,18 +250,19 @@ class Uploads {
 
   /** Asks whether every file would be taken; offers Replace for files that exist. */
   private async check(): Promise<void> {
-    if (!this.files.length || this.busy) {
+    const batch = this.batch;
+    if (!batch || this.busy) {
       return;
     }
-    this.busy = true;
-    this.cancelled = false;
-    this.bar(`Checking ${this.filesText()}…`);
+    this.setBusy(true);
+    batch.dir = this.dir();
+    this.bar(`Checking ${this.filesText(batch)}…`);
     const exists: string[] = [];
     try {
-      for (const f of this.files) {
-        const q = new URLSearchParams({ name: f.name, dir: this.dir(), check: 'true', size: String(f.size) });
+      for (const f of batch.files) {
+        const q = new URLSearchParams({ name: f.name, dir: batch.dir, check: 'true', size: String(f.size) });
         const a = await this.post(q, null);
-        if (this.cancelled) {
+        if (batch.cancelled) {
           return;
         }
         if (a.code === 'exists') {
@@ -256,44 +277,43 @@ class Uploads {
       return;
     }
     if (exists.length) {
-      this.busy = false;
-      exists.forEach((n) => this.replace.add(n));
-      const where = this.dir() ? `~/${this.dir()}/` : '~/';
+      this.setBusy(false);
+      exists.forEach((n) => batch.replace.add(n));
+      const where = batch.dir ? `~/${batch.dir}/` : '~/';
       this.bar(`${exists.map((n) => where + n).join(', ')} already ${exists.length === 1 ? 'exists' : 'exist'} in your toolbox. Replace?`, {
         replace: true,
       });
       return;
     }
-    await this.send();
+    await this.send(batch);
   }
 
-  /** Sends the files, one request each, and says what was saved. */
-  private async send(): Promise<void> {
-    this.busy = true;
-    this.cancelled = false;
-    const total = this.files.reduce((n, f) => n + f.size, 0);
+  /** Sends the batch's files, one request each, and says what was saved. */
+  private async send(batch: Batch): Promise<void> {
+    this.setBusy(true);
+    const { files, dir } = batch;
+    const total = files.reduce((n, f) => n + f.size, 0);
     const saved: string[] = [];
     let done = 0;
     const progress = $<HTMLProgressElement>('upload-progress');
     progress.max = total || 1;
-    const dir = this.dir();
-    for (const f of this.files) {
+    for (const f of files) {
       const show = (sent: number) => {
         const now = done + sent;
         progress.value = now;
-        this.bar(`Uploading ${this.filesText()} to ~/${dir}: ${total ? Math.floor((100 * now) / total) : 100}% (${sizeText(now)} of ${sizeText(total)})`, {
+        this.bar(`Uploading ${this.filesText(batch)} to ~/${dir}: ${total ? Math.floor((100 * now) / total) : 100}% (${sizeText(now)} of ${sizeText(total)})`, {
           progress: true,
         });
       };
       show(0);
       let a: UploadAnswer;
       try {
-        const q = new URLSearchParams({ name: f.name, dir, replace: String(this.replace.has(f.name)) });
+        const q = new URLSearchParams({ name: f.name, dir, replace: String(batch.replace.has(f.name)) });
         a = await this.post(q, f, show);
       } catch (e) {
         a = { error: errorText(e) };
       }
-      if (this.cancelled) {
+      if (batch.cancelled) {
         return;
       }
       if (!a.done) {
@@ -336,13 +356,15 @@ class Uploads {
 
   cancel(): void {
     if (this.busy) {
-      this.cancelled = true;
+      if (this.batch) {
+        this.batch.cancelled = true;
+      }
       this.xhr?.abort();
       this.result(false, 'Upload cancelled. A file not finished was not saved; files finished before it were.');
       return;
     }
     $('upload-bar').hidden = true;
-    this.files = [];
+    this.batch = undefined;
   }
 }
 
@@ -576,7 +598,7 @@ class Page {
   private readonly uploads: Uploads;
   /** Set for five seconds after a first click on Sign out and delete toolbox. */
   private signOutArmed?: ReturnType<typeof setTimeout>;
-  /** The last sign-out could not delete the toolbox pod: the button tries again, unasked. */
+  /** The last sign-out could not delete the toolbox pod: until the next sign-in, the button tries again, unasked. */
   private deletePending = false;
 
   constructor() {
@@ -661,6 +683,8 @@ class Page {
     $('signin-error').textContent = '';
     try {
       this.show(await api<Info>('api/signin', { password: base64(password) }));
+      // Whatever the button was about to do was about the toolbox before this sign-in.
+      this.resetSignOut();
       $('signin').hidden = true;
       void this.console.connect();
     } catch (e) {
@@ -679,11 +703,13 @@ class Page {
    * Signs out and deletes the toolbox pod: the server forgets the user's sign-in, so that nobody at
    * this browser can get a toolbox with the user's access without the password, and the pod, which
    * holds the tokens kubectl uses, goes with its files, shell and programs. A second click within
-   * five seconds confirms; trying again after a deletion that failed needs no second click.
+   * five seconds confirms; trying again after a deletion that failed needs no second click, and
+   * deletes nothing if the user has signed in again since, in another tab say.
    */
   private async signOut(): Promise<void> {
     const button = $<HTMLButtonElement>('signout');
-    if (!this.deletePending && !this.signOutArmed) {
+    const retry = this.deletePending;
+    if (!retry && !this.signOutArmed) {
       button.textContent = 'Click again: delete pod, files and shell';
       this.signOutArmed = setTimeout(() => {
         this.signOutArmed = undefined;
@@ -691,14 +717,11 @@ class Page {
       }, 5000);
       return;
     }
-    clearTimeout(this.signOutArmed);
-    this.signOutArmed = undefined;
-    button.textContent = SIGN_OUT;
+    this.resetSignOut();
     button.disabled = true;
     try {
       this.console.hide();
-      this.show(await api<Info>('api/signout'));
-      this.deletePending = false;
+      this.show(await api<Info>('api/signout', { retry }));
       this.status('Signed out, and your toolbox pod was deleted with its files and shell. Sign in to start a new one.');
       this.askPassword();
     } catch (e) {
@@ -714,6 +737,14 @@ class Page {
     } finally {
       button.disabled = false;
     }
+  }
+
+  /** The button signs out again, and asks first. */
+  private resetSignOut(): void {
+    clearTimeout(this.signOutArmed);
+    this.signOutArmed = undefined;
+    this.deletePending = false;
+    $('signout').textContent = SIGN_OUT;
   }
 }
 

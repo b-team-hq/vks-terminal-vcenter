@@ -115,39 +115,53 @@ func (a *App) RemoveOrphans(ctx context.Context) bool {
 		return false
 	}
 	for _, name := range users {
-		func() {
-			unlock := a.Store.LockPod(name)
-			defer unlock()
-			if _, ok := a.Store.Get(name); ok {
-				return
-			}
-			if err := a.Toolbox.Remove(ctx, name); err != nil {
-				log.Printf("could not remove the toolbox pod of %s, who is not signed in (trying again in a minute): %v", name, err)
-			}
-		}()
+		if err := a.removeOrphan(ctx, name); err != nil && !errors.Is(err, errSignedIn) {
+			log.Printf("could not remove the toolbox pod of %s, who is not signed in (trying again in a minute): %v", name, err)
+		}
 	}
 	return true
 }
 
+// errSignedIn: the user is signed in, so their toolbox pod is theirs to keep.
+var errSignedIn = errors.New("signed in")
+
+// removeOrphan removes a user's toolbox pod, unless the user is signed in: errSignedIn.
+func (a *App) removeOrphan(ctx context.Context, name string) error {
+	unlock := a.Store.LockPod(name)
+	defer unlock()
+	if _, ok := a.Store.Get(name); ok {
+		return errSignedIn
+	}
+	return a.Toolbox.Remove(ctx, name)
+}
+
 // SignOutExpired signs out every user whose sign-in has run out, idle or not: it ends their open
 // terminals, which could no longer reach the Supervisor or the clusters, and deletes their pod.
+//
+// Deleting a pod can take many seconds, so a user further down the list may have signed in again
+// by the time their turn comes: the store decides again then, here and in SignOutIdle.
 func (a *App) SignOutExpired(ctx context.Context) {
 	for _, name := range a.Store.Expired() {
-		a.signOutLogged(ctx, name, "sign-in expired",
-			"Your sign-in has expired, and your toolbox pod is deleted with its files: sign in again to start a new one.")
+		if terminals, ok := a.Store.DeleteExpired(name); ok {
+			a.endLogged(ctx, name, terminals, "sign-in expired",
+				"Your sign-in has expired, and your toolbox pod is deleted with its files: sign in again to start a new one.")
+		}
 	}
 }
 
 // SignOutIdle signs out every user who has been idle for IdleSignOut, and deletes their pod.
 func (a *App) SignOutIdle(ctx context.Context) {
 	for _, name := range a.Store.Idle(a.IdleSignOut) {
-		a.signOutLogged(ctx, name, "idle", fmt.Sprintf("Signed out after %s without use, and your toolbox pod is "+
-			"deleted with its files: sign in again to start a new one.", a.IdleSignOut))
+		if terminals, ok := a.Store.DeleteIdle(name, a.IdleSignOut); ok {
+			a.endLogged(ctx, name, terminals, "idle", fmt.Sprintf("Signed out after %s without use, and your toolbox pod is "+
+				"deleted with its files: sign in again to start a new one.", a.IdleSignOut))
+		}
 	}
 }
 
-func (a *App) signOutLogged(ctx context.Context, name, cause, why string) {
-	if err := a.signOut(ctx, name, why); err != nil {
+// endLogged is end for a sign-out the user did not ask for, with its cause in the log.
+func (a *App) endLogged(ctx context.Context, name string, terminals []func(reason string), cause, why string) {
+	if err := a.end(ctx, name, terminals, why); err != nil {
 		log.Printf("signed out %s (%s), but could not delete their toolbox pod (trying again in a minute): %v", name, cause, err)
 	} else {
 		log.Printf("signed out %s (%s) and deleted their toolbox pod", name, cause)
@@ -155,11 +169,17 @@ func (a *App) signOutLogged(ctx context.Context, name, cause, why string) {
 }
 
 // signOut forgets the user's tokens here, ends their open terminals with reason why, and removes
-// their toolbox pod (see toolbox.Manager.Remove). It waits for a setup under way to finish first,
-// so that the setup cannot write the tokens back afterwards. If the pod cannot be removed,
-// RemoveOrphans tries again.
+// their toolbox pod.
 func (a *App) signOut(ctx context.Context, name, why string) error {
-	for _, end := range a.Store.Delete(name) {
+	return a.end(ctx, name, a.Store.Delete(name), why)
+}
+
+// end is the rest of a sign-out, once the store has forgotten the user's tokens: it ends the open
+// terminals the store handed back, with reason why, and removes the user's toolbox pod (see
+// toolbox.Manager.Remove). It waits for a setup under way to finish first, so that the setup
+// cannot write the tokens back afterwards. If the pod cannot be removed, RemoveOrphans tries again.
+func (a *App) end(ctx context.Context, name string, terminals []func(reason string), why string) error {
+	for _, end := range terminals {
 		go end(why) // a stalled connection must not hold up the sign-out
 	}
 	unlock := a.Store.LockPod(name)
@@ -255,7 +275,7 @@ type apiError struct {
 	Error string `json:"error"`
 	// Code tells the page what to do: "session" (reload), "privilege", "signin" (ask for the
 	// password), "pending" (signed out, but the toolbox pod is not deleted yet: offer to try
-	// again) or "" (show it).
+	// again), "signedin" (not tried again, because the user has signed in since) or "" (show it).
 	Code string `json:"code,omitempty"`
 }
 
@@ -352,15 +372,33 @@ func (a *App) signin(w http.ResponseWriter, r *http.Request) {
 
 // signout signs the user out and deletes their toolbox pod, with its files, shell and programs.
 // If the pod cannot be deleted, the user is signed out all the same, and the answer has the code
-// "pending": the server keeps trying, and the page offers to try again now.
+// "pending": the server keeps trying, and the page offers to try again now. That is {"retry": true},
+// which deletes only what the sign-out left: a user who has signed in again since, in this page or
+// another, keeps their sign-in and their toolbox pod (code "signedin").
 func (a *App) signout(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Retry bool `json:"retry"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<10)).Decode(&in); err != nil && err != io.EOF {
+		writeJSON(w, http.StatusBadRequest, apiError{"This request is not one the server knows.", ""})
+		return
+	}
 	u, ok := a.user(w, r)
 	if !ok {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	err := a.signOut(ctx, u.Name, "You signed out, and your toolbox pod is deleted: sign in again to start a new one.")
+	var err error
+	if in.Retry {
+		err = a.removeOrphan(ctx, u.Name)
+	} else {
+		err = a.signOut(ctx, u.Name, "You signed out, and your toolbox pod is deleted: sign in again to start a new one.")
+	}
+	if errors.Is(err, errSignedIn) {
+		writeJSON(w, http.StatusConflict, apiError{"You have signed in again since, so your toolbox pod was not deleted.", "signedin"})
+		return
+	}
 	if err != nil {
 		log.Printf("signed out %s, but could not delete their toolbox pod (trying again in a minute): %v", u.Name, err)
 		msg := "You are signed out, but your toolbox pod could not be deleted yet: " + err.Error() + ". "

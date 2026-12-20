@@ -101,3 +101,39 @@ test('a pod that could not be deleted is said, and the button tries again withou
   assert.equal(s.calls.filter((c) => c === 'signout').length, 2);
   assert.equal((await button(s.page).innerText()).trim(), 'Sign out and delete toolbox');
 });
+
+const PENDING = [502, { error: 'You are signed out, but your toolbox pod could not be deleted yet: boom.', code: 'pending' }];
+/** Signs out, which fails to delete the pod, and waits for the button to offer another try. */
+async function failToDelete(s) {
+  await button(s.page).click();
+  await button(s.page).click();
+  await until(async () => (await button(s.page).innerText()).trim() === 'Try deleting again', 'another try offered');
+}
+
+test('after a new sign-in, the button asks again before it deletes the new toolbox', async (t) => {
+  const s = await open(t, { signout: () => ((s.signedIn = false), PENDING) });
+  await failToDelete(s);
+  await s.page.locator('#password').fill('pw');
+  await s.page.locator('#signin-button').click();
+  await until(() => s.shells.length === 2, 'the new terminal');
+  assert.equal((await button(s.page).innerText()).trim(), 'Sign out and delete toolbox');
+  await button(s.page).click();
+  assert.equal((await button(s.page).innerText()).trim(), 'Click again: delete pod, files and shell');
+  await sleep(200);
+  assert.equal(s.calls.filter((c) => c === 'signout').length, 1, 'nothing deleted by one click');
+});
+
+test('another try says it is one, and leaves the toolbox of a new sign-in in another tab', async (t) => {
+  const s = await open(t, {
+    signout: (body) => (body.retry ? [409, { error: 'You have signed in again since, so your toolbox pod was not deleted.', code: 'signedin' }] : PENDING),
+  });
+  await failToDelete(s);
+  await button(s.page).click();
+  await until(async () => (await s.page.locator('#status').innerText()).includes('was not deleted'), 'what happened');
+  assert.deepEqual(s.bodies.signout, [{ retry: false }, { retry: true }]);
+  // From here on it is a sign-out like any other, which asks first.
+  assert.equal((await button(s.page).innerText()).trim(), 'Sign out and delete toolbox');
+  await button(s.page).click();
+  await sleep(200);
+  assert.equal(s.bodies.signout.length, 2);
+});

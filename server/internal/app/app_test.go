@@ -77,6 +77,8 @@ type fakeToolbox struct {
 	usersErr error
 	// writing, if set, is called while a setup writes into the pod.
 	writing func()
+	// removing, if set, is called while a user's pod is being removed.
+	removing func(user string)
 	// uploaded: each upload's user, header and body; answer and uploadErr: what Upload returns
 	// (default Done, with the file saved).
 	uploaded  []fakeUpload
@@ -115,6 +117,9 @@ func (*fakeToolbox) Shell(context.Context, string, toolbox.PodInfo, int, int) (*
 }
 func (f *fakeToolbox) Remove(_ context.Context, user string) error {
 	f.removed = append(f.removed, user)
+	if f.removing != nil {
+		f.removing(user)
+	}
 	if f.removeErr != nil {
 		return f.removeErr
 	}
@@ -569,6 +574,41 @@ func TestRemoveOrphansRetries(t *testing.T) {
 	}
 }
 
+// TestSignOutRetry: trying a failed deletion again deletes the pod it left, and nothing of a user who
+// has signed in again since.
+func TestSignOutRetry(t *testing.T) {
+	a := newApp("Administrator@vsphere.local")
+	tb := a.Toolbox.(*fakeToolbox)
+	h := a.Handler()
+	user := "Administrator@vsphere.local"
+	const retry = `{"retry":true}`
+	call(t, h, "/api/signin", session, signinBody(password))
+	tb.removeErr = &toolbox.RemoveError{Err: errors.New("not answering")}
+	if code, out := call(t, h, "/api/signout", session, ""); code != 502 || out["code"] != "pending" {
+		t.Fatalf("sign-out with a failed deletion: %d %v", code, out)
+	}
+	if code, out := call(t, h, "/api/signout", session, retry); code != 502 || out["code"] != "pending" {
+		t.Errorf("a retry that fails: %d %v", code, out)
+	}
+	tb.removeErr = nil
+	if code, out := call(t, h, "/api/signout", session, retry); code != 200 || out["signedIn"] != false || len(tb.removed) != 3 {
+		t.Errorf("a retry that works: %d %v, removed %v", code, out, tb.removed)
+	}
+	call(t, h, "/api/signin", session, signinBody(password))
+	if code, out := call(t, h, "/api/signout", session, retry); code != 409 || out["code"] != "signedin" || len(tb.removed) != 3 {
+		t.Errorf("a retry after a new sign-in: %d %v, removed %v", code, out, tb.removed)
+	}
+	if _, ok := a.Store.Get(user); !ok {
+		t.Error("the retry signed the user out")
+	}
+	if code, _ := call(t, h, "/api/signout", session, "{"); code != 400 || len(tb.removed) != 3 {
+		t.Errorf("a body that cannot be read: %d, removed %v", code, tb.removed)
+	}
+	if code, _ := call(t, h, "/api/signout", session, "{}"); code != 200 || len(tb.removed) != 4 {
+		t.Errorf("a sign-out: %d, removed %v", code, tb.removed)
+	}
+}
+
 // TestExpiredSignOut: once a sign-in runs out, the user is signed out even while typing and with
 // idle sign-out off: their terminals end and their pod is removed (V05).
 func TestExpiredSignOut(t *testing.T) {
@@ -595,6 +635,56 @@ func TestExpiredSignOut(t *testing.T) {
 	}
 	if len(a.Store.Expired()) != 0 {
 		t.Error("still listed as expired after the sign-out")
+	}
+}
+
+// TestSignOutChecksAgain: deleting one user's pod takes time. A user who was due too, and who comes
+// back meanwhile, keeps their sign-in, terminals and pod.
+func TestSignOutChecksAgain(t *testing.T) {
+	const one, two = "one@vsphere.local", "two@vsphere.local"
+	for name, c := range map[string]struct {
+		after    time.Duration // when both are due
+		signOut  func(*App, context.Context)
+		comeBack func(a *App, user string, now time.Time)
+	}{
+		"idle, then typing": {time.Hour, (*App).SignOutIdle, func(a *App, user string, _ time.Time) { a.Store.Touch(user) }},
+		"idle, then signed in again": {time.Hour, (*App).SignOutIdle, func(a *App, user string, now time.Time) {
+			a.Store.Put(user, wcp.Token{Value: "new", Expires: now.Add(10 * time.Hour)})
+		}},
+		"expired, then signed in again": {10 * time.Hour, (*App).SignOutExpired, func(a *App, user string, now time.Time) {
+			a.Store.Put(user, wcp.Token{Value: "new", Expires: now.Add(10 * time.Hour)})
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			now := time.Now()
+			a := newApp("")
+			a.Store = tokens.New(func() time.Time { return now })
+			a.IdleSignOut = time.Hour
+			tb := a.Toolbox.(*fakeToolbox)
+			ended := make(chan string, 2)
+			for _, user := range []string{one, two} {
+				a.Store.Put(user, wcp.Token{Value: "old", Expires: now.Add(10 * time.Hour)})
+				a.Store.Track(user, func(string) { ended <- user })
+			}
+			now = now.Add(c.after)
+			back := ""
+			tb.removing = func(user string) {
+				if back == "" { // the first pod is being deleted: the other user, still to come, is back
+					back = map[string]string{one: two, two: one}[user]
+					c.comeBack(a, back, now)
+				}
+			}
+			c.signOut(a, context.Background())
+			if len(tb.removed) != 1 || tb.removed[0] == back {
+				t.Errorf("%s came back: removed the pods of %v", back, tb.removed)
+			}
+			if _, ok := a.Store.Get(back); !ok {
+				t.Errorf("%s came back, and was signed out", back)
+			}
+			if user := <-ended; user == back {
+				t.Errorf("%s came back, and their terminal was ended", back)
+			}
+		})
 	}
 }
 
