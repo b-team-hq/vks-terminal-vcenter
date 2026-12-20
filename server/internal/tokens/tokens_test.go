@@ -21,7 +21,7 @@ func TestTokens(t *testing.T) {
 	if _, ok := s.Get("a@x"); ok {
 		t.Fatal("token before Put")
 	}
-	s.Put("A@x", wcp.Token{Value: "t", Expires: c.t.Add(10 * time.Minute)})
+	s.Put("A@x", SignIn{Token: wcp.Token{Value: "t", Expires: c.t.Add(10 * time.Minute)}})
 	if tok, ok := s.Get("a@X"); !ok || tok.Value != "t" {
 		t.Fatal("names should not depend on case")
 	}
@@ -29,7 +29,7 @@ func TestTokens(t *testing.T) {
 	if _, ok := s.Get("a@x"); ok {
 		t.Error("a token with less than a minute left was returned")
 	}
-	s.Put("a@x", wcp.Token{Value: "t2", Expires: c.t.Add(time.Hour)})
+	s.Put("a@x", SignIn{Token: wcp.Token{Value: "t2", Expires: c.t.Add(time.Hour)}})
 	s.Delete("a@x")
 	if _, ok := s.Get("a@x"); ok {
 		t.Error("token after Delete")
@@ -105,7 +105,7 @@ func TestParallelSignIns(t *testing.T) {
 func TestIdleAndTrack(t *testing.T) {
 	c := &clock{time.Now()}
 	s := New(c.now)
-	s.Put("a@x", wcp.Token{Value: "t", Expires: c.t.Add(10 * time.Hour)})
+	s.Put("a@x", SignIn{Token: wcp.Token{Value: "t", Expires: c.t.Add(10 * time.Hour)}})
 	s.Touch("nobody@x") // not signed in: no entry, nothing idle
 	c.t = c.t.Add(30 * time.Minute)
 	if idle := s.Idle(time.Hour); len(idle) != 0 {

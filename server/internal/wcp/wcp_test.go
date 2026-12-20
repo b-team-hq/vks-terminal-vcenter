@@ -27,21 +27,28 @@ func jwt(sub string, exp time.Time) string {
 
 var exp = time.Now().Add(10 * time.Hour).Truncate(time.Second)
 
+// signedIn: the request carries the password, which every pod of the login service takes.
+func signedIn(r *http.Request) bool {
+	user, pass, _ := r.BasicAuth()
+	return user == "Administrator@vsphere.local" && pass == "pa:ss wörd"
+}
+
 func supervisor(t *testing.T, ca string) *Client {
 	sv := jwt("Administrator@vsphere.local", exp)
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")
 		switch {
 		case r.Method == "POST" && r.URL.Path == "/wcp/login" && strings.HasPrefix(auth, "Basic "):
-			user, pass, _ := r.BasicAuth()
-			if user != "Administrator@vsphere.local" || pass != "pa:ss wörd" {
-				w.WriteHeader(http.StatusUnauthorized)
+			if !signedIn(r) {
+				http.Error(w, "invalid credentials", http.StatusUnauthorized)
 				return
 			}
-			json.NewEncoder(w).Encode(map[string]string{"session_id": sv})
-		case r.Method == "POST" && r.URL.Path == "/wcp/login" && auth == "Bearer "+sv:
-			var in map[string]string
 			b, _ := io.ReadAll(r.Body)
+			if len(b) == 0 {
+				json.NewEncoder(w).Encode(map[string]string{"session_id": sv})
+				return
+			}
+			var in map[string]string
 			json.Unmarshal(b, &in)
 			if in["guest_cluster_name"] != "demo" || in["guest_cluster_namespace"] != "ns1" {
 				w.WriteHeader(http.StatusBadRequest)
@@ -50,7 +57,7 @@ func supervisor(t *testing.T, ca string) *Client {
 			json.NewEncoder(w).Encode(map[string]string{
 				"session_id": jwt("Administrator@vsphere.local", exp), "guest_cluster_server": "192.0.2.20", "guest_cluster_ca": ca,
 			})
-		case r.Method == "GET" && r.URL.Path == "/wcp/workloads" && auth == "Bearer "+sv:
+		case r.Method == "GET" && r.URL.Path == "/wcp/workloads" && signedIn(r):
 			io.WriteString(w, `[{"namespace":"ns1","master_host":"192.0.2.10"},{"namespace":"svc-x"}]`)
 		default:
 			w.WriteHeader(http.StatusUnauthorized)
@@ -73,14 +80,14 @@ func TestLoginAndCluster(t *testing.T) {
 		if sv.Subject != "Administrator@vsphere.local" || !sv.Expires.Equal(exp) {
 			t.Errorf("token %+v", sv)
 		}
-		cl, err := c.Cluster(ctx, sv, "ns1", "demo")
+		cl, err := c.Cluster(ctx, "Administrator@vsphere.local", password, "ns1", "demo")
 		if err != nil {
 			t.Fatal(err)
 		}
 		if cl.Server != "https://192.0.2.20:6443" || !strings.HasPrefix(string(cl.CA), "-----BEGIN CERTIFICATE") {
 			t.Errorf("cluster %s, CA %.30q", cl.Server, cl.CA)
 		}
-		ns, err := c.Namespaces(ctx, sv)
+		ns, err := c.Namespaces(ctx, "Administrator@vsphere.local", password)
 		if err != nil || strings.Join(ns, ",") != "ns1,svc-x" {
 			t.Errorf("namespaces %v %v", ns, err)
 		}
@@ -92,7 +99,9 @@ func TestLoginRefused(t *testing.T) {
 	if _, err := c.Login(context.Background(), "Administrator@vsphere.local", []byte("wrong")); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("got %v", err)
 	}
-	if _, err := c.Cluster(context.Background(), Token{Value: "other"}, "ns1", "demo"); !errors.Is(err, ErrUnauthorized) {
+	// After the sign-in, a refusal is the Supervisor's answer, not the password's fault.
+	_, err := c.Cluster(context.Background(), "Administrator@vsphere.local", []byte("wrong"), "ns1", "demo")
+	if err == nil || errors.Is(err, ErrUnauthorized) || err.Error() != "the Supervisor's /wcp/login answered HTTP 401 invalid credentials" {
 		t.Fatalf("got %v", err)
 	}
 }

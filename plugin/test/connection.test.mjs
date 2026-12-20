@@ -6,7 +6,7 @@
 // how a connection ends, when the page gives up reconnecting, and the timers. The timers run on
 // Playwright's clock, which the tests move on instead of waiting.
 import assert from 'node:assert/strict';
-import { connected, open, shown, status, statusSays, taking, test, until } from './harness.mjs';
+import { connected, notices, open, shown, status, statusSays, taking, test, until } from './harness.mjs';
 
 test('progress notes show in the terminal and the status line; warnings stay there after them', async (t) => {
   const s = await open(t);
@@ -15,19 +15,67 @@ test('progress notes show in the terminal and the status line; warnings stay the
   const shell = s.shells[0];
   shell.say({ type: 'progress', text: 'Creating your toolbox pod.' });
   await statusSays(s.page, 'Creating your toolbox pod.');
-  shell.say({ type: 'notice', text: 'Your toolbox image is older than this page.' });
+  shell.say({ type: 'notice', id: 'outdated', text: 'Your toolbox image is older than this page.' });
   shell.say({ type: 'progress', text: 'Set up 2 contexts.' });
-  await until(
-    async () => (await status(s.page).innerText()) === 'Your toolbox image is older than this page. Set up 2 contexts.',
-    'the warning, then the last note',
-  );
+  await statusSays(s.page, 'Set up 2 contexts.');
+  assert.equal(await notices(s.page).innerText(), 'Your toolbox image is older than this page.');
   await until(async () => (await shown(s.page)).includes('Creating your toolbox pod.'), 'the note in the terminal');
   await until(async () => (await shown(s.page)).includes('Your toolbox image is older'), 'the warning in the terminal');
   // Open keeps them on show.
   shell.open();
   await s.page.locator('.xterm-helper-textarea').focus();
   await taking(s);
-  assert.equal(await status(s.page).innerText(), 'Your toolbox image is older than this page. Set up 2 contexts.');
+  assert.equal(await notices(s.page).innerText(), 'Your toolbox image is older than this page.');
+  assert.equal(await status(s.page).innerText(), 'Set up 2 contexts.');
+  // It has nothing more to say.
+  assert.ok(await s.page.locator('#more').isHidden());
+});
+
+test('a warning opens to its details, stays through a reconnection, and goes when the server says so', async (t) => {
+  const s = await connected(t, { size: { width: 1000, height: 600 } });
+  const missed = {
+    type: 'notice',
+    id: 'missed',
+    text: '2 clusters could not be added.',
+    details: ['ns1/b: HTTP 500 <b>could not login with signer</b>', 'vcf context create --endpoint supervisor.example.com'],
+  };
+  s.shells[0].say(missed);
+  await notices(s.page).filter({ hasText: missed.text }).waitFor();
+  const details = s.page.locator('#details');
+  assert.ok(await details.isHidden());
+  await s.page.locator('#more').click();
+  for (const line of [missed.text, ...missed.details]) {
+    assert.ok((await details.innerText()).includes(line), line);
+  }
+  // Over the terminal, which keeps its size and so its connection.
+  await s.page.waitForTimeout(700);
+  assert.equal(s.shells.length, 1);
+  await s.page.keyboard.press('Escape');
+  await details.waitFor({ state: 'hidden' });
+  await s.page.keyboard.type('a');
+  await until(() => s.shells[0].typed === 'a', 'the terminal has the focus again');
+
+  await s.page.locator('#reconnect').click();
+  await until(() => s.shells.length === 2, 'the reconnection');
+  assert.equal(await notices(s.page).innerText(), missed.text);
+  // Another warning does not replace it; one with its id does, and one without text takes it away.
+  s.shells[1].say({ type: 'notice', id: 'outdated', text: 'An earlier image.' });
+  s.shells[1].say({ ...missed, text: '1 cluster could not be added.' });
+  await notices(s.page).filter({ hasText: '1 cluster could not be added. An earlier image.' }).waitFor();
+  await s.page.locator('#more').click();
+  s.shells[1].say({ type: 'notice', id: 'missed' });
+  await details.waitFor({ state: 'hidden' });
+  assert.equal(await notices(s.page).innerText(), 'An earlier image.');
+});
+
+test('signing out takes the warnings with it', async (t) => {
+  const s = await connected(t);
+  s.shells[0].say({ type: 'notice', id: 'missed', text: '1 cluster could not be added.', details: ['ns1/b: HTTP 500'] });
+  await notices(s.page).filter({ hasText: 'could not be added' }).waitFor();
+  s.shells[0].say({ type: 'exit', text: 'You signed out.', code: 'signin' });
+  await s.page.locator('#signin').waitFor();
+  assert.equal(await notices(s.page).innerText(), '');
+  assert.ok(await s.page.locator('#more').isHidden());
 });
 
 test('a connection that ends says why, takes no input, and Reconnect opens a new one', async (t) => {

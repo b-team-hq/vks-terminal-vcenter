@@ -48,13 +48,32 @@ vCenter cannot hand the server a Supervisor token for the user, so the user sign
 1. The page sends the password to the server (`POST /api/signin`) over the vCenter proxy's TLS
    connection, base64-encoded in JSON so that it decodes into a buffer the server can clear.
 2. The server sends it to the Supervisor's `/wcp/login` (the API `kubectl vsphere login` uses),
-   with the user's name from vCenter, then clears the request body and the decoded password. It
-   never logs or stores the password. Clearing is best effort: Go's TLS and HTTP code hold their
+   with the user's name from vCenter. Once the steps below are done, it clears the request body and
+   the decoded password. It never logs or stores the password. Clearing is best effort: Go's TLS and HTTP code hold their
    own copies in buffers the server does not control, until the memory is reused.
 3. The Supervisor returns a JWT for the user, valid ten hours. The server checks its subject is the
    vCenter user, and keeps it **in memory only**, keyed by user.
-4. For each VKS cluster, the server exchanges that token at `/wcp/login` for a token of the
-   cluster (the Supervisor accepts its own token as a bearer there), again in memory.
+4. The server lists the user's vSphere Namespaces, from vCenter (`GET
+   /api/vcenter/namespaces-user/namespaces`, with a clone of the user's session). vCenter does that
+   only for a user with the **Namespaces.ListAccess** privilege: for others, the server asks the
+   Supervisor's `/wcp/workloads`, with the password.
+5. It lists the VKS clusters in them, from the Supervisor's Kubernetes API with the user's Supervisor
+   token, and gets a token for each from `/wcp/login`, with the password and the cluster's name, four
+   at a time. These tokens stay in memory too. Steps 4 and 5 have 45 seconds in all.
+
+**The password gets every token, at the sign-in.** `/wcp/login` also takes the Supervisor token in place
+of the password, but not dependably. The login service behind it runs a pod on each control plane node,
+and each pod keeps the sign-ins that it took itself, in its own memory, for some minutes. On a Supervisor
+with three control plane nodes, a request with the token can reach a pod that does not know the user
+("could not login with signer"); on any Supervisor, such requests fail about a quarter of an hour after
+the sign-in ("invalid credentials"). Any pod takes the password, at any time. At the Supervisor's
+Kubernetes API, the Supervisor token is good until it expires.
+
+So a reconnection asks the login service for nothing: a new toolbox pod gets the tokens the sign-in
+got. What the sign-in could not get, the page says in a line that opens to the Supervisor's own answers
+and the VCF CLI's command for a cluster (`vcf context create`), which is the documented way to sign in
+to one. The log has the answers too. Signing in again, which `POST /api/signin` allows at any time, asks
+for everything anew and keeps the toolbox pod.
 
 Five failed sign-ins in five minutes lock a user's sign-in for the rest of the five minutes; sign-ins
 still under way count as failures until they end, so parallel tries cannot get past the limit.
@@ -161,12 +180,10 @@ old kubeconfig stays. Neither reads the user's kuberc, whose defaults could hide
 script's tests both ways, with the program built from the vks-terminal-toolbox commit that
 `.github/workflows/ci.yml` names.
 
-Only an answer takes a context away: a vSphere Namespace the Supervisor no longer lists, or one
-whose clusters the user may not list (403) or that has none (404). What cannot be read this time (an
-error or a timeout, listing the vSphere Namespaces, a vSphere Namespace's clusters or a cluster's
-token) is not taken to be gone: its contexts, and the tokens the pod has for them, are kept. The
-page shows a warning for as long as the connection is open, and the next connection tries again
-rather than standing by the incomplete setup for ten minutes.
+Only an answer takes a context away: a vSphere Namespace that is no longer listed, or one whose
+clusters the user may not list (403) or that has none (404). What a new sign-in cannot read (an error or
+a timeout, listing the vSphere Namespaces, a vSphere Namespace's clusters or a cluster's token) is not
+taken to be gone: its contexts stay, with the tokens of the sign-in before, and the page warns.
 
 The pod reaches the Supervisor at `$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT`, with the
 Supervisor's own CA, and each cluster at the address `/wcp/login` gave for it.
@@ -187,8 +204,9 @@ in the pod.
    (`vks-terminal-shell --version`); a toolbox image from before it gets the script that did the
    same job with `ps`, `setsid` and `stty`.
 3. Binary frames carry the terminal's bytes both ways; text frames carry JSON messages from the
-   server (`progress`, `notice`, `open`, `exit`, `ping`); the page keeps a `notice` (a warning) on
-show while the connection is open. Both sides send a keepalive every 30 seconds.
+   server (`progress`, `notice`, `open`, `exit`, `ping`); a `notice` is a
+   warning with an id, which the page keeps on show, with its details a click away, until the server
+   sends that id without a text. Both sides send a keepalive every 30 seconds.
 
 A vSphere Pod cannot resize a connected exec, so the page reconnects at the new size when its frame
 changes size, back to the same shell.
@@ -252,8 +270,8 @@ certificates, which the installer reads from vCenter and puts in the settings. I
 Supervisor at the address vCenter gives for its API endpoint. Where that endpoint has a
 certificate for a DNS name alone, or from a CA that vCenter does not list, `supervisorAddress`
 is the name to reach it at and `supervisorCA` the CA certificates that verify it there besides
-vCenter's. They cover the server's one call to the endpoint, the sign-in at `/wcp/login`, and
-do not verify vCenter. The installer signs in to the Supervisor the same way, and reads both
+vCenter's. They cover the server's calls to the endpoint, which are those of a sign-in
+(`/wcp/login` and `/wcp/workloads`), and do not verify vCenter. The installer signs in to the Supervisor the same way, and reads both
 from vCenter's record of the installed service on an upgrade, `--register`, `--status` and
 `--remove`.
 
@@ -414,15 +432,16 @@ Documented for plugins and automation:
 - the vSphere Client SDK (`htmlClientSdk.js`, loaded from vCenter, not bundled) and the session
   clone ticket (`/api/ui/vcenter/session/clone-ticket`, then `SessionManager.CloneSession`): how the
   server learns who the user is;
+- vCenter's `GET /api/vcenter/namespaces-user/namespaces`: the user's vSphere Namespaces;
 - vCenter's Supervisor Services API, including installing a service Broadcom did not sign
   (`accept_unverified_service`).
 
 Not documented for clients other than VMware's own:
 
-- the Supervisor's `/wcp/login`, which `kubectl vsphere login` uses: the sign-in, and the exchange
-  of the Supervisor token for a VKS cluster's (the Supervisor token as a bearer, with the cluster's
-  name in the body);
-- the Supervisor's `/wcp/workloads`, which lists the user's vSphere Namespaces.
+- the Supervisor's `/wcp/login`, which `kubectl vsphere login` uses: the sign-in to the Supervisor and,
+  with a cluster's name in the body, to a VKS cluster;
+- the Supervisor's `/wcp/workloads`, which lists the user's vSphere Namespaces, for users whom vCenter
+  does not list them for.
 
 Tested with vCenter 9.1.2 (VCF 9.1.2), VKS 3.8.1 and Kubernetes 1.36. A later release may change
 the undocumented ones.

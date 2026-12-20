@@ -44,8 +44,8 @@ type Settings struct {
 	SupervisorAddress string `json:"supervisorAddress"`
 	// SupervisorCA is CA certificates (PEM) that verify the Supervisor's API endpoint besides
 	// vCenter's (VCenter.CABundle), for an endpoint whose certificate comes from a CA that
-	// vCenter does not list. They verify nothing else, and not vCenter: the server's only call
-	// that they cover is the one that signs a user in to the Supervisor. Empty (the default)
+	// vCenter does not list. They verify nothing else, and not vCenter: the server's only calls
+	// that they cover are those that sign a user in to the Supervisor. Empty (the default)
 	// adds none.
 	SupervisorCA string `json:"supervisorCA"`
 	// RequiredPrivilege is the vCenter privilege a user needs on the root folder to use the

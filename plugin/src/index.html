@@ -18,7 +18,6 @@
       <strong>VKS Terminal</strong>
       <span id="user"></span>
       <span id="expires"></span>
-      <span id="status" role="status"></span>
       <span class="actions">
         <input id="upload-input" type="file" multiple hidden />
         <button id="upload" type="button" hidden title="Put files from this computer into your toolbox's home folder (or drop them on the terminal). They last as long as the toolbox pod">
@@ -29,8 +28,17 @@
           Sign out and delete toolbox
         </button>
       </span>
+      <div id="line" role="status">
+        <span id="notices"></span>
+        <button id="more" type="button" class="link" hidden aria-controls="details" aria-expanded="false">Details</button>
+        <span id="status"></span>
+      </div>
     </header>
     <main>
+      <section id="details" hidden aria-label="Details">
+        <div id="details-text"></div>
+        <button id="details-close" type="button">Close</button>
+      </section>
       <p id="message" hidden></p>
       <form id="signin" hidden autocomplete="off">
         <h1>Sign in to the Supervisor</h1>
@@ -44,8 +52,8 @@
         <button id="signin-button" type="submit">Sign in</button>
         <p id="signin-error" role="alert"></p>
         <p class="note">
-          The password goes to the Supervisor once, to sign you in, and is not kept. kubectl in your toolbox acts
-          as you, with your own tokens, held in memory only.
+          The password goes to the Supervisor, to sign you in there and in your VKS clusters, and is not kept.
+          kubectl in your toolbox acts as you, with your own tokens, held in memory only.
         </p>
       </form>
       <div id="upload-bar" role="status" hidden>

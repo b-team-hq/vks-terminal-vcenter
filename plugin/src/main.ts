@@ -41,6 +41,15 @@ interface Message {
   type: 'progress' | 'notice' | 'open' | 'exit' | 'ping';
   text?: string;
   code?: string;
+  /** Of a notice: it takes the place of the one before it with this id; without text, it only takes that away. */
+  id?: string;
+  details?: string[];
+}
+
+/** A warning from the server, and what it opens to. */
+interface Notice {
+  text: string;
+  details: string[];
 }
 
 class ApiError extends Error {
@@ -387,10 +396,10 @@ class Console {
   /** The last progress note, such as the contexts set up: the shell's redraw wipes it from the screen. */
   private note = '';
   /**
-   * Warnings for this connection (an earlier toolbox image, contexts that could not be set up), kept
-   * on show while it is open.
+   * Warnings by id (an earlier toolbox image, clusters the sign-in could not get), on show until the
+   * server takes them away or the user is signed out.
    */
-  private notices: string[] = [];
+  private readonly notices = new Map<string, Notice>();
   private keepalive?: ReturnType<typeof setInterval>;
   private resizeTimer?: ReturnType<typeof setTimeout>;
   /** The reconnection after a dropped connection, while it waits. */
@@ -405,7 +414,7 @@ class Console {
 
   constructor(
     private readonly el: HTMLElement,
-    private readonly events: { state(text: string): void; signin(): void },
+    private readonly events: { state(text: string): void; notices(all: Notice[]): void; signin(): void },
   ) {
     this.term.loadAddon(this.fit);
     this.term.loadAddon(new Unicode11Addon());
@@ -443,7 +452,6 @@ class Console {
     const attempt = this.attempt;
     this.el.hidden = false;
     this.fit.fit();
-    this.notices = [];
     this.told = false;
     this.events.state('Connecting…');
     let ticket: string;
@@ -478,24 +486,22 @@ class Console {
         case 'progress':
           this.term.write(`\x1b[2m${m.text}\x1b[0m\r\n`);
           this.note = m.text ?? '';
-          this.events.state(this.shown());
+          this.events.state(this.note);
           break;
         case 'notice':
-          this.term.write(`\x1b[33m${m.text}\x1b[0m\r\n`);
-          this.notices.push(m.text ?? '');
-          this.events.state(this.shown());
+          this.notice(m.id ?? '', m.text ?? '', m.details ?? []);
           break;
         case 'open':
           this.connected = true;
           this.openedAt = Date.now();
           this.readyAt = this.openedAt + SETTLE_MS;
           if (!this.told) {
-            this.events.state(this.shown());
+            this.events.state(this.note);
           }
           this.readyTimer = setTimeout(() => {
             if (this.told) {
               this.told = false;
-              this.events.state(this.shown());
+              this.events.state(this.note);
             }
           }, SETTLE_MS);
           this.term.focus();
@@ -525,9 +531,20 @@ class Console {
     this.keepalive = setInterval(() => ws.readyState === WebSocket.OPEN && ws.send(new Uint8Array(0)), 30_000);
   }
 
-  /** The status line: the warnings, then the last progress note. */
-  private shown(): string {
-    return [...this.notices, this.note].filter(Boolean).join(' ');
+  /**
+   * Takes in a warning. The server sends those that still hold on every connection, so they stay on
+   * show through a reconnection, and the terminal says only a new one.
+   */
+  private notice(id: string, text: string, details: string[]): void {
+    if (text && text !== this.notices.get(id)?.text) {
+      this.term.write(`\x1b[33m${text}\x1b[0m\r\n`);
+    }
+    if (text) {
+      this.notices.set(id, { text, details });
+    } else {
+      this.notices.delete(id);
+    }
+    this.events.notices([...this.notices.values()]);
   }
 
   private ended(text: string, code: string): void {
@@ -585,9 +602,12 @@ class Console {
 
   /**
    * Clears what the terminal shows, and its scrollback, so that the next person at this browser
-   * cannot scroll back through a session that has ended. After what is still being written.
+   * cannot scroll back through a session that has ended. After what is still being written. Its
+   * warnings go too.
    */
   clear(): void {
+    this.notices.clear();
+    this.events.notices([]);
     this.term.write('', () => this.term.reset());
   }
 }
@@ -604,6 +624,7 @@ class Page {
   constructor() {
     this.console = new Console($('terminal'), {
       state: (text) => this.status(text),
+      notices: (all) => this.notices(all),
       signin: () => this.askPassword(),
     });
     $<HTMLFormElement>('signin').addEventListener('submit', (ev) => {
@@ -613,6 +634,9 @@ class Page {
     $('reconnect').addEventListener('click', () => void this.console.connect());
     this.uploads = new Uploads(() => !!this.info?.signedIn && !$('terminal').hidden);
     $('signout').addEventListener('click', () => void this.signOut());
+    $('more').addEventListener('click', () => this.details($('details').hidden));
+    $('details-close').addEventListener('click', () => this.details(false));
+    $('details').addEventListener('keydown', (ev) => ev.key === 'Escape' && this.details(false));
   }
 
   async start(): Promise<void> {
@@ -645,6 +669,30 @@ class Page {
 
   private status(text: string): void {
     $('status').textContent = text;
+  }
+
+  /** Shows the server's warnings, and offers what they open to. */
+  private notices(all: Notice[]): void {
+    $('notices').textContent = all.map((n) => n.text).join(' ');
+    const more = all.filter((n) => n.details.length > 0);
+    $('details-text').replaceChildren(
+      ...more.flatMap((n) => [n.text, ...n.details].map((text, i) => {
+        const p = document.createElement('p');
+        p.appendChild(document.createElement(i === 0 ? 'strong' : 'span')).textContent = text;
+        return p;
+      })),
+    );
+    $('more').hidden = more.length === 0;
+    if (more.length === 0 && !$('details').hidden) {
+      this.details(false);
+    }
+  }
+
+  /** Opens or closes the details of the warnings. */
+  private details(open: boolean): void {
+    $('details').hidden = !open;
+    $('more').setAttribute('aria-expanded', String(open));
+    (open ? $('details-close') : $('terminal').querySelector<HTMLElement>('textarea'))?.focus();
   }
 
   private fail(text: string): void {
@@ -680,6 +728,7 @@ class Page {
       return;
     }
     button.disabled = true;
+    button.textContent = 'Signing in…';
     $('signin-error').textContent = '';
     try {
       this.show(await api<Info>('api/signin', { password: base64(password) }));
@@ -696,6 +745,7 @@ class Page {
       }
     } finally {
       button.disabled = false;
+      button.textContent = 'Sign in';
     }
   }
 

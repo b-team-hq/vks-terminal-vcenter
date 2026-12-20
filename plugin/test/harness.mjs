@@ -227,6 +227,7 @@ export async function open(
 }
 
 export const status = (page) => page.locator('#status');
+export const notices = (page) => page.locator('#notices');
 export const message = (page) => page.locator('#message');
 export const shown = (page) => page.locator('.xterm-rows').innerText();
 export const NOT_SENT = 'what you type is not sent';

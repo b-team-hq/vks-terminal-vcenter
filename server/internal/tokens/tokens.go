@@ -2,8 +2,8 @@
 // The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: Apache-2.0
 
-// Package tokens holds the signed-in users' Supervisor tokens, in memory only: a restart signs
-// everyone out. It also issues the one-time tickets that open a terminal connection, and limits
+// Package tokens holds the signed-in users' tokens, for the Supervisor and their VKS clusters, in
+// memory only: a restart signs everyone out. It also issues the one-time tickets that open a terminal connection, and limits
 // failed sign-ins.
 package tokens
 
@@ -41,7 +41,7 @@ type Store struct {
 }
 
 type user struct {
-	token  wcp.Token
+	signIn SignIn
 	failed []time.Time
 	trying int // sign-ins under way
 	setup  Setup
@@ -55,6 +55,22 @@ type user struct {
 	pod sync.Mutex
 }
 
+// SignIn is what a sign-in got the user. The server has the password only during the sign-in, so
+// what that could not get stays missing until the user signs in again.
+type SignIn struct {
+	wcp.Token // for the Supervisor
+	// Access is what the user's toolbox pod is given, with the tokens.
+	Access toolbox.Access
+	// Missed says what the sign-in could not get. It has no Text if it got everything.
+	Missed Note
+}
+
+// Note is something to tell the user: a short line, and what it opens to.
+type Note struct {
+	Text    string
+	Details []string
+}
+
 type ticket struct {
 	user    string
 	expires time.Time
@@ -63,13 +79,9 @@ type ticket struct {
 // Setup records what a user's toolbox pod was last given.
 type Setup struct {
 	PodUID string
-	// Session is the Digest of the Supervisor token it was made from: the store keeps no second
-	// copy of the token.
+	// Session is the Digest of the Supervisor token of the sign-in it was made from: the store
+	// keeps no second copy of the token.
 	Session string
-	Written time.Time
-	// Access is what the pod's kubeconfig names, without the tokens: a later setup that cannot
-	// read some of it keeps those entries, and the pod's tokens for them.
-	Access toolbox.Access
 }
 
 // New returns an empty store. now may be nil.
@@ -91,26 +103,27 @@ func (s *Store) entry(name string) *user {
 	return u
 }
 
-// Put keeps a user's Supervisor token.
-func (s *Store) Put(name string, t wcp.Token) {
+// Put keeps what a user's sign-in got, in place of an earlier one.
+func (s *Store) Put(name string, in SignIn) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	u := s.entry(name)
-	u.token, u.failed, u.active = t, nil, s.now()
+	u.signIn, u.failed, u.active = in, nil, s.now()
 }
 
-// Get returns a user's Supervisor token, if it is valid for MinValid more.
-func (s *Store) Get(name string) (wcp.Token, bool) {
+// Get returns what a user's sign-in got, if its Supervisor token is valid for MinValid more. The
+// caller must not change it.
+func (s *Store) Get(name string) (SignIn, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	u := s.users[key(name)]
-	if u == nil || u.token.Value == "" || u.token.Expires.Sub(s.now()) < MinValid {
-		return wcp.Token{}, false
+	if u == nil || u.signIn.Value == "" || u.signIn.Expires.Sub(s.now()) < MinValid {
+		return SignIn{}, false
 	}
-	return u.token, true
+	return u.signIn, true
 }
 
-// Delete forgets a user's token and setup. It returns the closers of the user's open terminals
+// Delete forgets a user's sign-in and setup. It returns the closers of the user's open terminals
 // (see Track), which the caller should call once it holds no lock.
 func (s *Store) Delete(name string) []func(reason string) {
 	closers, _ := s.deleteIf(name, func(*user) bool { return true })
@@ -137,7 +150,7 @@ func (s *Store) deleteIf(name string, due func(*user) bool) (closers []func(reas
 	if u == nil || !due(u) {
 		return nil, false
 	}
-	u.token, u.setup = wcp.Token{}, Setup{}
+	u.signIn, u.setup = SignIn{}, Setup{}
 	for _, c := range u.terminals {
 		closers = append(closers, c)
 	}
@@ -146,12 +159,12 @@ func (s *Store) deleteIf(name string, due func(*user) bool) (closers []func(reas
 
 // idle: the user is signed in and has done nothing for d or longer. The caller holds s.mu.
 func (s *Store) idle(u *user, d time.Duration) bool {
-	return u.token.Value != "" && s.now().Sub(u.active) >= d
+	return u.signIn.Value != "" && s.now().Sub(u.active) >= d
 }
 
 // expired: the user's token is still kept but no longer usable (see Get). The caller holds s.mu.
 func (s *Store) expired(u *user) bool {
-	return u.token.Value != "" && u.token.Expires.Sub(s.now()) < MinValid
+	return u.signIn.Value != "" && u.signIn.Expires.Sub(s.now()) < MinValid
 }
 
 // Touch records that the user did something: opened a terminal or typed in one.
@@ -277,18 +290,17 @@ func (s *Store) SetSetup(name string, st Setup) {
 	s.entry(name).setup = st
 }
 
-// CommitSetup records what the user's pod was given from token, only if token is still the user's
-// current token: a sign-out (or a new sign-in) since the setup read it keeps the setup from being
-// recorded. It reports whether it recorded it.
-func (s *Store) CommitSetup(name, token string, st Setup) bool {
+// CommitSetup records that the user's pod podUID was given what the sign-in with token got, only if
+// token is still the user's current token: a sign-out (or a new sign-in) since the setup read it
+// keeps the setup from being recorded. It reports whether it recorded it.
+func (s *Store) CommitSetup(name, token, podUID string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	u := s.users[key(name)]
-	if u == nil || token == "" || u.token.Value != token {
+	if u == nil || token == "" || u.signIn.Value != token {
 		return false
 	}
-	st.Session = Digest(token)
-	u.setup = st
+	u.setup = Setup{PodUID: podUID, Session: Digest(token)}
 	return true
 }
 

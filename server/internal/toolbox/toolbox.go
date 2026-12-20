@@ -172,21 +172,6 @@ type Endpoint struct {
 type Cluster struct {
 	Namespace, Name string
 	Endpoint
-	// KeepToken keeps the token the pod already has for the cluster (Token is empty): the cluster
-	// could not be read this time, which does not mean that it is gone.
-	KeepToken bool
-}
-
-// WithoutTokens is a copy of a without any token, for remembering what a pod was given.
-func (a Access) WithoutTokens() Access {
-	a.Supervisor.Token = ""
-	a.Namespaces = append([]string(nil), a.Namespaces...)
-	a.Clusters = append([]Cluster(nil), a.Clusters...)
-	for i := range a.Clusters {
-		a.Clusters[i].Token = ""
-		a.Clusters[i].KeepToken = false
-	}
-	return a
 }
 
 // clusterFile is the start of the names of a cluster's files in State: cluster-<hash>, after the
@@ -203,12 +188,10 @@ type Access struct {
 	Clusters   []Cluster
 }
 
-// File is a file the setup writes in the pod: Name is a file in State, or "kubeconfig". With Keep,
-// the setup keeps the pod's file of that name as it is (and Data is empty).
+// File is a file the setup writes in the pod: Name is a file in State, or "kubeconfig".
 type File struct {
 	Name string
 	Data []byte
-	Keep bool
 }
 
 // Files are the files that give the pod the user's access: the tokens and CAs in State, and a
@@ -238,12 +221,7 @@ func Files(a Access) ([]File, error) {
 	for _, c := range cl {
 		name := c.Namespace + "/" + c.Name
 		token, ca := clusterFile(c.Namespace, c.Name)+"-token", clusterFile(c.Namespace, c.Name)+"-ca.crt"
-		if c.KeepToken {
-			files = append(files, File{Name: token, Keep: true})
-		} else {
-			files = append(files, File{Name: token, Data: []byte(c.Token)})
-		}
-		files = append(files, File{Name: ca, Data: c.CA})
+		files = append(files, File{Name: token, Data: []byte(c.Token)}, File{Name: ca, Data: c.CA})
 		clusters = append(clusters, entry{"name": name, "cluster": entry{"server": c.Server, "certificate-authority": State + "/" + ca}})
 		users = append(users, entry{"name": name, "user": entry{"tokenFile": State + "/" + token}})
 		contexts = append(contexts, entry{"name": name, "context": entry{"cluster": name, "user": name}})
@@ -263,10 +241,10 @@ func Files(a Access) ([]File, error) {
 }
 
 // setupScript writes the files it reads on standard input: a count, then a name line and a data
-// line for each, the data in base64, or "-" to keep the pod's file of that name. It writes each
-// file whole (a new file, then a rename) in the order given, the kubeconfig last, and only then
-// removes the tokens and CAs it was not given, so the kubeconfig never names a file that is not
-// there. It reads exactly what it needs, as the exec cannot close stdin.
+// line for each, the data in base64. It writes each file whole (a new file, then a rename) in the
+// order given, the kubeconfig last, and only then removes the tokens and CAs it was not given, so
+// the kubeconfig never names a file that is not there. It reads exactly what it needs, as the exec
+// cannot close stdin.
 //
 // The new kubeconfig takes over the user's choices from the one it replaces before it is renamed
 // into place, so that a kubectl that runs meanwhile, or after a setup that was interrupted, finds
@@ -344,21 +322,17 @@ while [ "$i" -lt "$n" ]; do
     supervisor-token|supervisor-ca.crt|cluster-*-token|cluster-*-ca.crt) f=$s/$name;;
     *) echo "unexpected file $name" >&2; exit 1;;
   esac
-  if [ "$data" != - ]; then
-    new=$f.new
-    if [ "$name" = kubeconfig ]; then
-      # A name of this setup's own: what an interrupted one left behind is never built upon.
-      rm -f "$f.new" "$f.new."*
-      new=$f.new.$$
-    fi
-    printf '%s' "$data" | base64 -d > "$new"
-    if [ "$name" = kubeconfig ] && [ -s "$f" ]; then
-      replace_kubeconfig "$f" "$new"
-    else
-      mv -f "$new" "$f"
-    fi
-  elif [ "$name" = kubeconfig ]; then
-    echo "the kubeconfig cannot be kept" >&2; exit 1
+  new=$f.new
+  if [ "$name" = kubeconfig ]; then
+    # A name of this setup's own: what an interrupted one left behind is never built upon.
+    rm -f "$f.new" "$f.new."*
+    new=$f.new.$$
+  fi
+  printf '%s' "$data" | base64 -d > "$new"
+  if [ "$name" = kubeconfig ] && [ -s "$f" ]; then
+    replace_kubeconfig "$f" "$new"
+  else
+    mv -f "$new" "$f"
   fi
   given="$given$name "
   i=$((i + 1))
@@ -377,11 +351,7 @@ func SetupInput(files []File) []byte {
 	for _, f := range files {
 		b.WriteString(f.Name)
 		b.WriteByte('\n')
-		if f.Keep {
-			b.WriteString("-")
-		} else {
-			b.WriteString(base64.StdEncoding.EncodeToString(f.Data))
-		}
+		b.WriteString(base64.StdEncoding.EncodeToString(f.Data))
 		b.WriteByte('\n')
 	}
 	return b.Bytes()

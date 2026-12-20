@@ -165,28 +165,6 @@ func TestFiles(t *testing.T) {
 	}
 }
 
-func TestFilesKeep(t *testing.T) {
-	acc := access()
-	acc.Clusters[0].Token, acc.Clusters[0].KeepToken = "", true
-	files, err := Files(acc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keep := clusterFile("ns2", "b") + "-token"
-	for _, f := range files {
-		if f.Keep != (f.Name == keep) {
-			t.Errorf("%s: keep %v", f.Name, f.Keep)
-		}
-	}
-	if in := string(SetupInput(files)); !strings.Contains(in, keep+"\n-\n") {
-		t.Errorf("the setup input does not keep %s:\n%s", keep, in)
-	}
-	w := acc.WithoutTokens()
-	if w.Supervisor.Token != "" || w.Clusters[1].Token != "" || w.Clusters[0].KeepToken || acc.Clusters[1].Token != "a-token" {
-		t.Errorf("WithoutTokens: %+v (from %+v)", w, acc)
-	}
-}
-
 // TestSetupScript runs the setup script with sh, as the pod does (without kubectl).
 func TestSetupScript(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
@@ -228,16 +206,12 @@ func TestSetupScript(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(state, "ca-certificates.crt")); err != nil {
 		t.Error("the toolbox's own file was removed")
 	}
-	// A later setup that could read cluster ns1/a but not ns2/b: b's token is kept, a's replaced.
-	partial := access()
-	partial.Clusters[0].Token, partial.Clusters[0].KeepToken = "", true // ns2/b
-	partial.Clusters[1].Token = "a-token-2"
-	files2, _ := Files(partial)
+	// A later setup, with a new token for cluster ns1/a.
+	later := access()
+	later.Clusters[1].Token = "a-token-2"
+	files2, _ := Files(later)
 	if out, err := run(SetupInput(files2)); err != nil || strings.TrimSpace(out) != "done" {
-		t.Fatalf("partial setup: %v %s", err, out)
-	}
-	if b, _ := os.ReadFile(filepath.Join(state, clusterFile("ns2", "b")+"-token")); string(b) != "b-token" {
-		t.Errorf("the kept token is %q", b)
+		t.Fatalf("later setup: %v %s", err, out)
 	}
 	if b, _ := os.ReadFile(filepath.Join(state, clusterFile("ns1", "a")+"-token")); string(b) != "a-token-2" {
 		t.Errorf("the new token is %q", b)
@@ -251,9 +225,6 @@ func TestSetupScript(t *testing.T) {
 	}
 	if left, _ := filepath.Glob(filepath.Join(state, clusterFile("ns2", "b")+"-*")); len(left) != 0 {
 		t.Errorf("the files of a cluster that is gone were kept: %v", left)
-	}
-	if out, err := run([]byte("1\nkubeconfig\n-\n")); err == nil || !strings.Contains(out, "cannot be kept") {
-		t.Errorf("kept the kubeconfig: %v %s", err, out)
 	}
 	if out, err := run([]byte("1\ncluster-../x-token\nZm9v\n")); err == nil || !strings.Contains(out, "unexpected file") {
 		t.Errorf("accepted a cluster file outside the state folder: %v %s", err, out)

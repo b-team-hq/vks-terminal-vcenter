@@ -68,6 +68,17 @@ func (f *fakeVCenter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		json.NewEncoder(w).Encode([]bool{f.has})
+	case "/api/vcenter/namespaces-user/namespaces":
+		if r.Method != "GET" || r.Header.Get("vmware-api-session-id") != "cloned" || f.loggedOut {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if !f.has {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		io.WriteString(w, `[{"namespace":"ns1","master_host":"192.0.2.10"},{"namespace":"elsewhere","master_host":"192.0.2.11"},
+			{"namespace":"ns2","master_host":"192.0.2.10"}]`)
 	case "/sdk/vim25/" + Release + "/SessionManager/SessionManager/Logout":
 		f.loggedOut = r.Header.Get("vmware-api-session-id") == "cloned"
 		w.WriteHeader(http.StatusNoContent)
@@ -125,6 +136,27 @@ func TestCheckNoPermissionToAsk(t *testing.T) {
 	_, err = checker(t, f).Check(context.Background(), "good-session", "Namespaces.Manage")
 	if err == nil || errors.As(err, &pe) || err.Error() != "vCenter HasPrivilegeOnEntity: HTTP 500 ManagedObjectNotFound" {
 		t.Fatalf("another fault: got %v", err)
+	}
+}
+
+// Namespaces lists the vSphere Namespaces of the one Supervisor, with a session that is logged out.
+func TestNamespaces(t *testing.T) {
+	for _, supervisor := range []string{"192.0.2.10", "192.0.2.10:443"} {
+		f := &fakeVCenter{has: true}
+		names, err := checker(t, f).Namespaces(context.Background(), "good-session", supervisor)
+		if err != nil || strings.Join(names, " ") != "ns1 ns2" {
+			t.Errorf("%s: got %v, %v", supervisor, names, err)
+		}
+		if !f.loggedOut {
+			t.Error("the cloned session was not logged out")
+		}
+	}
+	f := &fakeVCenter{}
+	if names, err := checker(t, f).Namespaces(context.Background(), "good-session", "192.0.2.10"); err == nil || len(names) != 0 || !f.loggedOut {
+		t.Errorf("not permitted: got %v, %v, logged out %v", names, err, f.loggedOut)
+	}
+	if _, err := checker(t, f).Namespaces(context.Background(), "bad", "192.0.2.10"); !errors.Is(err, ErrSession) {
+		t.Errorf("a bad session: got %v", err)
 	}
 }
 

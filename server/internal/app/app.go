@@ -7,7 +7,8 @@
 //
 // Every API call carries the user's vSphere Client session token in the X-VC-Session header;
 // vCenter says who the user is (package identity). The password, sent once to sign in, goes to
-// the Supervisor and is dropped. The user's Supervisor token stays in memory (package tokens).
+// the Supervisor, for the user's tokens there and in their VKS clusters (access), and is dropped.
+// The tokens stay in memory (package tokens).
 package app
 
 import (
@@ -21,8 +22,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/url"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,13 +39,14 @@ import (
 // Identifier says who a vSphere Client session token belongs to (identity.Checker).
 type Identifier interface {
 	Check(ctx context.Context, sessionToken, privilege string) (identity.User, error)
+	Namespaces(ctx context.Context, sessionToken, supervisor string) ([]string, error)
 }
 
 // Supervisor signs users in (wcp.Client).
 type Supervisor interface {
 	Login(ctx context.Context, user string, password []byte) (wcp.Token, error)
-	Cluster(ctx context.Context, supervisor wcp.Token, namespace, name string) (wcp.Cluster, error)
-	Namespaces(ctx context.Context, supervisor wcp.Token) ([]string, error)
+	Cluster(ctx context.Context, user string, password []byte, namespace, name string) (wcp.Cluster, error)
+	Namespaces(ctx context.Context, user string, password []byte) ([]string, error)
 }
 
 // Toolboxes manages the users' toolbox pods (toolbox.Manager).
@@ -70,9 +70,9 @@ type App struct {
 	Store     *tokens.Store
 	Web       fs.FS // the page's files
 	Manifest  []byte
-	// Refresh is how long a pod's setup stands before a new connection redoes it (finding new
-	// clusters).
-	Refresh time.Duration
+	// Endpoint is the Supervisor's API endpoint as vCenter has it, and SignInAt where users sign in
+	// to it: the same, unless the settings name another address.
+	Endpoint, SignInAt string
 	// IdleSignOut signs out a user who has neither opened a terminal nor typed in one for this
 	// long (Run checks every minute), which deletes their toolbox pod. Zero never does.
 	IdleSignOut time.Duration
@@ -328,7 +328,9 @@ func (a *App) session(w http.ResponseWriter, r *http.Request) {
 }
 
 // signin takes the user's password, base64-encoded, so that it decodes straight into a byte slice
-// that is cleared after use, with the request body. It is never logged or stored.
+// that is cleared after use, with the request body. It is never logged or stored: all that needs it
+// is done before the answer. A user who is signed in already may sign in again: they keep their
+// toolbox pod, which gets the new tokens when the page connects to it.
 func (a *App) signin(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, 8<<10))
 	defer clear(body)
@@ -353,7 +355,7 @@ func (a *App) signin(w http.ResponseWriter, r *http.Request) {
 	done(errors.Is(err, wcp.ErrUnauthorized))
 	switch {
 	case errors.Is(err, wcp.ErrUnauthorized):
-		log.Printf("sign-in refused for %s", u.Name)
+		log.Printf("sign-in refused for %s: %v", u.Name, err)
 		writeJSON(w, http.StatusUnauthorized, apiError{"The Supervisor refused the password for " + u.Name + ".", "signin"})
 		return
 	case err != nil:
@@ -365,7 +367,12 @@ func (a *App) signin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, apiError{"The Supervisor signed you in as " + t.Subject + ", not " + u.Name + ".", ""})
 		return
 	}
-	a.Store.Put(u.Name, t)
+	// The user is signed in from here on, even if the connection that brought the password goes.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), accessTime)
+	defer cancel()
+	prev, _ := a.Store.Get(u.Name)
+	access, missed := a.access(ctx, u.Name, in.Password, r.Header.Get("X-VC-Session"), t, prev.Access)
+	a.Store.Put(u.Name, tokens.SignIn{Token: t, Access: access, Missed: missed})
 	log.Printf("signed in %s until %s", u.Name, t.Expires.UTC().Format(time.RFC3339))
 	writeJSON(w, http.StatusOK, a.info(u))
 }
@@ -543,11 +550,15 @@ func (b *uploadBody) Read(p []byte) (int, error) {
 // message is what the server tells the page over the terminal connection, in text frames. Binary
 // frames carry the terminal's bytes, both ways.
 type message struct {
-	// progress: a step, shown until the next; notice: a warning the page keeps showing while
-	// connected; open; exit; ping.
+	// progress: a step, shown until the next; notice: a warning the page keeps showing; open; exit;
+	// ping.
 	Type string `json:"type"`
 	Text string `json:"text,omitempty"`
 	Code string `json:"code,omitempty"` // with exit: "signin" when the sign-in has expired
+	// With notice. ID says which warning this is: it takes the place of the one before it with that
+	// ID, and one without Text takes it away. Details are what the page shows when asked for more.
+	ID      string   `json:"id,omitempty"`
+	Details []string `json:"details,omitempty"`
 }
 
 func send(ws *websocket.Conn, m message) error {
@@ -568,7 +579,7 @@ func (a *App) terminal(ws *websocket.Conn) {
 		send(ws, message{Type: "exit", Text: "This connection has expired: reconnect."})
 		return
 	}
-	tok, ok := a.Store.Get(name)
+	in, ok := a.Store.Get(name)
 	if !ok {
 		send(ws, message{Type: "exit", Text: "Your sign-in has expired: sign in again.", Code: "signin"})
 		return
@@ -577,32 +588,27 @@ func (a *App) terminal(ws *websocket.Conn) {
 	ctx, cancel := context.WithCancel(ws.Request().Context())
 	defer cancel()
 	progress := func(s string) { send(ws, message{Type: "progress", Text: s}) }
-	notice := func(s string) { send(ws, message{Type: "notice", Text: s}) }
 	pod, err := a.Toolbox.Ensure(ctx, name, progress)
 	if err != nil {
 		log.Printf("terminal for %s: %v", name, err)
 		send(ws, message{Type: "exit", Text: err.Error()})
 		return
 	}
+	outdated := message{Type: "notice", ID: "outdated"}
 	if pod.Outdated {
 		// Only a pod of the current image gets the user's tokens. This one is kept, so that the
 		// user does not lose its files and shell without being asked, and opens without them.
-		notice("Your toolbox pod runs an earlier toolbox image. It was kept, with your files and shell, " +
-			"but it gets none of your tokens, so kubectl cannot reach your vSphere Namespaces or clusters from it. " +
-			"Sign out and delete toolbox, then sign in again, to move to the current image (the pod's files and shell are lost).")
+		outdated.Text = "Your toolbox runs an earlier image, so it gets none of your tokens."
+		outdated.Details = []string{"Your toolbox pod was kept, with your files and shell, but kubectl cannot reach your " +
+			"vSphere Namespaces or clusters from it. Sign out and delete toolbox, then sign in again, to move to the " +
+			"current image (the pod's files and shell are lost)."}
 	}
-	st := a.Store.Setup(name)
-	if !pod.Outdated && (st.PodUID != pod.UID || st.Session != tokens.Digest(tok.Value) || time.Since(st.Written) > a.Refresh) {
+	// The pod gets what the sign-in got, once. A reconnection asks nobody for anything.
+	if st := a.Store.Setup(name); !pod.Outdated && (st.PodUID != pod.UID || st.Session != tokens.Digest(in.Value)) {
 		progress("Signing your toolbox in to your vSphere Namespaces and VKS clusters.")
-		// What the pod has already, which a discovery that fails in part keeps.
-		var prev *toolbox.Access
-		if st.PodUID == pod.UID {
-			prev = &st.Access
-		}
-		access, complete := a.access(ctx, tok, prev, notice)
-		files, err := toolbox.Files(access)
+		files, err := toolbox.Files(in.Access)
 		if err == nil {
-			err = a.setup(ctx, name, tok, pod, files, access, complete)
+			err = a.setup(ctx, name, in.Value, pod, files)
 		}
 		if errors.Is(err, errSignedOut) {
 			send(ws, message{Type: "exit", Text: "You signed out: sign in again.", Code: "signin"})
@@ -613,9 +619,12 @@ func (a *App) terminal(ws *websocket.Conn) {
 			send(ws, message{Type: "exit", Text: err.Error()})
 			return
 		}
-		progress(fmt.Sprintf("kubectl contexts: supervisor, %d vSphere Namespace(s), %d VKS cluster(s); valid until %s.",
-			len(access.Namespaces), len(access.Clusters), tok.Expires.Format("15:04 MST")))
+		progress(fmt.Sprintf("kubectl contexts: supervisor, %s, %s; valid until %s.", count(len(in.Access.Namespaces), "vSphere Namespace"),
+			count(len(in.Access.Clusters), "VKS cluster"), in.Expires.Format("15:04 MST")))
 	}
+	// Sent on every connection, with or without Text: the page keeps them until it is told otherwise.
+	send(ws, outdated)
+	send(ws, message{Type: "notice", ID: "missed", Text: in.Missed.Text, Details: in.Missed.Details})
 	rows, _ := strconv.Atoi(q.Get("rows"))
 	cols, _ := strconv.Atoi(q.Get("cols"))
 	shell, err := a.Toolbox.Shell(ctx, name, pod, rows, cols)
@@ -646,28 +655,22 @@ func (a *App) terminal(ws *websocket.Conn) {
 // errSignedOut: the user signed out while their pod was being set up.
 var errSignedOut = errors.New("signed out")
 
-// setup writes the user's tokens into their toolbox pod, unless the user has signed out (or
-// signed in again) since tok was read: errSignedOut. It holds the pod against a sign-out while it
-// writes (see tokens.Store.LockPod).
-func (a *App) setup(ctx context.Context, name string, tok wcp.Token, pod toolbox.PodInfo, files []toolbox.File,
-	access toolbox.Access, complete bool) error {
+// setup writes the files with the user's tokens into their toolbox pod, unless the user has signed
+// out, or in again, since they were made from the Supervisor token TOKEN: errSignedOut. It holds
+// the pod against a sign-out while it writes (see tokens.Store.LockPod).
+func (a *App) setup(ctx context.Context, name, token string, pod toolbox.PodInfo, files []toolbox.File) error {
 	unlock := a.Store.LockPod(name)
 	defer unlock()
-	if cur, ok := a.Store.Get(name); !ok || cur.Value != tok.Value {
+	if cur, ok := a.Store.Get(name); !ok || cur.Value != token {
 		return errSignedOut
 	}
 	if err := a.Toolbox.Setup(ctx, pod, files); err != nil {
 		return err
 	}
-	written := time.Now()
-	if !complete {
-		// Not a setup to stand by: the next connection tries again.
-		written = time.Time{}
-	}
 	// A sign-out does not wait for the pod (see signOut) to forget the token: one that came while
 	// the pod was being written has dropped it already, and waits for this to unlock before it
 	// removes the pod. Recording the setup now would keep what the sign-out forgot.
-	if !a.Store.CommitSetup(name, tok.Value, tokens.Setup{PodUID: pod.UID, Written: written, Access: access.WithoutTokens()}) {
+	if !a.Store.CommitSetup(name, token, pod.UID) {
 		return errSignedOut
 	}
 	return nil
@@ -740,123 +743,6 @@ func relay(page, shell *websocket.Conn, typed func()) string {
 			send(page, message{Type: "ping"})
 		}
 	}
-}
-
-// access finds what the user can reach, with the user's own token: the vSphere Namespaces the
-// Supervisor lists for the user, and the VKS clusters in them, with a token for each.
-//
-// Only an answer drops a context: a vSphere Namespace the list leaves out, or one whose clusters
-// the user may not list (403) or that has none (404). What cannot be read this time (an error, a
-// timeout) is not taken to be gone: the vSphere Namespaces and clusters in PREV (what the pod was
-// given last, or nil) that could not be read are kept, with the tokens the pod has for them.
-// complete is false if anything could not be read; notice tells the user what.
-func (a *App) access(ctx context.Context, sv wcp.Token, prev *toolbox.Access, notice func(string)) (acc toolbox.Access, complete bool) {
-	acc = toolbox.Access{Supervisor: toolbox.Endpoint{Server: a.Kube.Base(), CA: a.Kube.CA(), Token: sv.Value}}
-	kept := func(c toolbox.Cluster) toolbox.Cluster {
-		c.Token, c.KeepToken = "", true
-		return c
-	}
-	all, err := a.WCP.Namespaces(ctx, sv)
-	if err != nil {
-		if prev == nil || len(prev.Namespaces) == 0 {
-			notice("Could not list your vSphere Namespaces (" + err.Error() + "): kubectl has only the supervisor context for now. Reconnect to try again.")
-			return acc, false
-		}
-		notice("Could not list your vSphere Namespaces (" + err.Error() + "): kept the contexts kubectl had. Reconnect to try again.")
-		acc.Namespaces = append(acc.Namespaces, prev.Namespaces...)
-		for _, c := range prev.Clusters {
-			acc.Clusters = append(acc.Clusters, kept(c))
-		}
-		return acc, false
-	}
-	for _, ns := range all {
-		if !systemNamespace(ns) {
-			acc.Namespaces = append(acc.Namespaces, ns)
-		}
-	}
-	sort.Strings(acc.Namespaces)
-	previous := map[string]toolbox.Cluster{}
-	if prev != nil {
-		for _, c := range prev.Clusters {
-			previous[c.Namespace+"/"+c.Name] = c
-		}
-	}
-	user := a.Kube.As(sv.Value)
-	type ref struct{ ns, name string }
-	var (
-		mu     sync.Mutex
-		refs   []ref
-		notes  []string
-		failed []string // vSphere Namespaces whose clusters could not be listed
-	)
-	parallel(acc.Namespaces, 4, func(ns string) {
-		var list struct {
-			Items []struct {
-				Metadata struct {
-					Name string `json:"name"`
-				} `json:"metadata"`
-			} `json:"items"`
-		}
-		err := user.Do(ctx, "GET", "/apis/cluster.x-k8s.io/v1beta1/namespaces/"+url.PathEscape(ns)+"/clusters", nil, &list)
-		mu.Lock()
-		defer mu.Unlock()
-		if err != nil {
-			if !kube.IsNotFound(err) && !isForbidden(err) {
-				notes = append(notes, fmt.Sprintf("Could not list the clusters in %s: %v", ns, err))
-				failed = append(failed, ns)
-			}
-			return
-		}
-		for _, c := range list.Items {
-			refs = append(refs, ref{ns, c.Metadata.Name})
-		}
-	})
-	for _, ns := range failed {
-		for _, c := range previous {
-			if c.Namespace == ns {
-				acc.Clusters = append(acc.Clusters, kept(c))
-			}
-		}
-	}
-	parallel(refs, 4, func(r ref) {
-		c, err := a.WCP.Cluster(ctx, sv, r.ns, r.name)
-		mu.Lock()
-		defer mu.Unlock()
-		if err != nil {
-			notes = append(notes, fmt.Sprintf("Cluster %s/%s: %v", r.ns, r.name, err))
-			if p, ok := previous[r.ns+"/"+r.name]; ok {
-				acc.Clusters = append(acc.Clusters, kept(p))
-			}
-			return
-		}
-		acc.Clusters = append(acc.Clusters, toolbox.Cluster{Namespace: r.ns, Name: r.name,
-			Endpoint: toolbox.Endpoint{Server: c.Server, CA: c.CA, Token: c.Token.Value}})
-	})
-	if len(notes) == 0 {
-		return acc, true
-	}
-	sort.Strings(notes)
-	how := "kubectl has no context for them for now"
-	if prev != nil {
-		how = "kept any contexts kubectl had for them"
-	}
-	notice(strings.Join(notes, "; ") + ". " + strings.ToUpper(how[:1]) + how[1:] + ". Reconnect to try again.")
-	return acc, false
-}
-
-// systemNamespace reports whether a vSphere Namespace is one VCF runs its own services in.
-func systemNamespace(ns string) bool {
-	for _, p := range []string{"svc-", "vmware-system-", "kube-"} {
-		if strings.HasPrefix(ns, p) {
-			return true
-		}
-	}
-	return false
-}
-
-func isForbidden(err error) bool {
-	var se *kube.StatusError
-	return errors.As(err, &se) && se.Code == http.StatusForbidden
 }
 
 func parallel[T any](items []T, n int, f func(T)) {

@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -76,36 +77,50 @@ func New(host string, client *http.Client) *Checker {
 
 // Check returns the user whose vSphere Client session token this is, if the user holds privilege
 // on vCenter's root folder. It waits while MaxChecks others talk to vCenter.
-func (c *Checker) Check(ctx context.Context, sessionToken, privilege string) (User, error) {
+func (c *Checker) Check(ctx context.Context, sessionToken, privilege string) (user User, err error) {
+	err = c.as(ctx, sessionToken, func(sc *serviceContent, session string, body []byte) error {
+		user, err = c.check(ctx, sc, session, body, privilege)
+		return err
+	})
+	return user, err
+}
+
+// as calls f with a vCenter session of the server's own, cloned from the user's vSphere Client
+// session, and vCenter's description of it (a UserSession, in JSON). It logs the clone out after.
+func (c *Checker) as(ctx context.Context, sessionToken string, f func(sc *serviceContent, session string, described []byte) error) error {
 	if sessionToken == "" || len(sessionToken) > 4096 {
-		return User{}, ErrSession
+		return ErrSession
 	}
 	select {
 	case c.checks <- struct{}{}:
 		defer func() { <-c.checks }()
 	case <-ctx.Done():
-		return User{}, ctx.Err()
+		return ctx.Err()
 	}
 	sc, err := c.serviceContent(ctx)
 	if err != nil {
-		return User{}, err
+		return err
 	}
 	ticket, err := c.cloneTicket(ctx, sessionToken, sc.About.InstanceUUID)
 	if err != nil {
-		return User{}, err
+		return err
 	}
 	resp, body, err := c.vim(ctx, "/SessionManager/SessionManager/CloneSession", "", map[string]string{"cloneTicket": ticket})
 	if err != nil {
-		return User{}, fmt.Errorf("vCenter CloneSession: %w", err)
+		return fmt.Errorf("vCenter CloneSession: %w", err)
 	}
 	session := resp.Header.Get("vmware-api-session-id")
 	if session == "" {
-		return User{}, errors.New("vCenter CloneSession returned no session")
+		return errors.New("vCenter CloneSession returned no session")
 	}
 	defer func() {
 		// A fresh context: the session must be logged out even when ctx has ended.
 		_, _, _ = c.vim(context.WithoutCancel(ctx), "/SessionManager/SessionManager/Logout", session, nil)
 	}()
+	return f(sc, session, body)
+}
+
+func (c *Checker) check(ctx context.Context, sc *serviceContent, session string, body []byte, privilege string) (User, error) {
 	var us struct {
 		Key      string `json:"key"`
 		UserName string `json:"userName"`
@@ -115,7 +130,7 @@ func (c *Checker) Check(ctx context.Context, sessionToken, privilege string) (Us
 		return User{}, errors.New("vCenter CloneSession returned no user")
 	}
 	user := User{Name: Principal(us.UserName), FullName: us.FullName}
-	_, body, err = c.vim(ctx, "/AuthorizationManager/AuthorizationManager/HasPrivilegeOnEntity", session, map[string]any{
+	_, body, err := c.vim(ctx, "/AuthorizationManager/AuthorizationManager/HasPrivilegeOnEntity", session, map[string]any{
 		"entity": sc.RootFolder, "sessionId": us.Key, "privId": []string{privilege},
 	})
 	var fault *faultError
@@ -136,6 +151,51 @@ func (c *Checker) Check(ctx context.Context, sessionToken, privilege string) (Us
 		return user, &PrivilegeError{User: user.Name, Privilege: privilege}
 	}
 	return user, nil
+}
+
+// Namespaces lists the vSphere Namespaces that the user of a vSphere Client session may use on the
+// Supervisor whose API endpoint is supervisor (host or host:port). vCenter lists those of all its
+// Supervisors, each with its Supervisor's endpoint, and needs the Namespaces.ListAccess privilege.
+func (c *Checker) Namespaces(ctx context.Context, sessionToken, supervisor string) (names []string, err error) {
+	err = c.as(ctx, sessionToken, func(_ *serviceContent, session string, _ []byte) error {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+c.host+"/api/vcenter/namespaces-user/namespaces", nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("vmware-api-session-id", session)
+		resp, err := c.client.Do(req)
+		if err != nil {
+			return fmt.Errorf("vCenter namespaces: %w", err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("vCenter namespaces: HTTP %d", resp.StatusCode)
+		}
+		var list []struct {
+			Namespace  string `json:"namespace"`
+			MasterHost string `json:"master_host"`
+		}
+		if err := json.Unmarshal(body, &list); err != nil {
+			return fmt.Errorf("vCenter namespaces: %w", err)
+		}
+		for _, n := range list {
+			if n.Namespace != "" && strings.EqualFold(hostOf(n.MasterHost), hostOf(supervisor)) {
+				names = append(names, n.Namespace)
+			}
+		}
+		return nil
+	})
+	return names, err
+}
+
+// hostOf is the host of an address that may have a port.
+func hostOf(address string) string {
+	if host, _, err := net.SplitHostPort(address); err == nil {
+		return host
+	}
+	return address
 }
 
 // Principal turns vCenter's DOMAIN\user into user@domain, with the domain in lower case, as the
