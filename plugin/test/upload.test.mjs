@@ -29,7 +29,8 @@ async function open(t) {
   const errors = [];
   page.on('pageerror', (e) => errors.push(e));
   t.after(() => assert.deepEqual(errors, []));
-  const s = { page, files: {}, uploads: [], free: 1 << 30 };
+  // check, if a test sets it, is waited for before a check is answered.
+  const s = { page, files: {}, uploads: [], free: 1 << 30, check: undefined };
   const info = [200, { user: 'u@test', signedIn: true, pod: 'toolbox-u', version: 'test', expires: '2030-01-01T00:00:00Z' }];
   await page.route('**/*', async (route) => {
     const req = route.request();
@@ -49,6 +50,9 @@ async function open(t) {
       const q = Object.fromEntries(url.searchParams);
       const body = req.postDataBuffer() ?? Buffer.alloc(0);
       s.uploads.push({ ...q, session: req.headers()['x-vc-session'], bytes: body.length });
+      if (q.check === 'true') {
+        await s.check;
+      }
       const p = (q.dir ? `${q.dir}/` : '') + q.name;
       const size = q.check === 'true' ? Number(q.size) : body.length;
       if (p in s.files && q.replace !== 'true') {
@@ -115,6 +119,25 @@ test('a file that exists is replaced only after Replace', async (t) => {
   await bar(s.page, 'Uploaded to your toolbox: ~/a.txt.');
   assert.equal(s.files['a.txt'].toString(), 'new');
   assert.equal(s.uploads.at(-1).replace, 'true');
+});
+
+test('files chosen while an upload is checked do not take its place', async (t) => {
+  const s = await open(t);
+  let answer;
+  s.check = new Promise((resolve) => (answer = resolve));
+  await choose(s.page, [{ name: 'a.txt', buffer: Buffer.from('checked') }], 'notes');
+  await bar(s.page, 'Checking a.txt (7 bytes)');
+  assert.ok(await s.page.getByRole('button', { name: 'Upload files' }).isDisabled(), 'Upload files is off meanwhile');
+  // As from a file dialog that was open already.
+  await s.page.locator('#upload-input').setInputFiles([{ name: 'b.txt', mimeType: 'text/plain', buffer: Buffer.from('not checked') }]);
+  answer();
+  await bar(s.page, 'Uploaded to your toolbox: ~/notes/a.txt.');
+  assert.deepEqual(Object.keys(s.files), ['notes/a.txt']);
+  assert.equal(s.files['notes/a.txt'].toString(), 'checked');
+  // Once it has ended, the next files can be chosen, and are checked themselves.
+  await choose(s.page, [{ name: 'b.txt', buffer: Buffer.from('later') }]);
+  await bar(s.page, 'Uploaded to your toolbox: ~/notes/b.txt.');
+  assert.deepEqual(s.uploads.map((u) => [u.name, u.check ?? '']), [['a.txt', 'true'], ['a.txt', ''], ['b.txt', 'true'], ['b.txt', '']]);
 });
 
 test('an upload that does not fit sends nothing and says why', async (t) => {

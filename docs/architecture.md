@@ -82,7 +82,9 @@ the token itself.
 **Idle sign-out.** A user who has neither opened a terminal nor typed in one for
 `idleSignOutMinutes` (60 unless set; 0 turns it off) is signed out the same way, and their pod is
 deleted: the server checks every minute. Output alone does not count, so a long `kubectl logs -f`
-or a job that nobody types into ends with a sign-out, and the job with the pod.
+or a job that nobody types into ends with a sign-out, and the job with the pod. Deleting one
+user's pod can hold up the next user's turn, so the server looks again when it comes: a user who has
+typed or signed in again by then stays signed in.
 
 **Expiry.** When a user's Supervisor token runs out (within a minute of its expiry), the server
 signs the user out the same way, within a minute, whether or not they are typing and even with
@@ -96,7 +98,8 @@ restart that is all of them.
 A deletion that fails (the API refuses it, the pod's host is not answering) is not given up: the
 user is signed out all the same, the page says the pod is not deleted yet (and whether it may still
 hold the tokens) and offers **Try deleting again**, and the server's minute pass tries again until
-the pod is gone or the user has signed in again (their pod is then theirs). A pod still being
+the pod is gone or the user has signed in again (their pod is then theirs, and **Try deleting again**
+in a page still open leaves it alone). A pod still being
 deleted five minutes after it was asked to is logged on each pass ("could not remove the toolbox pod
 of ..."), so the server's log shows what is outstanding. A pod whose host never answers again keeps
 any tokens it was not wiped of until they expire or the pod is gone.

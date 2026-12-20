@@ -113,18 +113,45 @@ func (s *Store) Get(name string) (wcp.Token, bool) {
 // Delete forgets a user's token and setup. It returns the closers of the user's open terminals
 // (see Track), which the caller should call once it holds no lock.
 func (s *Store) Delete(name string) []func(reason string) {
+	closers, _ := s.deleteIf(name, func(*user) bool { return true })
+	return closers
+}
+
+// DeleteIdle is Delete for a user whom Idle named, if it still would: ok is false, and nothing
+// changes, if the user has done something or signed in again since.
+func (s *Store) DeleteIdle(name string, d time.Duration) (closers []func(reason string), ok bool) {
+	return s.deleteIf(name, func(u *user) bool { return s.idle(u, d) })
+}
+
+// DeleteExpired is Delete for a user whom Expired named, if it still would: ok is false, and
+// nothing changes, if the user has signed in again since.
+func (s *Store) DeleteExpired(name string) (closers []func(reason string), ok bool) {
+	return s.deleteIf(name, s.expired)
+}
+
+// deleteIf deletes a user for whom due holds, with no change to the user in between.
+func (s *Store) deleteIf(name string, due func(*user) bool) (closers []func(reason string), ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	u := s.users[key(name)]
-	if u == nil {
-		return nil
+	if u == nil || !due(u) {
+		return nil, false
 	}
 	u.token, u.setup = wcp.Token{}, Setup{}
-	var closers []func(string)
 	for _, c := range u.terminals {
 		closers = append(closers, c)
 	}
-	return closers
+	return closers, true
+}
+
+// idle: the user is signed in and has done nothing for d or longer. The caller holds s.mu.
+func (s *Store) idle(u *user, d time.Duration) bool {
+	return u.token.Value != "" && s.now().Sub(u.active) >= d
+}
+
+// expired: the user's token is still kept but no longer usable (see Get). The caller holds s.mu.
+func (s *Store) expired(u *user) bool {
+	return u.token.Value != "" && u.token.Expires.Sub(s.now()) < MinValid
 }
 
 // Touch records that the user did something: opened a terminal or typed in one.
@@ -142,7 +169,7 @@ func (s *Store) Idle(d time.Duration) []string {
 	defer s.mu.Unlock()
 	var names []string
 	for name, u := range s.users {
-		if u.token.Value != "" && s.now().Sub(u.active) >= d {
+		if s.idle(u, d) {
 			names = append(names, name)
 		}
 	}
@@ -156,7 +183,7 @@ func (s *Store) Expired() []string {
 	defer s.mu.Unlock()
 	var names []string
 	for name, u := range s.users {
-		if u.token.Value != "" && u.token.Expires.Sub(s.now()) < MinValid {
+		if s.expired(u) {
 			names = append(names, name)
 		}
 	}
